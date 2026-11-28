@@ -199,6 +199,8 @@ export const SAMPLE_SETTLEMENT_CONFIG: SettlementConfigView = {
   transferAgentSecp256k1: new Uint8Array(64),
   poolsRequireGate: true,
   hooksAuthority: FAKE_HOOK_AUTH,
+  expiryWindowSlots: 216_000n,
+  perMintAgentsRequired: true,
 }
 
 // -----------------------------------------------------------------------

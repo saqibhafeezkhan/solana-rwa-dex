@@ -25,6 +25,7 @@ const IX_INITIALIZE_BOOK: [u8; 8] = [229, 238, 30, 198, 244, 0, 186, 239];
 const IX_CREATE_ORDER: [u8; 8] = [141, 54, 37, 207, 237, 210, 250, 215];
 const IX_FILL_ORDER: [u8; 8] = [232, 122, 115, 25, 199, 143, 136, 162];
 const IX_CANCEL_ORDER: [u8; 8] = [95, 129, 237, 240, 8, 49, 223, 132];
+const IX_CLOSE_EXPIRED_ORDER: [u8; 8] = [205, 27, 199, 110, 149, 40, 220, 44];
 const IX_SET_PAUSED: [u8; 8] = [91, 60, 125, 192, 176, 225, 166, 218];
 
 /// The settlement rail's program and instructions.
@@ -56,6 +57,8 @@ const ERR_ORDER_EXPIRED: u32 = 6014;
 const ERR_INSUFFICIENT_ORDER_AMOUNT: u32 = 6015;
 const ERR_SLIPPAGE_EXCEEDED: u32 = 6016;
 const ERR_WRONG_ESCROW_MINT: u32 = 6010;
+/// Appended after `InvalidAuthority`, so every pre-existing code keeps its number.
+const ERR_ORDER_NOT_EXPIRED: u32 = 6027;
 
 /// The settlement program's own 6016 — a different program's enum, so it gets
 /// its own name rather than colliding with this suite's `ERR_SLIPPAGE_EXCEEDED`.
@@ -259,6 +262,40 @@ fn cancel_order_ix(
             AccountMeta::new_readonly(TOKEN_PROGRAM_ID, false),
         ],
         data: IX_CANCEL_ORDER.to_vec(),
+    }
+}
+
+/// The deadline cleanup path: no signer, and every account but the maker matches
+/// `cancel_order`'s layout.
+fn close_expired_order_ix(
+    base: Address,
+    quote: Address,
+    maker: Address,
+    order_id: u64,
+    is_ask: bool,
+) -> Instruction {
+    let book = book_pda(base, quote);
+    let order = order_pda(book, maker, order_id);
+    let escrow_mint = if is_ask { base } else { quote };
+    let escrow = associated_token_address(order, escrow_mint);
+    let maker_token = associated_token_address(maker, escrow_mint);
+
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts: vec![
+            // The maker is writable but **not** a signer: that is the whole
+            // point of the instruction.
+            AccountMeta::new(maker, false),
+            AccountMeta::new_readonly(book, false),
+            AccountMeta::new(order, false),
+            AccountMeta::new_readonly(base, false),
+            AccountMeta::new_readonly(quote, false),
+            AccountMeta::new_readonly(escrow_mint, false),
+            AccountMeta::new(escrow, false),
+            AccountMeta::new(maker_token, false),
+            AccountMeta::new_readonly(TOKEN_PROGRAM_ID, false),
+        ],
+        data: IX_CLOSE_EXPIRED_ORDER.to_vec(),
     }
 }
 
@@ -717,6 +754,49 @@ fn expired_order_cannot_fill_but_can_be_cancelled() {
     let ix = cancel_order_ix(w.base, w.quote, w.maker.pubkey(), 11, true);
     send(&mut w.svm, &w.maker, &[ix]);
     assert!(!exists(&w.svm, order));
+}
+
+#[test]
+fn anyone_can_close_an_expired_order_and_the_maker_keeps_the_value() {
+    let mut w = world();
+    let book = book_pda(w.base, w.quote);
+    let order = order_pda(book, w.maker.pubkey(), 13);
+    let escrow = associated_token_address(order, w.base);
+
+    create_order(
+        &mut w.svm,
+        &w.maker,
+        w.base,
+        w.quote,
+        13,
+        true,
+        1_000,
+        w.expiry,
+        w.maker_base,
+    );
+
+    // While the order is live only its maker may exit; everyone else is refused.
+    let ix = close_expired_order_ix(w.base, w.quote, w.maker.pubkey(), 13, true);
+    assert_eq!(
+        send_error(&mut w.svm, &w.taker, &[ix]),
+        ERR_ORDER_NOT_EXPIRED
+    );
+
+    set_time(&mut w.svm, w.expiry + 1);
+    let tokens_before = token_balance(&w.svm, w.maker_base);
+    let lamports_before = w.svm.get_account(&w.maker.pubkey()).unwrap().lamports;
+
+    // The taker never placed this order; it is only paying the crank fee.
+    let ix = close_expired_order_ix(w.base, w.quote, w.maker.pubkey(), 13, true);
+    send(&mut w.svm, &w.taker, &[ix]);
+
+    // Escrow refunded to the maker, both accounts closed, and the order's rent
+    // came back to the maker rather than to the caller.
+    assert_eq!(token_balance(&w.svm, w.maker_base), tokens_before + 1_000);
+    assert!(!exists(&w.svm, order));
+    assert!(!exists(&w.svm, escrow));
+    let lamports_after = w.svm.get_account(&w.maker.pubkey()).unwrap().lamports;
+    assert!(lamports_after > lamports_before);
 }
 
 #[test]

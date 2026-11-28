@@ -179,7 +179,7 @@ In institutional markets, physical delivery of securities is decoupled from elec
 
 - **T+N Settlement Window**: Post-swap proceeds are routed into an isolated per-trade escrow token account (`[b"escrow", trade_id.to_le_bytes()]`) owned by the program's `[b"escrow_authority"]` PDA. The `SettlementVault` locks tokens until:
   $$\text{Clock::slot} \ge \text{settlement\_slot}$$
-- **Transfer Agent Off-Chain Clearance**: Final payout requires a valid secp256k1 signature from the institutional Transfer Agent over a tamper-proof 104-byte preimage:
+- **Transfer Agent Off-Chain Clearance**: Final payout requires a valid secp256k1 signature from the institutional Transfer Agent over a tamper-proof 80-byte preimage:
   $$\text{Preimage} = \text{trade\_id} \ (8) \parallel \text{taker} \ (32) \parallel \text{mint} \ (32) \parallel \text{amount} \ (8)$$
   $$\text{Message} = \text{keccak256}(\text{Preimage})$$
   Recovered public key $Q$ must equal the resolved transfer agent key (either the per-mint agent override PDA `[b"agent", mint]` if configured, or global `config.transfer_agent_secp256k1`).
@@ -193,7 +193,7 @@ In institutional markets, physical delivery of securities is decoupled from elec
   );
   ```
   This eliminates attacks where a compromised authority or malicious pool CPI redirects pending escrows to an arbitrary wallet.
-- **Unresponsive Agent Protection (`refund_expired`)**: If the transfer agent becomes unresponsive and neither settles nor cancels the trade within `EXPIRY_WINDOW_SLOTS` (216,000 slots ~ 24 hours) past `settlement_slot`, anyone can invoke `refund_expired` to return the escrowed funds to `refund_source`.
+- **Unresponsive Agent Protection (`refund_expired`)**: If the transfer agent becomes unresponsive and neither settles nor cancels the trade within the configured window — `config.expiry_window_slots`, `EXPIRY_WINDOW_SLOTS` (216,000 slots ~ 24 hours) by default — past `settlement_slot`, anyone can invoke `refund_expired` to return the escrowed funds to `refund_source`.
 - **Rent Reclamation (`close_settlement`)**: Once a settlement reaches a terminal state (`Settled`, `Cancelled`, or `Expired`), the config authority can close the escrow token account and vault PDA via `close_settlement`, reclaiming rent to `rent_receiver`.
 
 ---

@@ -297,8 +297,9 @@ side, states a price and expiry, and any taker can fill it in full or in parts.
   are delayed.
 - **Cancellation is the exit.** It is never blocked by pause, KYC, or expiry, and
   it sweeps the escrow's full balance (including anything donated to it) back to
-  the maker. There is no permissionless cleanup for an abandoned order: only the
-  maker can reclaim it.
+  the maker. While the order is live only the maker can reclaim it; after
+  `expiry_timestamp` anyone may call `close_expired_order`, which pays the same
+  maker - so abandoning an order no longer strands its escrow or rent.
 
 ### 9.4. Strategy notes
 

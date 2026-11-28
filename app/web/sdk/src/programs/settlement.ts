@@ -15,7 +15,9 @@ import {
   settlementInitiate,
   settlementInitialize,
   settlementRefundExpired,
+  settlementSetAgentPolicy,
   settlementSetAuthority,
+  settlementSetExpiryWindow,
   settlementSetHooksAuthority,
   settlementSetMintAgent,
   settlementSetTransferAgent,
@@ -59,6 +61,18 @@ export function createSettlementModule(ctx: SdkContext) {
 
     setHooksAuthority: (authority: PublicKey, hooksAuthority: PublicKey, tx?: TxOptions) =>
       sendBuilt(ctx, settlementSetHooksAuthority(authority, hooksAuthority), tx),
+
+    /**
+     * Rotates the clearing horizon (slots between settlement and refund
+     * deadline). Bounded on-chain to 100 … 2 160 000, and applied to trades
+     * initiated afterwards — a live vault keeps the expiry it was created with.
+     */
+    setExpiryWindow: (authority: PublicKey, windowSlots: bigint, tx?: TxOptions) =>
+      sendBuilt(ctx, settlementSetExpiryWindow(authority, windowSlots), tx),
+
+    /** Requires `settle` to name each mint's Transfer Agent override. */
+    setAgentPolicy: (authority: PublicKey, perMintRequired: boolean, tx?: TxOptions) =>
+      sendBuilt(ctx, settlementSetAgentPolicy(authority, perMintRequired), tx),
 
     /** Rotates the config authority; the default pubkey is refused on-chain. */
     setAuthority: (authority: PublicKey, newAuthority: PublicKey, tx?: TxOptions) =>

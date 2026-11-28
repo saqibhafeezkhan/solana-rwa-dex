@@ -444,6 +444,7 @@ return the decoded state described under [Reading state](#reading-state);
 | `createOrder` | `OrderBookCreateArgs` |
 | `fillOrder` | `OrderBookFillArgs` |
 | `cancelOrder` | `OrderBookCancelArgs` |
+| `closeExpiredOrder` | `OrderBookCancelArgs` — permissionless after expiry; escrow and rent go to the maker |
 | `setPaused` / `setAuthority` | `(book, authority, …)` |
 | `build.*` | one per action |
 | `book(address)` / `bookFor(baseMint, quoteMint)` | decoded book |
@@ -466,6 +467,8 @@ return the decoded state described under [Reading state](#reading-state);
 | `refundExpired` | `{ tradeId, tokenMint, refundTokenAccount, tokenProgramId, hookAccounts? }` |
 | `close` | `{ tradeId, tokenMint, authority, tokenProgramId, residualAccount }` |
 | `setMintAgent` / `clearMintAgent` | `{ authority, tokenMint, … }` |
+| `setExpiryWindow` | `(authority, windowSlots)` — clearing horizon, bounded 100 … 2 160 000 slots, applies to trades initiated afterwards |
+| `setAgentPolicy` | `(authority, perMintRequired)` — when true, `settle` must name the mint's override |
 | `build.*` | one per action |
 | `config()` | decoded config |
 | `vault(tradeId)` | decoded vault |

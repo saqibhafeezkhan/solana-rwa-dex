@@ -32,6 +32,8 @@ const IX_SETTLE: [u8; 8] = [175, 42, 185, 87, 144, 131, 102, 212];
 const IX_SET_TRANSFER_AGENT: [u8; 8] = [35, 191, 232, 217, 214, 140, 220, 143];
 const IX_SET_AUTHORITY: [u8; 8] = [133, 250, 37, 21, 110, 163, 26, 121];
 const IX_SET_MINT_AGENT: [u8; 8] = [160, 32, 15, 23, 222, 69, 167, 104];
+const IX_SET_EXPIRY_WINDOW: [u8; 8] = [134, 87, 4, 229, 237, 60, 50, 97];
+const IX_SET_AGENT_POLICY: [u8; 8] = [138, 209, 250, 191, 75, 33, 132, 162];
 const IX_CLEAR_MINT_AGENT: [u8; 8] = [234, 6, 234, 124, 166, 51, 125, 251];
 
 /// Token-2022 instruction tags: `InitializeMint2`, `InitializeAccount3`,
@@ -60,12 +62,16 @@ const CONFIG_WITHHELD_OFFSET: usize = 64;
 /// `SettlementVault` layout: trade id, taker, mint, amount, settlement slot,
 /// expiry slot, status, pool, refund source, bump.
 const VAULT_AMOUNT: usize = 80;
+const VAULT_SETTLEMENT_SLOT: usize = 88;
+const VAULT_EXPIRY_SLOT: usize = 96;
 const VAULT_STATUS: usize = 104;
 const STATUS_CANCELLED: u8 = 2;
 
 /// The settlement program's own errors this suite asserts on, in `ErrorCode`'s
 /// order.
 const ERR_UNAUTHORIZED: u32 = 6012;
+const ERR_INVALID_EXPIRY_WINDOW: u32 = 6026;
+const ERR_MINT_AGENT_REQUIRED: u32 = 6027;
 const ERR_INVALID_AUTHORITY: u32 = 6025;
 /// `SettlementConfig` layout: discriminator, then the config authority.
 const CONFIG_AUTHORITY: usize = 8;
@@ -399,6 +405,32 @@ fn close_settlement(w: &World, trade_id: u64) -> Instruction {
             AccountMeta::new(w.residual, false),
         ],
         data: IX_CLOSE_SETTLEMENT.to_vec(),
+    }
+}
+
+fn set_agent_policy_ix(authority: Address, required: bool) -> Instruction {
+    let mut data = IX_SET_AGENT_POLICY.to_vec();
+    data.push(u8::from(required));
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new(config_pda(), false),
+            AccountMeta::new_readonly(authority, true),
+        ],
+        data,
+    }
+}
+
+fn set_expiry_window_ix(authority: Address, window_slots: u64) -> Instruction {
+    let mut data = IX_SET_EXPIRY_WINDOW.to_vec();
+    data.extend_from_slice(&window_slots.to_le_bytes());
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new(config_pda(), false),
+            AccountMeta::new_readonly(authority, true),
+        ],
+        data,
     }
 }
 
@@ -803,4 +835,124 @@ fn clear_mint_agent_restores_the_global_key_and_refunds_the_override_rent() {
 
     assert_eq!(token_balance(&w.svm, w.residual), 1_000);
     assert_eq!(token_balance(&w.svm, escrow_pda(trade_id)), 0);
+}
+
+#[test]
+fn the_expiry_window_is_configurable_and_bounded() {
+    let mut w = plain_world();
+    let settlement_slot = w.svm.get_sysvar::<Clock>().slot + 100;
+
+    // 1. A fresh config keeps the legacy clearing horizon.
+    let ix = initiate_settlement(&w, 71, settlement_slot, 400);
+    send(&mut w.svm, &w.payer, &[ix]);
+    let vault = data_of(&w.svm, vault_pda(71));
+    assert_eq!(
+        u64_at(&vault, VAULT_EXPIRY_SLOT) - u64_at(&vault, VAULT_SETTLEMENT_SLOT),
+        216_000,
+        "the default is still EXPIRY_WINDOW_SLOTS"
+    );
+
+    // 2. Rotating it applies to trades initiated afterwards.
+    let ix = set_expiry_window_ix(w.payer.pubkey(), 1_000);
+    send(&mut w.svm, &w.payer, &[ix]);
+
+    let ix = initiate_settlement(&w, 72, settlement_slot, 400);
+    send(&mut w.svm, &w.payer, &[ix]);
+    let vault = data_of(&w.svm, vault_pda(72));
+    assert_eq!(
+        u64_at(&vault, VAULT_EXPIRY_SLOT) - u64_at(&vault, VAULT_SETTLEMENT_SLOT),
+        1_000
+    );
+
+    // The trade already in flight kept the horizon it was created with: a policy
+    // change cannot shorten a live trade's release window.
+    let legacy = data_of(&w.svm, vault_pda(71));
+    assert_eq!(
+        u64_at(&legacy, VAULT_EXPIRY_SLOT) - u64_at(&legacy, VAULT_SETTLEMENT_SLOT),
+        216_000
+    );
+
+    // 3. Both bounds are enforced, so a typo cannot close the window before a
+    //    Transfer Agent could sign, or lock escrow for years.
+    for bad in [10u64, 2_160_001] {
+        let ix = set_expiry_window_ix(w.payer.pubkey(), bad);
+        assert_eq!(
+            send_error(&mut w.svm, &w.payer, &[ix]),
+            ERR_INVALID_EXPIRY_WINDOW,
+            "window {bad} must be refused"
+        );
+    }
+
+    // 4. Only the config authority may rotate it.
+    let outsider = Keypair::new();
+    w.svm.airdrop(&outsider.pubkey(), LAMPORTS).unwrap();
+    let ix = set_expiry_window_ix(outsider.pubkey(), 5_000);
+    assert_eq!(
+        send_error(&mut w.svm, &outsider, &[ix]),
+        ERR_UNAUTHORIZED
+    );
+}
+
+#[test]
+fn the_agent_policy_makes_an_omitted_override_fail_closed() {
+    let mut w = plain_world();
+    // The global key is installed but never used for this mint: that is the point.
+    let (_global_signing, global_key) = agent_key(7);
+    let (mint_signing, per_mint_key) = agent_key(9);
+
+    let set_global = set_transfer_agent(&w, global_key);
+    send(&mut w.svm, &w.payer, &[set_global]);
+    let set_mint = set_mint_agent(&w, w.payer.pubkey(), per_mint_key);
+    send(&mut w.svm, &w.payer, &[set_mint]);
+
+    let trade_id = 5;
+    let settlement_slot = w.svm.get_sysvar::<Clock>().slot + 100;
+    let initiate = initiate_settlement(&w, trade_id, settlement_slot, 1_000);
+    send(&mut w.svm, &w.payer, &[initiate]);
+    let mut clock = w.svm.get_sysvar::<Clock>();
+    clock.slot = settlement_slot;
+    w.svm.set_sysvar(&clock);
+
+    // Default policy: the override is optional, so omitting it falls back to the
+    // global key - which is exactly the silent behaviour this policy removes.
+    let (signature, recovery_id) = release_signature(
+        &mint_signing,
+        trade_id,
+        w.payer.pubkey(),
+        w.mint,
+        1_000,
+    );
+    let omitted = settle(&w, trade_id, signature, recovery_id, None);
+    assert_eq!(
+        send_error(&mut w.svm, &w.payer, &[omitted]),
+        ERR_UNAUTHORIZED_TRANSFER_AGENT,
+        "the global key does not match, and no override was consulted"
+    );
+
+    // Turn the policy on.
+    let ix = set_agent_policy_ix(w.payer.pubkey(), true);
+    send(&mut w.svm, &w.payer, &[ix]);
+
+    // Now the same omission is refused for the honest reason, before any key is
+    // even compared.
+    let (signature, recovery_id) =
+        release_signature(&mint_signing, trade_id, w.payer.pubkey(), w.mint, 1_000);
+    let omitted = settle(&w, trade_id, signature, recovery_id, None);
+    assert_eq!(
+        send_error(&mut w.svm, &w.payer, &[omitted]),
+        ERR_MINT_AGENT_REQUIRED
+    );
+
+    // Passing the mint's own key still settles.
+    let (signature, recovery_id) =
+        release_signature(&mint_signing, trade_id, w.payer.pubkey(), w.mint, 1_000);
+    let release = settle(
+        &w,
+        trade_id,
+        signature,
+        recovery_id,
+        Some(mint_agent_pda(w.mint)),
+    );
+    send(&mut w.svm, &w.payer, &[release]);
+    assert_eq!(token_balance(&w.svm, w.residual), 1_000);
 }

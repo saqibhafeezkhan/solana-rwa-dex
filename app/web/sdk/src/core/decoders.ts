@@ -675,6 +675,10 @@ export interface SettlementConfigView {
   transferAgentSecp256k1: Uint8Array
   poolsRequireGate: boolean
   hooksAuthority: PublicKey
+  /** Slots between a trade's settlement slot and its refund deadline. */
+  expiryWindowSlots: bigint
+  /** When true, `settle` requires the mint's `[b"agent", mint]` override. */
+  perMintAgentsRequired: boolean
 }
 
 export function decodeSettlementConfig(row: AccountRow): SettlementConfigView {
@@ -684,12 +688,16 @@ export function decodeSettlementConfig(row: AccountRow): SettlementConfigView {
   r.offset += 64
   const poolsRequireGate = r.u8() !== 0
   const hooksAuthority = r.pubkey()
+  const expiryWindowSlots = r.u64()
+  const perMintAgentsRequired = r.u8() !== 0
   return {
     address: row.pubkey,
     authority,
     transferAgentSecp256k1,
     poolsRequireGate,
     hooksAuthority,
+    expiryWindowSlots,
+    perMintAgentsRequired,
   }
 }
 

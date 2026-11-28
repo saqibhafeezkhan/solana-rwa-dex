@@ -188,7 +188,7 @@ To mirror traditional capital market clearing cycles ($T+1$, $T+2$), trade outpu
 - **Per-Trade Settlement Vault PDA**: Derived as `[b"settlement", trade_id.to_le_bytes()]`. Records `(trade_id, taker, token_mint, amount, settlement_slot, expiry_slot, status, pool, refund_source)`.
 - **Fixed Escrow Authority**: Escrow token accounts are derived per trade as `[b"escrow", trade_id.to_le_bytes()]`, but owned by the fixed `[b"escrow_authority"]` PDA. This allows a single whitelist entry for `escrow_authority` to cover every trade under the transfer hook.
 - **Two Independent Release Gates**:
-  1. **Temporal Gate**: Must satisfy `settlement_slot <= Clock::slot < expiry_slot`. The window closes one program constant after T+N (`EXPIRY_WINDOW_SLOTS = 216 000`); past it the escrow is refund-only.
+  1. **Temporal Gate**: Must satisfy `settlement_slot <= Clock::slot < expiry_slot`. The window closes `config.expiry_window_slots` after T+N — `EXPIRY_WINDOW_SLOTS` (216 000) on a fresh config, rotatable by the authority via `set_expiry_window` (bounded 100 … 2 160 000) and fixed for a trade once its vault is created; past `expiry_slot` the escrow is refund-only.
   2. **Transfer Agent Cryptographic Gate**: Requires a valid 64-byte compact secp256k1 signature from the off-chain Transfer Agent, in low-s form (the high twin is rejected).
 - **Strict Preimage Binding**: The Transfer Agent signs `keccak256(trade_id || taker || mint || amount)`. The on-chain handler uses `solana-secp256k1-recover` to extract the public key $Q$ and asserts:
   $$Q == \text{agent key for this mint}$$

@@ -634,6 +634,92 @@ pub mod order_book {
         Ok(())
     }
 
+    /// Closes an expired order: the deadline cleanup path.
+    ///
+    /// `cancel_order` needs the maker's signature, so a maker who abandons an
+    /// order (or loses the key) would otherwise freeze that escrow and its rent
+    /// forever. Expiry already makes the order unfillable (`fill_order` requires
+    /// `now < expiry_timestamp`), so after the deadline anyone may sweep it.
+    ///
+    /// This is the order book's mirror of `settlement::refund_expired`: the
+    /// caller only triggers the cleanup and receives nothing. The whole escrow
+    /// balance and both rents go to the recorded maker, so a keeper can never
+    /// redirect a unit of someone else's capital - the same "refund only to the
+    /// recorded source" rule the clearinghouse uses.
+    ///
+    /// Not gated by KYC or by a pause: a pause stops new exposure, it never
+    /// traps an exit.
+    pub fn close_expired_order<'info>(ctx: Context<'info, CloseExpiredOrder<'info>>) -> Result<()> {
+        let now = Clock::get()?.unix_timestamp;
+        let maker_key = ctx.accounts.maker.key();
+        let escrow_mint_key = ctx.accounts.escrow_mint.key();
+        let order = &mut ctx.accounts.order;
+
+        require!(
+            now >= order.expiry_timestamp,
+            ErrorCode::OrderNotExpired
+        );
+        let expected_escrow_mint = match order.side {
+            Side::Ask => ctx.accounts.base_mint.key(),
+            Side::Bid => ctx.accounts.quote_mint.key(),
+        };
+        require_keys_eq!(
+            escrow_mint_key,
+            expected_escrow_mint,
+            ErrorCode::WrongEscrowMint
+        );
+
+        let order_info = order.to_account_info();
+        // Sweep the whole balance, exactly as `cancel_order` does: the ATA is
+        // publicly derivable, and the token program will not close a non-empty
+        // account, so refunding only `remaining_amount` would let a one-unit
+        // donation block the close and trap the escrow again.
+        let refund = ctx.accounts.escrow_token.amount;
+        if refund > 0 {
+            let bump = [order.bump];
+            let order_seeds: &[&[u8]] = &[
+                ORDER_SEED,
+                order.book.as_ref(),
+                maker_key.as_ref(),
+                &order.order_id.to_le_bytes(),
+                &bump,
+            ];
+            let signer_seeds: &[&[&[u8]]] = &[order_seeds];
+            transfer_checked(
+                &ctx.accounts.token_program,
+                &ctx.accounts.escrow_token,
+                &ctx.accounts.escrow_mint,
+                &ctx.accounts.maker_token.to_account_info(),
+                &order_info,
+                ctx.remaining_accounts,
+                signer_seeds,
+                refund,
+            )?;
+        }
+        order.remaining_amount = 0;
+
+        close_token_account(
+            &ctx.accounts.token_program,
+            &ctx.accounts.escrow_token,
+            &ctx.accounts.maker.to_account_info(),
+            &order_info,
+            &[&[
+                ORDER_SEED,
+                order.book.as_ref(),
+                maker_key.as_ref(),
+                &order.order_id.to_le_bytes(),
+                &[order.bump],
+            ]],
+        )?;
+
+        msg!(
+            "Order {} closed after expiry; {} refunded to the maker",
+            order.order_id,
+            refund
+        );
+        Ok(())
+    }
+
     /// Pauses or resumes the book. Pausing refuses new orders and fills;
     /// cancellations stay open so committed capital can always exit.
     pub fn set_paused(ctx: Context<Admin>, paused: bool) -> Result<()> {
@@ -934,6 +1020,63 @@ pub struct CancelOrder<'info> {
         bump = order.bump,
         has_one = book @ ErrorCode::WrongBook,
         constraint = order.owner == maker.key() @ ErrorCode::Unauthorized,
+    )]
+    pub order: Box<Account<'info, Order>>,
+
+    pub base_mint: Box<InterfaceAccount<'info, Mint>>,
+    pub quote_mint: Box<InterfaceAccount<'info, Mint>>,
+
+    /// The order's escrow mint: base for an ask, quote for a bid.
+    pub escrow_mint: Box<InterfaceAccount<'info, Mint>>,
+
+    #[account(
+        mut,
+        constraint = escrow_token.key() == get_associated_token_address_with_program_id(
+            &order.key(),
+            &escrow_mint.key(),
+            &token_program.key(),
+        ) @ ErrorCode::InvalidEscrowAccount,
+        token::mint = escrow_mint,
+        token::authority = order,
+    )]
+    pub escrow_token: Box<InterfaceAccount<'info, TokenAccount>>,
+
+    #[account(
+        mut,
+        token::mint = escrow_mint,
+        token::authority = maker,
+    )]
+    pub maker_token: Box<InterfaceAccount<'info, TokenAccount>>,
+
+    pub token_program: Interface<'info, TokenInterface>,
+    // Remaining accounts: the transfer-hook accounts for the escrow mint.
+}
+
+#[derive(Accounts)]
+pub struct CloseExpiredOrder<'info> {
+    /// CHECK: the order's recorded maker, and the only account any value may
+    /// reach. Deliberately **not** a signer - this path exists so an abandoned
+    /// order can be swept by anyone - and the seeds below prove the key is the
+    /// order's owner, so it cannot be substituted.
+    #[account(mut)]
+    pub maker: UncheckedAccount<'info>,
+
+    #[account(
+        seeds = [BOOK_SEED, base_mint.key().as_ref(), quote_mint.key().as_ref()],
+        bump = book.bump,
+        constraint = book.mint_base == base_mint.key() @ ErrorCode::WrongBook,
+        constraint = book.mint_quote == quote_mint.key() @ ErrorCode::WrongBook,
+    )]
+    pub book: Box<Account<'info, Book>>,
+
+    /// Closed by Anchor, so its rent goes back to the maker with the refund.
+    #[account(
+        mut,
+        close = maker,
+        seeds = [ORDER_SEED, book.key().as_ref(), maker.key().as_ref(), &order.order_id.to_le_bytes()],
+        bump = order.bump,
+        has_one = book @ ErrorCode::WrongBook,
+        constraint = order.owner == maker.key() @ ErrorCode::WrongMaker,
     )]
     pub order: Box<Account<'info, Order>>,
 
@@ -1304,6 +1447,11 @@ pub enum ErrorCode {
     RailAccountUnexpected,
     #[msg("The new authority cannot be the default pubkey")]
     InvalidAuthority,
+    // Appended last on purpose: Anchor derives each code from the variant's
+    // position, so inserting earlier would renumber every code after it and
+    // silently change what existing clients and tests map.
+    #[msg("The order has not expired yet: only its maker can cancel it now")]
+    OrderNotExpired,
 }
 
 #[cfg(test)]
