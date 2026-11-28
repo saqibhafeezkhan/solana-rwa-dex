@@ -840,7 +840,8 @@ price, original/remaining amount, cumulative legs and expiry.
 fill takes one order. No maker fee or minimum fill. No oracle/circuit breaker:
 protection is the maker's price and the taker's `max_counter_amount`. No events;
 indexers watch order and vault state. The book cannot be closed or migrated, and
-cancellation is maker-only.
+cancellation is maker-only while an order is live (after expiry anyone may call
+`close_expired_order`, which pays the maker).
 
 **Verification.** 5 unit tests pin the pricing legs and rounding; 10 LiteSVM
 e2e cases cover partial fills, both sides, refunds, dust-proof cancellation, the
@@ -1200,21 +1201,29 @@ a feature:
   PDA whichever pool wired the trade (the hook resolves an escrow transfer from
   the token accounts' owners, not the two wallets the trader moves the
   funds between).
-- **Transfer Agent key is global with optional per-mint overrides.** The
+- **Per-mint Transfer Agent overrides are opt-in enforcement.** The
   `[b"agent", mint]` account is only honoured when the caller passes it to
-  `settle`; a client that omits it silently falls back to the config key, so the
-  override is an operational detail rather than an enforced policy.
-- **The settlement expiry window is a program constant.** Every trade expires
-  `EXPIRY_WINDOW_SLOTS` (216 000) after its settlement slot; a desk that needs a
-  different window must upgrade the program.
+  `settle`, so by default a client that omits it falls back to the config key.
+  The config authority can make that impossible with `set_agent_policy(true)`,
+  after which an omitted override fails closed (`MintAgentRequired`). Mints with
+  no override cannot settle while the policy is on.
+- **The settlement expiry window defaults to a constant but is configurable.**
+  A fresh config expires every trade `EXPIRY_WINDOW_SLOTS` (216 000) after its
+  settlement slot; `set_expiry_window` rotates that horizon without an upgrade,
+  bounded to 100 … 2 160 000 slots. The window applies to trades initiated
+  afterwards — a live vault keeps the `expiry_slot` it was created with — and it
+  is program-wide rather than per trade, because a per-trade window would add an
+  argument to every AMM/hooks CPI.
 - **`hooks` uses a single global hook authority**; production would namespace it
   per pool.
 - **No protocol fee / treasury cut** in the AMM engines or the order book.
 - **The order book has no matching engine or routing.** A taker fills one order
   per instruction; there is no price-time queue, order crossing, or multi-order
   fill, and the book never queries an oracle. `trade_id` is caller-named, so a
-  repeated id fails closed in the settlement vault's `init`; cancellation is
-  maker-only, so an abandoned order's rent is not recoverable by anyone else.
+  repeated id fails closed in the settlement vault's `init`. Cancellation is
+  maker-only while an order is live, but `close_expired_order` lets anyone sweep
+  an expired order once its deadline passes — the whole escrow and both rents go
+  to the recorded maker, so cleanup needs no maker cooperation.
 - **No anchor events** — observability is account-state based.
 
 **Engine-level**

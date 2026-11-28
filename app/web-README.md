@@ -3,7 +3,7 @@
 This file is a leftover from before the frontend lived inside `app/web/`. The
 frontend is **not** built from this folder, and nothing here is loaded by it.
 
-The real documentation is [`app/web/README.md`](./app/web/README.md): stack,
+The real documentation is [`app/web/README.md`](web/README.md): stack,
 localnet bootstrap, seeding, the manual-trade and orders flows, and the test
 commands.
 

@@ -9,6 +9,7 @@
 import { PublicKey } from '@solana/web3.js'
 import {
   orderBookCancelOrder,
+  orderBookCloseExpiredOrder,
   orderBookCreateOrder,
   orderBookFillOrder,
   orderBookInitialize,
@@ -52,6 +53,10 @@ export function createOrdersModule(ctx: SdkContext) {
     cancelOrder: (args: OrderBookCancelArgs, tx?: TxOptions) =>
       sendBuilt(ctx, orderBookCancelOrder(args), tx),
 
+    /** Deadline cleanup: permissionless after expiry, and every unit goes to the maker. */
+    closeExpiredOrder: (args: OrderBookCancelArgs, tx?: TxOptions) =>
+      sendBuilt(ctx, orderBookCloseExpiredOrder(args), tx),
+
     setPaused: (book: PublicKey, authority: PublicKey, paused: boolean, tx?: TxOptions) =>
       sendBuilt(ctx, orderBookSetPaused(book, authority, paused), tx),
 
@@ -67,6 +72,7 @@ export function createOrdersModule(ctx: SdkContext) {
       createOrder: orderBookCreateOrder,
       fillOrder: orderBookFillOrder,
       cancelOrder: orderBookCancelOrder,
+      closeExpiredOrder: orderBookCloseExpiredOrder,
       setPaused: orderBookSetPaused,
       setAuthority: orderBookSetAuthority,
     },

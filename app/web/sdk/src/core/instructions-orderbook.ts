@@ -312,6 +312,43 @@ export async function orderBookCancelOrder(args: OrderBookCancelArgs) {
 }
 
 // -----------------------------------------------------------------------
+// close_expired_order (permissionless, after expiry)
+// -----------------------------------------------------------------------
+
+/**
+ * Deadline cleanup: anyone may close an order once it has expired, and the
+ * whole escrow plus both rents go to the recorded maker. The `maker` account is
+ * deliberately **not** a signer — the caller receives nothing, so it can never
+ * redirect someone else's capital.
+ */
+export async function orderBookCloseExpiredOrder(args: OrderBookCancelArgs) {
+  const book = orderBook(args.baseMint, args.quoteMint)
+  const order = orderBookOrder(book, args.maker, args.orderId)
+  const escrowMint = args.side === 'ask' ? args.baseMint : args.quoteMint
+  const keys: AccountKey[] = [
+    { pubkey: args.maker, isSigner: false, isWritable: true },
+    { pubkey: book, isSigner: false, isWritable: false },
+    { pubkey: order, isSigner: false, isWritable: true },
+    { pubkey: args.baseMint, isSigner: false, isWritable: false },
+    { pubkey: args.quoteMint, isSigner: false, isWritable: false },
+    { pubkey: escrowMint, isSigner: false, isWritable: false },
+    {
+      pubkey: ata(order, escrowMint, args.tokenProgramId),
+      isSigner: false,
+      isWritable: true,
+    },
+    {
+      pubkey: ata(args.maker, escrowMint, args.tokenProgramId),
+      isSigner: false,
+      isWritable: true,
+    },
+    { pubkey: args.tokenProgramId, isSigner: false, isWritable: false },
+  ]
+  keys.push(...(args.hookAccounts ?? []))
+  return ix('close_expired_order', keys, () => {})
+}
+
+// -----------------------------------------------------------------------
 // admin
 // -----------------------------------------------------------------------
 

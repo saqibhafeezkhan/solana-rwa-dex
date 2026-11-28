@@ -21,8 +21,11 @@ import {
   kycConfig,
   kycMint,
   orderBook,
+  orderBookCloseExpiredOrder,
   orderBookOrder,
   railWiring,
+  settlementSetAgentPolicy,
+  settlementSetExpiryWindow,
 } from '@rwa-dex/sdk'
 import { clmmSwap } from '@rwa-dex/sdk'
 
@@ -366,5 +369,51 @@ describe('sdk helpers', () => {
         hooksAuthority: PublicKey.default,
       }),
     ).toEqual({ kycConfig: false, oracle: false, settlement: false })
+  })
+})
+
+describe('new protocol instructions', () => {
+  // Pinned to the on-chain discriminators (`sha256("global:<name>")[0..8]`), so a
+  // renamed or mistyped instruction fails here instead of as a silent no-op on
+  // the cluster. The same bytes are asserted from the Rust side in
+  // `tests/e2e/tests/{settlement,order_book}.rs`.
+  const DISCRIMINATOR: Record<string, number[]> = {
+    close_expired_order: [205, 27, 199, 110, 149, 40, 220, 44],
+    set_expiry_window: [134, 87, 4, 229, 237, 60, 50, 97],
+    set_agent_policy: [138, 209, 250, 191, 75, 33, 132, 162],
+  }
+
+  test('close_expired_order leaves the maker unsigned', async () => {
+    const baseMint = Keypair.generate().publicKey
+    const quoteMint = Keypair.generate().publicKey
+    const maker = Keypair.generate().publicKey
+    const ix = await orderBookCloseExpiredOrder({
+      maker,
+      baseMint,
+      quoteMint,
+      orderId: 7n,
+      side: 'ask',
+      tokenProgramId: TOKEN_2022_PROGRAM_ID,
+    })
+
+    expect([...ix.data.subarray(0, 8)]).toEqual(DISCRIMINATOR.close_expired_order)
+    const makerMeta = ix.keys.find((key) => key.pubkey.equals(maker))
+    expect(makerMeta?.isSigner).toBe(false)
+    expect(makerMeta?.isWritable).toBe(true)
+  })
+
+  test('the settlement policy calls encode their arguments', async () => {
+    const authority = Keypair.generate().publicKey
+
+    const window = await settlementSetExpiryWindow(authority, 86_400n)
+    expect([...window.data.subarray(0, 8)]).toEqual(DISCRIMINATOR.set_expiry_window)
+    expect(new DataView(window.data.buffer, window.data.byteOffset + 8, 8).getBigUint64(
+      0,
+      true,
+    )).toBe(86_400n)
+
+    const policy = await settlementSetAgentPolicy(authority, true)
+    expect([...policy.data.subarray(0, 8)]).toEqual(DISCRIMINATOR.set_agent_policy)
+    expect(policy.data[8]).toBe(1)
   })
 })

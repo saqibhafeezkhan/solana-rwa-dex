@@ -128,6 +128,17 @@ pub const HOOKS_PROGRAM_ID: Pubkey = pubkey!("B5thQMyLNmPsgWVnsscaP4BFUMVW7QFwnu
 /// carry `settlement_slots`) did not have to change.
 pub const EXPIRY_WINDOW_SLOTS: u64 = 216_000;
 
+/// Bounds on the config's `expiry_window_slots`.
+///
+/// The window is how long a `Pending` trade can still be released before it
+/// becomes refund-only. It used to be the fixed `EXPIRY_WINDOW_SLOTS`, which
+/// meant a desk needing a different clearing horizon had to upgrade the
+/// program. It is now a config field the authority can rotate, bounded here:
+/// a floor so a typo cannot close the release window before a Transfer Agent
+/// could plausibly sign, and a ceiling so a typo cannot lock escrow for years.
+pub const MIN_EXPIRY_WINDOW_SLOTS: u64 = 100; // ~40 s at 400 ms slots
+pub const MAX_EXPIRY_WINDOW_SLOTS: u64 = 2_160_000; // ~10 days
+
 /// secp256k1 curve order / 2, big-endian. `settle` rejects `s > n/2` so a
 /// signature has exactly one valid form (no `(s, n-s)` twin), which matters if
 /// signatures are kept as compliance/audit artifacts.
@@ -339,6 +350,8 @@ pub mod settlement {
         config.transfer_agent_secp256k1 = [0u8; 64]; // Not set until `set_transfer_agent`
         config.hooks_authority = Pubkey::default(); // Not set until `set_hooks_authority`
         config.pools_require_gate = u8::from(pools_require_gate);
+        config.expiry_window_slots = EXPIRY_WINDOW_SLOTS;
+        config.per_mint_agents_required = 0; // Off until `set_agent_policy`
         config.bump = ctx.bumps.settlement_config;
 
         msg!(
@@ -377,6 +390,43 @@ pub mod settlement {
         ctx.accounts.settlement_config.transfer_agent_secp256k1 = agent_secp256k1_pubkey;
 
         msg!("Transfer Agent secp256k1 key updated");
+        Ok(())
+    }
+
+    /// Sets the clearing horizon: the slots between a trade's `settlement_slot`
+    /// and its refund deadline.
+    ///
+    /// Only the config authority can call this. The window applies to trades
+    /// initiated after the call - a live vault keeps the `expiry_slot` it was
+    /// created with, so changing the policy can never shorten a trade already
+    /// in flight. Bounded by [`MIN_EXPIRY_WINDOW_SLOTS`] /
+    /// [`MAX_EXPIRY_WINDOW_SLOTS`] so a typo cannot close the release window
+    /// before a Transfer Agent could sign, or lock escrow for years.
+    pub fn set_expiry_window(ctx: Context<SetExpiryWindow>, window_slots: u64) -> Result<()> {
+        require!(
+            (MIN_EXPIRY_WINDOW_SLOTS..=MAX_EXPIRY_WINDOW_SLOTS).contains(&window_slots),
+            ErrorCode::InvalidExpiryWindow
+        );
+
+        ctx.accounts.settlement_config.expiry_window_slots = window_slots;
+
+        msg!("Settlement expiry window set to {} slots", window_slots);
+        Ok(())
+    }
+
+    /// Turns "every settle must name the mint's Transfer Agent" on or off.
+    ///
+    /// Only the config authority can call this. While on, `settle` refuses a
+    /// trade whose `[b"agent", mint]` override account is not supplied
+    /// (`MintAgentRequired`), so the clearing party for a mint is enforced by
+    /// the program instead of depending on a client remembering to pass it.
+    pub fn set_agent_policy(ctx: Context<SetExpiryWindow>, per_mint_required: bool) -> Result<()> {
+        ctx.accounts.settlement_config.per_mint_agents_required = u8::from(per_mint_required);
+
+        msg!(
+            "Per-mint agent overrides required: {}",
+            per_mint_required
+        );
         Ok(())
     }
 
@@ -483,11 +533,18 @@ pub mod settlement {
             vault.token_mint = ctx.accounts.token_mint.key();
             vault.amount = 0;
             vault.settlement_slot = settlement_slot;
-            // The release window closes one constant window after T+N; past it
-            // only `refund_expired` can move the escrow, so a Pending trade can
-            // no longer be stranded (nor released) indefinitely.
+            // The release window closes one configured window after T+N; past
+            // it only `refund_expired` can move the escrow, so a Pending trade
+            // can no longer be stranded (nor released) indefinitely. The window
+            // is read from the config so a desk can change its clearing
+            // horizon with `set_expiry_window` instead of an upgrade.
+            let window = if ctx.accounts.settlement_config.expiry_window_slots == 0 {
+                EXPIRY_WINDOW_SLOTS
+            } else {
+                ctx.accounts.settlement_config.expiry_window_slots
+            };
             vault.expiry_slot = settlement_slot
-                .checked_add(EXPIRY_WINDOW_SLOTS)
+                .checked_add(window)
                 .ok_or(ErrorCode::InvalidSettlementSlot)?;
             vault.status = SettlementStatus::Pending;
             vault.pool = pool.unwrap_or_default();
@@ -626,6 +683,15 @@ pub mod settlement {
         require!(
             clock.slot >= ctx.accounts.settlement_vault.settlement_slot,
             ErrorCode::SettlementPeriodNotOver
+        );
+
+        // 2b. When the deployment requires per-mint agents, the override account
+        //     is not optional: omitting it would silently fall back to the
+        //     global key and bypass the mint's own Transfer Agent.
+        require!(
+            ctx.accounts.settlement_config.per_mint_agents_required == 0
+                || ctx.accounts.mint_agent.is_some(),
+            ErrorCode::MintAgentRequired
         );
 
         // 2a. Reject high-`s` forms of an otherwise valid signature: the curve
@@ -1015,11 +1081,25 @@ pub struct SettlementConfig {
     /// authority so hook-routed swap output can be escrowed. The default
     /// pubkey disables hook routing.
     pub hooks_authority: Pubkey,
+    /// Slots between a trade's `settlement_slot` and its `expiry_slot`, i.e. how
+    /// long a `Pending` trade stays releasable before it becomes refund-only.
+    /// `0` is read as the legacy [`EXPIRY_WINDOW_SLOTS`] default, so a config
+    /// written before this field existed keeps its old behaviour.
+    pub expiry_window_slots: u64,
+    /// `1` when `settle` must be handed the mint's `[b"agent", mint]` override.
+    ///
+    /// The override is an optional account, so a caller that omits it silently
+    /// fell back to the global key - the policy was an operational habit rather
+    /// than an enforced rule. With this set, omission fails closed
+    /// (`MintAgentRequired`), which is what makes "this mint is cleared by its
+    /// own Transfer Agent" a guarantee. Mints with no override cannot settle
+    /// while it is on, so it is opt-in per deployment.
+    pub per_mint_agents_required: u8,
     pub bump: u8,
 }
 
 impl SettlementConfig {
-    pub const LEN: usize = 8 + 32 + 64 + 1 + 32 + 1;
+    pub const LEN: usize = 8 + 32 + 64 + 1 + 32 + 8 + 1 + 1;
 }
 
 /// Per-mint Transfer Agent override. The config's `transfer_agent_secp256k1` is
@@ -1070,6 +1150,19 @@ pub struct Initialize<'info> {
     pub program_data: UncheckedAccount<'info>,
 
     pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct SetExpiryWindow<'info> {
+    #[account(
+        mut,
+        seeds = [b"config"],
+        bump = settlement_config.bump,
+        has_one = authority @ ErrorCode::Unauthorized
+    )]
+    pub settlement_config: Account<'info, SettlementConfig>,
+
+    pub authority: Signer<'info>,
 }
 
 #[derive(Accounts)]
@@ -1533,6 +1626,12 @@ pub enum ErrorCode {
     StillPending,
     #[msg("The new authority cannot be the default pubkey")]
     InvalidAuthority,
+    // Appended last on purpose: Anchor derives each code from the variant's
+    // position, so inserting earlier would renumber every code after it.
+    #[msg("The expiry window is outside the allowed range")]
+    InvalidExpiryWindow,
+    #[msg("This mint must be settled through its per-mint agent override account")]
+    MintAgentRequired,
 }
 
 #[cfg(test)]
@@ -1573,7 +1672,7 @@ mod tests {
         // 32 refund_source + 1 bump.
         assert_eq!(SettlementVault::LEN, 170);
         assert_eq!(MintAgentKey::LEN, 73);
-        assert_eq!(SettlementConfig::LEN, 138);
+        assert_eq!(SettlementConfig::LEN, 138 + 8 + 1);
     }
 
     #[test]

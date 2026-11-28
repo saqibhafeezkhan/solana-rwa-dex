@@ -80,6 +80,34 @@ export async function settlementSetAuthority(authority: PublicKey, newAuthority:
   )
 }
 
+/**
+ * Sets the clearing horizon: the slots between a trade's settlement slot and its
+ * refund deadline. Config-authority only, bounded by the program (100 … 2 160 000
+ * slots) and applied to trades initiated **after** the call.
+ */
+export async function settlementSetExpiryWindow(authority: PublicKey, windowSlots: bigint) {
+  const keys: AccountKey[] = [
+    { pubkey: settlementConfig(), isSigner: false, isWritable: true },
+    { pubkey: authority, isSigner: true, isWritable: false },
+  ]
+  return instruction(SETTLEMENT_PROGRAM_ID, 'set_expiry_window', keys, (w) => w.u64(windowSlots))
+}
+
+/**
+ * Turns "every settle must name the mint's Transfer Agent override" on or off.
+ * While on, `settle` refuses a trade whose `[b"agent", mint]` account is not
+ * supplied, instead of silently falling back to the global key.
+ */
+export async function settlementSetAgentPolicy(authority: PublicKey, perMintRequired: boolean) {
+  const keys: AccountKey[] = [
+    { pubkey: settlementConfig(), isSigner: false, isWritable: true },
+    { pubkey: authority, isSigner: true, isWritable: false },
+  ]
+  return instruction(SETTLEMENT_PROGRAM_ID, 'set_agent_policy', keys, (w) =>
+    w.bool(perMintRequired),
+  )
+}
+
 /** The uncompressed 64-byte secp256k1 public key (x || y, no 0x04 prefix). */
 export async function settlementSetTransferAgent(authority: PublicKey, secp256k1Pubkey: Uint8Array) {
   if (secp256k1Pubkey.length !== 64) {

@@ -45,7 +45,7 @@ place.
 
 ### 1. The signed message
 
-The Transfer Agent signs a 104-byte preimage, hashed with **keccak256**:
+The Transfer Agent signs an 80-byte preimage, hashed with **keccak256**:
 
 ```
 preimage  =  trade_id.to_le_bytes()   ( 8 bytes)   // vault.trade_id
@@ -109,14 +109,14 @@ Trade 1: Institution B buys 500 000 000 units of an RWA mint, and the AMM routes
 | :--- | :--- | :--- |
 | Config PDA seed | `b"config"` | Single global `SettlementConfig`. |
 | Vault PDA seed | `b"settlement"` | Followed by the 8-byte little-endian `trade_id`. |
-| Signed preimage | `104` bytes | `8 + 32 + 32 + 8` as laid out in §1. |
+| Signed preimage | `80` bytes | `8 + 32 + 32 + 8` as laid out in §1. |
 | Hash function | `keccak256` | `solana-keccak-hasher`; matches the recovery syscall's expectations. |
 | Agent key format | `[u8; 64]` | Uncompressed secp256k1 public key (`x \|\| y`) — not compressed (33 B), not an Ethereum address (20 B). |
 | Recovery id | `0..=3` | Passed as `u8`; only used to reconstruct `Q`. |
 | `SettlementVault::LEN` | `170` bytes | 8 discriminator + 8 + 32 + 32 + 8 + 8 + 8 + 1 + 32 + 32 + 1. |
 | `SettlementConfig::LEN` | `138` bytes | 8 discriminator + 32 + 64 + 1 + 32 + 1. |
 | `MintAgentKey::LEN` | `73` bytes | 8 discriminator + 64-byte secp256k1 key + 1 bump. |
-| `EXPIRY_WINDOW_SLOTS` | `216_000` | Slots after `settlement_slot` at which a still-`Pending` escrow can only be refunded (≈ one day at 2.5 slots/s). Fixed in the program, so the AMM/hooks CPIs did not need a new argument. |
+| `EXPIRY_WINDOW_SLOTS` | `216_000` | Default slots after `settlement_slot` at which a still-`Pending` escrow can only be refunded (≈ one day at 2.5 slots/s). The live value is `config.expiry_window_slots`, rotatable by `set_expiry_window`. Fixed as the initial value in the program, so the AMM/hooks CPIs did not need a new argument. |
 | Mint agent PDA seed | `b"agent"` | Followed by the mint pubkey; a per-mint Transfer Agent override. |
 
 Rent: creating one vault PDA costs ≈ 0.0028 SOL rent-exempt (170-byte account); the escrow token account ≈ 0.002 SOL. In the hooks flow both are charged to the hook authority PDA (see the Hooks program README), while `close_settlement` pays the reclaimed rent to the **config authority** — so the hook authority PDA funds every routed trade's rent and does not get it back (S-4). Keep it funded with `hooks::fund_hook_authority`; a surplus there is inert, not lost to an attacker.
@@ -181,7 +181,7 @@ Rent: creating one vault PDA costs ≈ 0.0028 SOL rent-exempt (170-byte account)
 | `token_mint` | `Pubkey` | Mint of the escrowed token; all downstream token accounts are checked against it. |
 | `amount` | `u64` | Escrowed amount — what the escrow account actually **received** at initiation (measured, not assumed). |
 | `settlement_slot` | `u64` | Absolute unlock slot (T+N). |
-| `expiry_slot` | `u64` | Absolute slot after which a still-`Pending` escrow can only be refunded (`settlement_slot + EXPIRY_WINDOW_SLOTS`). |
+| `expiry_slot` | `u64` | Absolute slot after which a still-`Pending` escrow can only be refunded (`settlement_slot + config.expiry_window_slots` at the time of initiation). |
 | `status` | `SettlementStatus` | `Pending` / `Settled` / `Cancelled` / `Expired`; everything but `Pending` is terminal. |
 | `pool` | `Pubkey` | The AMM pool PDA that initiated the trade, or the default pubkey on the standalone path; only it may cancel via the pool path. |
 | `refund_source` | `Pubkey` | The token account that funded the escrow. The account `cancel_settlement` and `refund_expired` refund to — **except** on a settlement-routed trade, where the funder is the hooks program's custody ATA (an account nothing can pay out of) and the refund goes to the recorded `taker` instead (S-1). |
@@ -255,7 +255,7 @@ pub fn settle(ctx: Context<Settle>, signature: [u8; 64], recovery_id: u8) -> Res
 Releases the escrow. **No signer is required** — the recovered signature is the authorization.
 
 * **Parameters**: `signature: [u8; 64]` (compact `r || s`), `recovery_id: u8` (0–3).
-* **Flow**: status must be `Pending` (`AlreadySettled`) → the trade must still be inside its release window: `slot < expiry_slot` (`SettlementExpired`) and `slot >= settlement_slot` (`SettlementPeriodNotOver`) → the signature must be **low-s** (`HighSignatureS`; each authorization then has exactly one wire form for audit logs) → rebuild the 104-byte preimage from the vault's own `trade_id` / `taker` / `token_mint` / `amount` → `keccak256` → `secp256k1_recover` → compare against the mint's agent override when one was passed, otherwise the config's global key (`SignatureVerificationFailed` / `UnauthorizedTransferAgent` / `InvalidMintAgent`) → move the full `amount` to the taker's account with `transfer_checked`, signed by the escrow authority PDA (`[b"escrow_authority", bump]`) → mark `Settled`.
+* **Flow**: status must be `Pending` (`AlreadySettled`) → the trade must still be inside its release window: `slot < expiry_slot` (`SettlementExpired`) and `slot >= settlement_slot` (`SettlementPeriodNotOver`) → the signature must be **low-s** (`HighSignatureS`; each authorization then has exactly one wire form for audit logs) → rebuild the 80-byte preimage from the vault's own `trade_id` / `taker` / `token_mint` / `amount` → `keccak256` → `secp256k1_recover` → compare against the mint's agent override when one was passed, otherwise the config's global key (`SignatureVerificationFailed` / `UnauthorizedTransferAgent` / `InvalidMintAgent`) → move the full `amount` to the taker's account with `transfer_checked`, signed by the escrow authority PDA (`[b"escrow_authority", bump]`) → mark `Settled`.
 * **Validations**: `vault_token_account` mint/owner checks as above; `taker_token_account` mint == the vault's mint and owner == the vault's recorded `taker` (`InvalidTakerTokenAccount`) — the payout address is therefore pinned to the taker the Transfer Agent signed for; `token_mint.key() == vault.token_mint` (`MintMismatch`); a supplied `mint_agent` must be the canonical `[b"agent", mint]` PDA (`InvalidMintAgent`), so a caller cannot substitute a key of their choosing.
 * **Accounts**: `settlement_vault` (mut), `settlement_config`, `mint_agent` (optional — the settlement program ID is Anchor's `None` sentinel), `token_mint`, `vault_token_account` (mut), `escrow_authority`, `taker_token_account` (mut), `token_program` (Interface), then `remaining_accounts` (the release transfer's hook accounts — here the **escrow** is the sender, so that side's entry is the escrow authority's own).
 * **Note**: the release window is closed — a trade not released before `expiry_slot` can only be refunded by `refund_expired`.
@@ -314,6 +314,38 @@ Per-mint Transfer Agent overrides, config-authority only. `set_mint_agent` creat
 * **What `settle` does with it**: the account is *optional*. Omitting it — passing the settlement program ID in its place, Anchor's `Option` sentinel — uses the config's global key; passing it switches that one mint to the override, and the supplied account is pinned to the canonical PDA first (`InvalidMintAgent`). Every other check (low-s, the signed preimage, `UnauthorizedTransferAgent`) is unchanged, so an override is a key rotation for one mint, not a second policy.
 * **Operational shape**: a desk overrides a mint when a different regulated party clears that asset class. There is no expiry — an override stays until `clear_mint_agent` — so treat the PDA's key as the authoritative one for that mint and audit it alongside the config's global key.
 * **Tested**: `tests/e2e/tests/settlement.rs` installs an override and proves the global key no longer releases that mint's trade while the per-mint key does, refuses a non-authority `set`, rejects an all-zero key, and checks that `clear` closes the PDA, returns its rent and restores the global key for the next `settle`.
+
+### 9. `set_expiry_window(window_slots: u64)` / `set_agent_policy(per_mint_required: bool)`
+
+```rust
+pub fn set_expiry_window(ctx: Context<SetExpiryWindow>, window_slots: u64) -> Result<()>
+pub fn set_agent_policy(ctx: Context<SetExpiryWindow>, per_mint_required: bool) -> Result<()>
+```
+
+Config-authority only clearinghouse policy. Both replace what used to be a
+constant or a convention.
+
+* **`set_expiry_window`** writes `config.expiry_window_slots`, the slots between a
+trade's `settlement_slot` and its `expiry_slot`. Bounded to
+`MIN_EXPIRY_WINDOW_SLOTS … MAX_EXPIRY_WINDOW_SLOTS` (100 … 2 160 000) so a typo
+cannot close the release window before a Transfer Agent could sign, or lock
+escrow for years; anything else is `InvalidExpiryWindow`. It applies to trades
+**initiated after** the call — a live vault keeps the `expiry_slot` it was
+created with, so a policy change can never shorten a trade in flight.
+
+* **`set_agent_policy(true)`** sets `config.per_mint_agents_required`. While on,
+`settle` refuses a trade whose `[b"agent", mint]` override account was not
+supplied (`MintAgentRequired`), instead of silently falling back to the global
+key. That turns "this mint is cleared by its own Transfer Agent" into a program
+rule rather than a client convention. A mint with no override cannot settle
+while the policy is on, so it is opt-in per deployment.
+
+* **Accounts**: `settlement_config` (mut, seeds `[b"config"]`), `authority`
+(signer; `has_one = authority`, `Unauthorized`).
+* **Tested**: `tests/e2e/tests/settlement.rs` pins the default window, a rotated
+window applying only to new trades, both bounds, non-authority refusal, and that
+an omitted override is refused once the policy is on but still settles when the
+mint's own key is passed.
 
 ---
 
@@ -585,7 +617,7 @@ The **escrow is a participant** as far as the hook is concerned: it checks both 
 3. **`trade_id` is forever.** The PDA `init` makes every id single-use across the program's lifetime, including after `Settled`/`Cancelled`. Make your off-chain trade registry the source of uniqueness (a counter, or a hash of the trade ticket).
 4. **Slots, not seconds.** Pass the *absolute* unlock slot to `initiate_settlement`; the Hooks program computes it from a relative `settlement_slots` for you. Slot pacing wobbles — do not promise wall-clock settlement times derived from slots.
 5. **The signature binds `(trade_id, taker, mint, amount)` — nothing else.** It does not bind the settlement slot, the expiry slot or any account addresses of the settlement program. A captured signature is valid only for its exact trade, and only while that trade is `Pending` inside its release window — after `expiry_slot` the escrow can only be refunded, so the signature becomes unusable.
-6. **keccak256 of the raw preimage.** Ethereum's `personal_sign` / `eth_sign` wrappers prepend a message prefix and will never verify. Hash exactly the 104 bytes of §1.
+6. **keccak256 of the raw preimage.** Ethereum's `personal_sign` / `eth_sign` wrappers prepend a message prefix and will never verify. Hash exactly the 80 bytes of §1.
 7. **Uncompressed key format.** `set_transfer_agent` wants 64 bytes `x || y`. Compressed (33 B) keys and Ethereum addresses (20 B) are the classic integration bug.
 8. **Permissionless `settle` is a feature.** No wallet is required to submit — which means keepers can settle on schedule, and nobody can front-run the payout to a different address: the taker token account must be owned by the vault's recorded `taker`.
 9. **Global key plus per-mint overrides.** The config holds the fallback secp256k1 key; `set_mint_agent` installs a `[b"agent", mint]` key that `settle` prefers when that account is passed. Rotating either invalidates nothing already released (each trade settles once), and old signatures fail after rotation — usually the point. Remember to pass the override account: without it `settle` silently checks the global key.
@@ -658,9 +690,9 @@ bun run bootstrap:localnet     # deploys and seeds, then exercises every builder
 
 * **One fixed escrow authority.** Every escrow token account is owned by `[b"escrow_authority"]`, so the whitelist needs one entry for the escrow side, not one per trade. The trade identity remains in the per-trade vault and `[b"escrow", trade_id_le]` account. A root rotation still invalidates every member's entry until it is refreshed — that is inherent to the Merkle whitelist, not to the escrow model.
 * **Low-s is enforced.** `settle` rejects `s > n/2` (`HighSignatureS`), so each authorization has exactly one wire form — which is what an audit log needs.
-* **Per-mint keys are opt-in.** An override only applies when `settle` is handed the `[b"agent", mint]` account; a client that omits it falls back to the global key. That is deliberate (the account list is the caller's statement of which compliance regime applies), but worth a client-side check.
+* **Per-mint keys are opt-in, and the policy is enforceable.** An override only applies when `settle` is handed the `[b"agent", mint]` account; a client that omits it falls back to the global key. `set_agent_policy(true)` removes that fallback for the whole deployment: `settle` then requires the override account (`MintAgentRequired`), so a mint without one cannot settle at all. Use it when "this mint is cleared by its own Transfer Agent" must be a guarantee rather than a convention.
 * **Refunds return to the funder, or to the taker when routed.** `cancel_settlement` and `refund_expired` pay `refund_source` — the account that funded the escrow — and, on a settlement-routed trade where that funder is the hooks custody ATA, the vault's recorded `taker` instead. There is no third option: a desk that needs a *different* destination has to make a separate transfer afterwards.
-* **The deadline is a program constant.** `EXPIRY_WINDOW_SLOTS` (216 000) is fixed for every trade rather than chosen per trade, so the AMM/hooks CPIs did not need a new argument. A desk that needs a different window must upgrade the program. `refund_expired` is permissionless, so a keeper can crank it; the destination is derived on chain from `refund_source` / `taker`.
+* **The deadline is configurable, not per trade.** `config.expiry_window_slots` defaults to `EXPIRY_WINDOW_SLOTS` (216 000) and the authority rotates it with `set_expiry_window`, bounded to `MIN_EXPIRY_WINDOW_SLOTS … MAX_EXPIRY_WINDOW_SLOTS` (100 … 2 160 000). It applies to trades initiated after the call — a live vault keeps the `expiry_slot` it was created with, so a policy change cannot shorten a trade in flight. It is program-wide rather than per trade because a per-trade window would add an argument to every AMM/hooks CPI. `refund_expired` is permissionless, so a keeper can crank it; the destination is derived on chain from `refund_source` / `taker`.
 * **One amount per trade.** The escrowed amount is explicit and measured, but a trade cannot be partially escrowed, partially settled, or split between venue and desk — one vault per trade, released whole.
 * **No events.** State transitions are `msg!`-logged only; indexers should watch for vault PDA creation and status changes rather than waiting for Anchor events.
 * **Rent reclamation is manual.** Settling/cancelling does not automatically close the vault account or escrow token account in the same transaction (preserving the terminal record on-chain for audit inspection). The config authority reclaims both the vault PDA and escrow token account rent by calling `close_settlement` once the trade is terminal (`Settled`, `Cancelled`, or `Expired`).

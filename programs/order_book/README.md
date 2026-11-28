@@ -328,7 +328,40 @@ Cancelling a fully filled order is the normal cleanup path: nothing is refunded,
 but both accounts still close. Cancellation is not blocked by expiry, KYC or a
 pause — an exit must never be trapped.
 
-### 5. `set_paused(paused: bool)` / `set_authority(new_authority: Pubkey)`
+### 5. `close_expired_order()`
+
+Permissionless cleanup for an abandoned order: after `expiry_timestamp` anyone
+may sweep the escrow and close both accounts, and every unit goes to the maker.
+
+| Account | W/S | Constraint |
+| :--- | :--- | :--- |
+| `maker` | W | **not a signer**; the order PDA's owner, and the only account value may reach |
+| `book` | — | seeds |
+| `order` | W | `close = maker`, seeds, `has_one = book` |
+| `base_mint`, `quote_mint` | — | book pair |
+| `escrow_mint` | — | the order's side's mint |
+| `escrow_token` | W | the order PDA's ATA for `escrow_mint` |
+| `maker_token` | W | `token::mint = escrow_mint`, `token::authority = maker` |
+| `token_program` | — | escrow mint's token program |
+| remaining | — | transfer-hook accounts for the escrow mint |
+
+`cancel_order` needs the maker's signature, so a maker who abandons an order — or
+loses the key — would otherwise freeze that escrow and its rent forever. Expiry
+already makes an order unfillable (`fill_order` requires
+`now < expiry_timestamp`), so after the deadline this path is safe to open to
+anyone.
+
+It is the order book's mirror of `settlement::refund_expired`: the caller only
+triggers the cleanup and **receives nothing**. The whole escrow balance and both
+rents go to the recorded maker, so a keeper can never redirect a unit of someone
+else's capital. The sweep is the same whole-balance sweep `cancel_order` does,
+for the same donation reason, and the seeds prove the supplied `maker` is the
+order's owner.
+
+Refused while the order is still live (`OrderNotExpired`); not blocked by KYC or
+a pause, because cleanup is an exit.
+
+### 6. `set_paused(paused: bool)` / `set_authority(new_authority: Pubkey)`
 
 Book-authority only (`has_one = authority`). Pausing refuses new orders and
 fills; cancellations stay open. The default pubkey cannot be installed as the
@@ -735,5 +768,9 @@ warps `Clock.slot` and writes a donation into the escrow, so the sweep and the
   and its escrow ATA; both are recovered on cancel.
 * **One direction per book.** `book(A, B)` and `book(B, A)` are distinct, so a
   desk that wants both sides must create both books.
-* **Cancellation is maker-only.** There is no permissionless cleanup for an
-  abandoned order; only its maker can reclaim the unfilled balance and rent.
+* **Cancellation is maker-only while the order is live; expiry is permissionless.**
+  `cancel_order` needs the maker's signature, but once `expiry_timestamp` passes
+  anyone may call `close_expired_order`. It sweeps the whole escrow and both
+  rents to the recorded maker (the caller receives nothing, exactly as
+  `settlement::refund_expired` pays only `refund_source`), so an abandoned order
+  can no longer trap capital or rent.
