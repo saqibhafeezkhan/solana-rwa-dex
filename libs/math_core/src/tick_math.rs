@@ -139,12 +139,7 @@ pub fn tick_at_sqrt_price(sqrt_price: u128) -> MathResult<i32> {
     // The greedy search accumulates rounding in a different order than
     // `sqrt_price_at_tick`, so it can land one tick off. Settle it against the
     // authoritative function; in practice this runs zero or one iteration.
-    if tick > MAX_TICK {
-        tick = MAX_TICK;
-    }
-    if tick < MIN_TICK {
-        tick = MIN_TICK;
-    }
+    tick = tick.clamp(MIN_TICK, MAX_TICK);
     while tick < MAX_TICK && sqrt_price_at_tick(tick + 1)? <= sqrt_price {
         tick += 1;
     }
@@ -203,7 +198,7 @@ mod tests {
         assert_eq!(tick_at_sqrt_price(MIN_SQRT_PRICE).unwrap(), MIN_TICK);
         // The price format bound: sqrt price at MAX_TICK stays below 2^96,
         // which keeps `price <= 2^64`.
-        assert!(MAX_SQRT_PRICE < 1u128 << 96);
+        const { assert!(MAX_SQRT_PRICE < 1u128 << 96) };
     }
 
     #[test]

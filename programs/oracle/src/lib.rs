@@ -476,11 +476,7 @@ fn get_twap_impl(oracle_state: &OracleState, seconds_ago: u32) -> Result<Option<
 
 /// |a - b| for u128.
 fn diff(a: u128, b: u128) -> u128 {
-    if a > b {
-        a - b
-    } else {
-        b - a
-    }
+    a.abs_diff(b)
 }
 
 // -----------------------------------------------------------------------
@@ -688,10 +684,12 @@ mod tests {
 
     /// Fill a state with one observation per second at a constant price.
     fn constant_price_state(price: u128, now: i64) -> OracleState {
-        let mut state = OracleState::default();
-        state.observation_count = 1;
-        state.observation_index = 0;
-        state.observations = [Observation::default(); OBSERVATION_COUNT];
+        let mut state = OracleState {
+            observation_count: 1,
+            observation_index: 0,
+            observations: [Observation::default(); OBSERVATION_COUNT],
+            ..Default::default()
+        };
         state.observations[0] = Observation {
             timestamp: now - 120,
             sqrt_price_x64: price,
@@ -705,8 +703,10 @@ mod tests {
 
     #[test]
     fn ring_buffer_wraps_and_counts() {
-        let mut state = OracleState::default();
-        state.observation_count = 1;
+        let mut state = OracleState {
+            observation_count: 1,
+            ..Default::default()
+        };
         for t in 0..(OBSERVATION_COUNT as i64 + 10) {
             write_observation(&mut state, t, 1_000).unwrap();
         }
@@ -737,9 +737,11 @@ mod tests {
 
     #[test]
     fn changing_price_averages_correctly() {
-        let mut state = OracleState::default();
-        state.observation_count = 1;
-        state.observations = [Observation::default(); OBSERVATION_COUNT];
+        let mut state = OracleState {
+            observation_count: 1,
+            observations: [Observation::default(); OBSERVATION_COUNT],
+            ..Default::default()
+        };
         // 100 seconds at price 1_000, then 100 seconds at price 3_000.
         state.observations[0] = Observation {
             timestamp: 0,

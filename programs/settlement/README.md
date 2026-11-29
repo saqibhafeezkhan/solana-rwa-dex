@@ -155,21 +155,23 @@ Rent: creating one vault PDA costs ≈ 0.0028 SOL rent-exempt (170-byte account)
 
 | Account | PDA Seeds Format | Description |
 | :--- | :--- | :--- |
-| **SettlementConfig** | `[b"config"]` | Global settings: the cancel authority, the authorized Transfer Agent's secp256k1 key, the initiation policy (`pools_require_gate`) and the hooks authority. One per program. |
+| **SettlementConfig** | `[b"config"]` | Global settings: the cancel authority, the authorized Transfer Agent's secp256k1 key, the initiation policy (`pools_require_gate`), the hooks authority, the refund deadline window (`expiry_window_slots`) and the per-mint agent policy (`per_mint_agents_required`). One per program. |
 | **SettlementVault** | `[b"settlement", trade_id.to_le_bytes()]` | Per-trade state. `trade_id` is little-endian `u64`. Records the trade; it does not own the escrow token account. |
 | **EscrowAuthority** | `[b"escrow_authority"]` | One fixed owner for every trade's escrow token account (`[b"escrow", trade_id_le]`), so a single whitelist entry covers every settlement transfer. Signs releases and refunds. |
 | **MintAgentKey** | `[b"agent", mint]` | Optional per-mint Transfer Agent override. When present and passed to `settle`, its key replaces the config's global key for that mint. Created/updated by `set_mint_agent`, removed (and rent refunded) by `clear_mint_agent`. |
 
 ### Account layout
 
-`SettlementConfig` (138 bytes including the 8-byte discriminator):
+`SettlementConfig` (147 bytes including the 8-byte discriminator):
 
 | Field | Type | Meaning |
 | :--- | :--- | :--- |
-| `authority` | `Pubkey` | May call `set_transfer_agent`, `set_hooks_authority`, `set_mint_agent`, `cancel_settlement` and `set_authority`. Assign a multisig. |
+| `authority` | `Pubkey` | May call `set_transfer_agent`, `set_hooks_authority`, `set_mint_agent`, `set_expiry_window`, `set_agent_policy`, `cancel_settlement` and `set_authority`. Assign a multisig. |
 | `transfer_agent_secp256k1` | `[u8; 64]` | Uncompressed secp256k1 key of the Transfer Agent; zeroed until `set_transfer_agent` runs. |
 | `pools_require_gate` | `u8` | `1` when only wired AMM pool PDAs (or the hooks authority) may initiate; fixed at `initialize`. |
 | `hooks_authority` | `Pubkey` | The hooks program's `hook_authority` PDA, whitelisted via `set_hooks_authority`; default disables hook routing. |
+| `expiry_window_slots` | `u64` | Slots between a trade's `settlement_slot` and its refund deadline, fixed into each vault at initiation. Defaults to `EXPIRY_WINDOW_SLOTS` (216 000); `set_expiry_window` rotates it, bounded to 100 … 2 160 000. A stored `0` (a config written before the field existed) is read as the default. |
+| `per_mint_agents_required` | `u8` | `1` when `settle` must be handed the mint's `[b"agent", mint]` override (`MintAgentRequired` otherwise); `set_agent_policy` toggles it. |
 | `bump` | `u8` | Config PDA bump. |
 
 `SettlementVault` (170 bytes including the discriminator):

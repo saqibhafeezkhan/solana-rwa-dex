@@ -31,3 +31,6 @@ spl-tlv-account-resolution = "0.11"
 bytemuck = { version = "1.17", features = ["derive", "min_const_generics"] }
 solana-program = "5.0"
 solana-keccak-hasher = "3.1"
+
+[lints]
+workspace = true

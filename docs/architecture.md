@@ -192,7 +192,7 @@ To mirror traditional capital market clearing cycles ($T+1$, $T+2$), trade outpu
   2. **Transfer Agent Cryptographic Gate**: Requires a valid 64-byte compact secp256k1 signature from the off-chain Transfer Agent, in low-s form (the high twin is rejected).
 - **Strict Preimage Binding**: The Transfer Agent signs `keccak256(trade_id || taker || mint || amount)`. The on-chain handler uses `solana-secp256k1-recover` to extract the public key $Q$ and asserts:
   $$Q == \text{agent key for this mint}$$
-  A `[b"agent", mint]` override set by the config authority wins when the caller passes that account; otherwise the config's global key is used.
+  A `[b"agent", mint]` override set by the config authority wins when the caller passes that account; otherwise the config's global key is used. `set_agent_policy(true)` makes that override mandatory — `settle` then fails closed (`MintAgentRequired`) when it is omitted, so a mint's clearing party is enforced rather than assumed.
 - **Permissionless Settlement**: Once valid, *anyone* (taker, keeper, or AMM) can invoke `settle` to release funds to the taker.
 - **Refund Safeguards**: `cancel_settlement` is the compliance exit (config authority or initiating pool), and the permissionless `refund_expired` is the hard deadline. Both pay only the recorded `refund_source`, so neither can divert a unit.
 - **Rent Reclamation**: `close_settlement` closes a terminal trade's empty escrow and vault PDA, returning both rents to the config authority.
@@ -354,7 +354,10 @@ side; any taker can fill it whole or in part.
 - **Governance.** Only the program's upgrade authority can create a book (the
   PDA is deterministic). The book's authority can pause new orders/fills and
   rotate itself; neither pause, KYC nor expiry can block `cancel_order`, which
-  sweeps the escrow balance back to the maker.
+  sweeps the escrow balance back to the maker. An abandoned order is not stuck
+  either: once its `expiry_timestamp` passes, `close_expired_order` lets anyone
+  sweep the whole escrow and both rents to the seed-proven maker, who receives
+  the value and needs no key of their own.
 
 ---
 

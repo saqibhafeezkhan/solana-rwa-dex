@@ -24,3 +24,6 @@ anchor-lang = "1.2"
 anchor-spl = "1.2"
 settlement = { path = "../settlement", features = ["cpi"] }
 solana-program = "5.0"
+
+[lints]
+workspace = true

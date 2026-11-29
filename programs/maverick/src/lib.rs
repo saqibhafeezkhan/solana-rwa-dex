@@ -78,7 +78,7 @@ const POSITION_SEED: &[u8] = b"position";
 const BPS_DENOMINATOR: u128 = 10_000;
 
 /// Bins stored in one `BinArray` account. A bin here is bigger than a DLMM bin
-/// - it carries its kind and its move link - so 50 rather than 70 keeps an array
+/// (it carries its kind and its move link), so 50 rather than 70 keeps an array
 /// under 4 KiB.
 pub const BINS_PER_ARRAY: usize = 50;
 
@@ -1593,6 +1593,7 @@ fn resolve_position(
 /// - the destination has to be empty or of the same kind: a bin has one kind, so
 ///   mixing a static bin into a moving one (or the reverse) would silently
 ///   change the terms of the liquidity already in it.
+///
 /// What has to be true of the bin being moved, whatever it is being moved into.
 ///
 /// Split out so `move_bins` can run it *before* it goes looking for the
@@ -3011,12 +3012,9 @@ mod tests {
         // fields, which is why it is 70 bytes rather than 48.
         assert_eq!(Bin::LEN, 16 + 8 + 8 + 16 + 1 + 1 + 4 + 16);
         // And that is why an array holds 50 bins rather than 70: it still has to
-        // stay a cheap account to rent.
-        assert!(
-            BinArray::LEN < 4 * 1024,
-            "BinArray::LEN is {}",
-            BinArray::LEN
-        );
+        // stay a cheap account to rent. A compile-time check, so an oversized
+        // `Bin::LEN` cannot build at all rather than only failing this test.
+        const { assert!(BinArray::LEN < 4 * 1024) };
     }
 
     #[test]
@@ -3301,12 +3299,12 @@ mod tests {
             let data = serialized_array(0, &moves);
             let bins = priced_bins(0, 10, 6, 6).unwrap();
 
-            for offset in 0..BINS_PER_ARRAY {
+            for (offset, priced) in bins.iter().enumerate() {
                 let at = bin_byte_offset(&data, offset).unwrap();
                 let bin = read_bin_at(&data, at).unwrap();
 
-                assert_eq!(bin.price_x64, bins[offset].price_x64, "bin {offset}");
-                assert_eq!(bin.supply, bins[offset].supply);
+                assert_eq!(bin.price_x64, priced.price_x64, "bin {offset}");
+                assert_eq!(bin.supply, priced.supply);
                 let moved = moves.iter().find(|(i, _)| *i == offset).map(|(_, h)| *h);
                 let recorded = bin.is_moved().then_some(bin.move_state.to_bin_id);
                 assert_eq!(recorded, moved, "bin {offset}");

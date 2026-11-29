@@ -11,3 +11,6 @@ name = "math_core"
 # audited and tested without a Solana or Anchor toolchain. Programs that link it
 # bring their own runtime.
 [dependencies]
+
+[lints]
+workspace = true

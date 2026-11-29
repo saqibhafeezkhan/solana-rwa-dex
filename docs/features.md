@@ -424,6 +424,8 @@ signature.
 | `set_authority` | `(new_authority: Pubkey)` | Config authority only; rotates the role; default pubkey rejected. |
 | `set_mint_agent` | `(agent_secp256k1_pubkey: [u8; 64])` | Authority only; installs/updates the `[b"agent", mint]` override. |
 | `clear_mint_agent` | `()` | Authority only; closes the override, reverting the mint to the global key. |
+| `set_expiry_window` | `(window_slots: u64)` | Authority only; rotates the T+N → refund deadline horizon, bounded 100 … 2 160 000 slots. |
+| `set_agent_policy` | `(per_mint_required: bool)` | Authority only; when on, `settle` must be handed the mint's `[b"agent", mint]` override or it fails closed (`MintAgentRequired`). |
 
 `initiate_settlement`, `settle`, `cancel_settlement` and `refund_expired` take the mint's **transfer-hook accounts** in `remaining_accounts`, and `settle` / `cancel_settlement` take a `token_mint` account (the vault's own mint) — see the Token-2022 note below. `settle` additionally takes the optional `[b"agent", mint]` account (the program ID is the `None` sentinel).
 
@@ -433,10 +435,22 @@ signature.
   `settlement_slot <= Clock::slot < expiry_slot` **and** a low-s signature that
   recovers to the agent key for the mint (a per-mint override when passed,
   otherwise the config's global key). Either gate alone is inert.
-- **Hard deadline.** `expiry_slot = settlement_slot + 216 000` slots (a program
-  constant). Past it `settle` fails (`SettlementExpired`) and anyone may call
-  `refund_expired`, which pays only the vault's `refund_source` (`SettlementNotExpired`
-  before the deadline). No `Pending` escrow can be stranded.
+- **Hard deadline, configurable but not per trade.**
+  `expiry_slot = settlement_slot + config.expiry_window_slots`, which defaults
+  to `EXPIRY_WINDOW_SLOTS` (216 000) and is rotatable by the config authority
+  with `set_expiry_window`, bounded to 100 … 2 160 000 slots. A live vault keeps
+  the deadline it was created with, so a policy change can never shorten a trade
+  in flight. Past `expiry_slot` `settle` fails (`SettlementExpired`) and anyone
+  may call `refund_expired`, which pays only the recorded refund destination
+  (`SettlementNotExpired` before the deadline). No `Pending` escrow can be
+  stranded.
+- **Enforceable per-mint agents.** The `[b"agent", mint]` override is an
+  optional account, so omitting it silently fell back to the global key.
+  `set_agent_policy(true)` removes that fallback for the whole deployment: while
+  it is on, `settle` refuses a trade whose override account is not supplied
+  (`MintAgentRequired`), and a mint with no override cannot settle at all — the
+  fix for "this mint is cleared by its own Transfer Agent" being a convention
+  rather than a rule.
 - **Message binding.** The agent signs
   `keccak256(trade_id (8 LE) ‖ taker (32) ‖ mint (32) ‖ amount (8 LE))` — all read
   from the vault, not from instruction arguments, so a signature is valid for
@@ -473,7 +487,7 @@ signature.
 
 | Account | Seeds | Size |
 | :--- | :--- | :--- |
-| `SettlementConfig` | `[b"config"]` | 138 B (`authority · transfer_agent_secp256k1 · pools_require_gate · hooks_authority · bump`). |
+| `SettlementConfig` | `[b"config"]` | 147 B (`authority · transfer_agent_secp256k1 · pools_require_gate · hooks_authority · expiry_window_slots · per_mint_agents_required · bump`). |
 | `SettlementVault` | `[b"settlement", trade_id_le]` | 170 B (`trade_id · taker · token_mint · amount · settlement_slot · expiry_slot · status · pool · refund_source · bump`). |
 | `MintAgentKey` | `[b"agent", mint]` | 73 B (`transfer_agent_secp256k1 · bump`). Optional per-mint override. |
 
@@ -497,7 +511,9 @@ residual sweep), and `tests/e2e/tests/settlement.rs` drives the standalone flow 
 cancel → close over a real 1% Token-2022 `TransferFeeConfig` mint (the escrow's withheld fee is
 harvested before the close), the same path over a legacy mint, and the per-mint Transfer Agent
 override (`set_mint_agent` stores the key `settle` then verifies against; `clear_mint_agent` closes
-it, returns its rent and restores the global key).
+it, returns its rent and restores the global key), the bounded `set_expiry_window` rotation (a
+live vault keeps its own deadline), and `set_agent_policy` turning an omitted override from a
+silent fallback into `MintAgentRequired`.
 
 ---
 
@@ -538,7 +554,14 @@ carrying lamports, no data layout).
 **Verification.** `after_swap` forwards the caller's `remaining_accounts` into the settlement
 CPI, which is how the escrow leg of a hook-gated (RWA) mint gets its hook accounts; the seeder's
 CLMM rail check (`bun run bootstrap:localnet --rails oracle,settlement`) routes a real swap into
-T+N escrow through it. Automated `after_swap` coverage in `tests/e2e` is a documented next step.
+T+N escrow through it. `tests/e2e/tests/hooks.rs` drives the instruction directly against a
+gated clearinghouse: the custody output moves into the program-created escrow, the vault records
+the taker, mint, amount, absolute slot (`Clock::slot + settlement_slots`) and deadline (plus the
+config's window) as `Pending`, and every guard is pinned by its own error code — a token account
+owned by the caller instead of the hook authority's ATA (`InvalidCustodyAccount`), a vault or
+escrow that is not the canonical PDA (`InvalidSettlementVault`, `InvalidVaultTokenAccount`), and
+an amount of zero or above the custody balance (`InvalidAmount`). The composed path is also
+covered through `order_book`'s routed fill, which releases with a real secp256k1 signature.
 
 ---
 
@@ -784,6 +807,7 @@ KYC and settlement rails.
 | `cancel_order` | `()` | Sweeps the escrow balance back to the maker and closes both accounts. |
 | `set_paused` | `(paused: bool)` | Book authority only; exits stay open. |
 | `set_authority` | `(new_authority)` | Book authority only; rejects the default pubkey. |
+| `close_expired_order` | `()` | Permissionless once the order's `expiry_timestamp` has passed; sweeps the whole escrow and both rents to the recorded maker. |
 
 **Mechanisms & guards**
 
@@ -843,10 +867,11 @@ indexers watch order and vault state. The book cannot be closed or migrated, and
 cancellation is maker-only while an order is live (after expiry anyone may call
 `close_expired_order`, which pays the maker).
 
-**Verification.** 5 unit tests pin the pricing legs and rounding; 10 LiteSVM
+**Verification.** 5 unit tests pin the pricing legs and rounding; 14 LiteSVM
 e2e cases cover partial fills, both sides, refunds, dust-proof cancellation, the
 side guard, an arbitrary settlement id, the routed escrow → secp256k1 release
-path, expiry, slippage and pause. See
+path, expiry, slippage, pause, the permissionless close of an expired order,
+and the routed refund/cancel/close settlement pair. See
 [`programs/order_book/README.md`](../programs/order_book/README.md).
 
 ---
@@ -1117,16 +1142,18 @@ cargo test --workspace                    # unit tests
 | Layer | Location | Coverage |
 | :--- | :--- | :--- |
 | Unit tests | `programs/*`, `libs/*` | Math, fee formulas, bitmap/ring-buffer logic, guards, account sizes. Reported: 209 tests. |
-| E2E (LiteSVM) | `tests/e2e/tests/{clmm,dlmm,hooks,kyc_gate,maverick,oracle,order_book,rwa_mint,settlement,transfer_hook,twamm}.rs` | Built program images against the real SPL token program, signed transactions. Reported: 79 cases. |
+| E2E (LiteSVM) | `tests/e2e/tests/{clmm,dlmm,hooks,kyc_gate,maverick,oracle,order_book,rwa_mint,settlement,transfer_hook,twamm}.rs` | Built program images against the real SPL token program, signed transactions. Reported: 85 cases. |
 | TS integration | `tests/ts/rwa-dex.ts`, `tests/ts/test_anchor_litesvm.ts` | Runs against a local validator: whitelist enforcement (both sides, plus a root rotation), the Token-2022 escrow → time lock → secp256k1 release → compliance refund flow, mint + `mint_to`, and the anchor harness — all passing. |
-| Web unit tests | `app/web/tests` (6 files) | Bun tests pinning the Token-2022 TLV scans (transfer-fee entry in force for the epoch, an extension preceded by another, truncated data, hook program lookup) against fixed byte layouts, plus `confirmTx`, the whitelist Merkle tree, CLMM position amounts, bin pricing and the SDK client. Reported: 31 tests. Run with `bun test`. |
+| Web unit tests | `app/web/tests` (6 files) | Bun tests pinning the Token-2022 TLV scans (transfer-fee entry in force for the epoch, an extension preceded by another, truncated data, hook program lookup) against fixed byte layouts, plus `confirmTx`, the whitelist Merkle tree, CLMM position amounts, bin pricing and the SDK client. Reported: 33 tests. Run with `bun test`. |
 
 Every program now has a Rust e2e suite. `settlement` is also exercised from the
 `order_book` suite on the routed rail (a real `hooks` → `settlement` CPI).
 `twamm` covers genesis liquidity, LP add/remove, long-term order creation, the
 expiry crank, withdrawal and cancellation; `transfer_hook` covers init, root
 publication, entry registration and close; `rwa_mint` covers
-`update_transfer_fee`; `hooks` covers `fund_hook_authority`.
+`update_transfer_fee`; `hooks` covers a direct `after_swap` (the vault it has
+the settlement program create, plus its custody/vault/escrow/amount guards) and
+`fund_hook_authority`.
 
 **Deployment & tooling**
 

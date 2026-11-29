@@ -180,9 +180,9 @@ mod tests {
         while x < 1u128 << 100 {
             let s = sqrt(x).unwrap();
             assert!(s * s <= x, "s^2 > x for x={x}");
-            match (s + 1).checked_mul(s + 1) {
-                Some(next) => assert!(next > x, "(s+1)^2 <= x for x={x}"),
-                None => {} // (s + 1)^2 overflows, so it certainly exceeds x
+            // `None` means (s + 1)^2 overflows, so it certainly exceeds x.
+            if let Some(next) = (s + 1).checked_mul(s + 1) {
+                assert!(next > x, "(s+1)^2 <= x for x={x}");
             }
             x = x * 3 + 1;
         }

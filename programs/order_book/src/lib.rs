@@ -655,10 +655,7 @@ pub mod order_book {
         let escrow_mint_key = ctx.accounts.escrow_mint.key();
         let order = &mut ctx.accounts.order;
 
-        require!(
-            now >= order.expiry_timestamp,
-            ErrorCode::OrderNotExpired
-        );
+        require!(now >= order.expiry_timestamp, ErrorCode::OrderNotExpired);
         let expected_escrow_mint = match order.side {
             Side::Ask => ctx.accounts.base_mint.key(),
             Side::Bid => ctx.accounts.quote_mint.key(),
