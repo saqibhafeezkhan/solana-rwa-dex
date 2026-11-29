@@ -1,0 +1,8 @@
+# Clippy settings shared by every workspace crate.
+#
+# The AMM helpers take the pool state, the trade and the observation in one
+# call because they are the arguments of a swap, not a bag of options; splitting
+# them into a struct would only move the same fields behind a name and hide the
+# signature from `rustdoc` and from an auditor reading the file. The threshold
+# covers the widest one (`maverick`'s 10).
+too-many-arguments-threshold = 12

@@ -30,3 +30,6 @@ solana-program = "5.0"
 # native fallback so `cargo test` works off-chain.
 solana-keccak-hasher = "3.1"
 solana-secp256k1-recover = "3.3"
+
+[lints]
+workspace = true

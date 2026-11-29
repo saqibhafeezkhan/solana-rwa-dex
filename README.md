@@ -16,7 +16,7 @@ route through the same rails.
 | Anchor programs | 11 programs + 2 shared libs, SBPF v1 build clean |
 | Frontend | Vite + React + TypeScript trading console (`app/web`) |
 | Unit tests | `cargo test --workspace` — 209 tests, green |
-| End-to-end tests | `tests/e2e` (LiteSVM, built SBF images) — 79 cases, green |
+| End-to-end tests | `tests/e2e` (LiteSVM, built SBF images) — 85 cases, green |
 | Security review | [`docs/security-review.md`](docs/security-review.md) — findings fixed or explicitly accepted |
 
 ## Repository layout
@@ -128,10 +128,11 @@ hook prints a warning and lets the commit through, so a fresh clone can commit
 before installing anything.
 
 A commit can bypass both checks with `LEFTHOOK=0 git commit …` (or
-`git commit --no-verify`). CI (`.github/workflows/ci.yml`) runs the Rust unit
-suite, builds the SBF images and runs the LiteSVM e2e suite, then runs the web
-tests, type-check and lint. Commit messages and staged secrets are still
-enforced only by the local hooks, so a bypassed commit is not re-checked in CI.
+`git commit --no-verify`). CI (`.github/workflows/ci.yml`) checks Rust
+formatting and clippy (`-D warnings`) and runs the unit suite, builds the SBF
+images and runs the LiteSVM e2e suite, then runs the web tests, type-check and
+lint. Commit messages and staged secrets are still enforced only by the local
+hooks, so a bypassed commit is not re-checked in CI.
 
 ## Getting started
 

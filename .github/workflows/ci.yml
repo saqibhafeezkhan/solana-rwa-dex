@@ -10,12 +10,19 @@ permissions:
 
 jobs:
   rust:
-    name: Rust unit tests
+    name: Rust format, lints and unit tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       # rust-toolchain.toml pins the compiler; the runner's rustup honours it.
-      - run: cargo test --workspace
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      # The workspace opts into the root `[workspace.lints]` and `clippy.toml`,
+      # so `-D warnings` is the same policy a local run enforces.
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Unit tests
+        run: cargo test --workspace
 
   e2e:
     name: SBF build + LiteSVM e2e

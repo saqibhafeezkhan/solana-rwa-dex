@@ -1473,10 +1473,12 @@ optional-account wiring (`Settle.mint_agent`) and the canonical-PDA check
 
 With these two cases the last gap in the program's instruction coverage is
 closed: over the `settlement` and `order_book` suites every one of the ten
-instructions now has an executed end-to-end case (`initialize`,
+instructions that existed then has an executed end-to-end case (`initialize`,
 `set_hooks_authority`, `set_transfer_agent`, `initiate_settlement`, `settle`,
 `cancel_settlement`, `refund_expired`, `close_settlement`, `set_mint_agent`,
-`clear_mint_agent`).
+`clear_mint_agent`). Two more settlement instructions and one order-book
+instruction landed after this round; they are reviewed in
+[Round 4](#round-4--the-three-handlers-added-after-round-3).
 
 ## Verification this round
 
@@ -1610,3 +1612,121 @@ mechanics quoted in them moved, and this section records the current ones.
 * Re-verified end to end after the change: `cargo test --workspace` 209 green;
   `tests/e2e` 70/70 against freshly built v1 images; `tests/ts` 12/12;
   `deploy-localnet.sh` 11/11 with no keypairs present.
+
+---
+
+# Round 4 — the three handlers added after Round 3
+
+Scope: the three instructions no earlier round covers —
+`settlement::set_expiry_window`, `settlement::set_agent_policy` and
+`order_book::close_expired_order`. Two are authority-only config writes; the
+third is the only permissionless handler in the order book. Each was read
+against its `#[derive(Accounts)]` context and its handler, and each already has
+an executed LiteSVM case, so nothing below rests on inspection alone.
+
+## `set_expiry_window` — the clearing horizon
+
+`SetExpiryWindow` (`settlement/src/lib.rs:1156`) pins the config PDA
+(`seeds = [b"config"]`, `bump`, `has_one = authority`) and takes a `Signer`
+authority, so a stranger cannot reach the write; the handler rejects anything
+outside `MIN_EXPIRY_WINDOW_SLOTS … MAX_EXPIRY_WINDOW_SLOTS` (100 … 2 160 000,
+`InvalidExpiryWindow`). It writes no vault: `expiry_slot` is computed into the
+vault at initiation, so a rotation cannot shorten a live trade's release window.
+
+The two directions of a hostile rotation are bounded:
+
+* **Towards the minimum (100 slots).** Future trades get a release window of
+  ~40 s at 400 ms slots — short, but the Transfer Agent can still be expected to
+  sign inside it, and a lapsed trade is not lost: `refund_expired` is
+  permissionless and pays the recorded destination, and `cancel_settlement`
+  remains available to the authority. Minimum-length denial-of-T+N, not a loss
+  of funds.
+* **Towards the maximum (2 160 000 slots).** Future trades cannot be refunded
+  for ~10 days (at 400 ms slots), so a trader's output is delayed. It is not
+  trapped: `settlement` still releases on a valid signature at any point in the
+  window, and the config authority can cancel. The lever belongs to the same key
+  that names the Transfer Agent, so it widens the existing trusted role rather
+  than creating a new one.
+
+## `set_agent_policy` — the per-mint override becomes mandatory
+
+The handler is authority-gated through the same context and writes one `u8`
+flag. With the flag on, `settle` rejects a trade whose `[b"agent", mint]`
+account was omitted (`MintAgentRequired`, checked before the signature is even
+verified), so "this mint is cleared by its own Transfer Agent" is enforced by
+the program instead of by client convention. The two consequences worth
+recording:
+
+* **It fails closed, which can stop settlement.** While it is on, a mint with
+  no override cannot settle at all. That is the intended semantics — but it
+  means the flag is a global availability switch for unconfigured mints, held by
+  the config authority, who can turn it off. No value can be moved by setting
+  it; the worst case is escrows waiting for `set_mint_agent` or a refund.
+* **It cannot be bypassed by a caller.** The check is `settlement_config`-level
+  and runs before key recovery, so neither a client nor an AMM CPI can opt out
+  per trade once the policy is on.
+
+One nit, recorded rather than flagged: the handler reuses the `SetExpiryWindow`
+accounts struct, so the context's name does not describe what it sets. No
+behavioural consequence — the accounts and the authority check are exactly the
+ones the instruction needs.
+
+## `close_expired_order` — the permissionless cleanup
+
+`CloseExpiredOrder` (`order_book/src/lib.rs:1056`) is the only handler in the
+book that needs no signature, so it is the one to read adversarially. What
+constrains the caller:
+
+* **The deadline is real.** `now >= order.expiry_timestamp` (`OrderNotExpired`),
+  and `create_order` refuses an `expiry_timestamp <= now`
+  (`OrderAlreadyExpired`), so an order can never be closable at creation.
+* **The payee cannot be substituted.** `maker` is an `UncheckedAccount` used
+  only for its key, and it appears in the order's seeds
+  (`[b"order", book, maker, order_id_le]`) *and* in a `constraint order.owner ==
+  maker.key()` (`WrongMaker`). A different account simply derives a different
+  order PDA, so a cranker has no way to name a payee of their own.
+* **Nothing reaches the caller.** The escrow transfer pays `maker_token`, which
+  is constrained by `token::mint = escrow_mint` and `token::authority = maker`;
+  the escrow account is the order PDA's ATA by derivation
+  (`InvalidEscrowAccount`) with `token::authority = order`; and both the escrow
+  and the `Order` account close to `maker` (`close = maker`). The cranker pays
+  the transaction fee and receives nothing.
+* **Donations cannot brick it.** It sweeps `escrow_token.amount` — the whole
+  balance — rather than `remaining_amount`, exactly as `cancel_order` does, so a
+  unit sent to the publicly derivable escrow does not block the close.
+* **It is an exit, so it ignores pause, KYC and expiry-adjacent policy.** Pause
+  stops new exposure; it never traps capital (the non-trapping-pause invariant).
+
+No finding. The one asymmetry against `settlement::refund_expired` is
+intentional and documented: a settlement refund pays the vault's recorded
+destination, while an expired order pays its maker, because the maker is the
+escrow's economic owner and there is no beneficiary/funder split to reconcile
+here.
+
+## Coverage for the three handlers
+
+| Case | Proves |
+| --- | --- |
+| `the_expiry_window_is_configurable_and_bounded` (`settlement`) | A fresh config still writes 216 000 slots into a vault; `set_expiry_window(1 000)` applies to trades initiated afterwards while the vault already in flight keeps 216 000; both bounds (10 and 2 160 001) are refused with `InvalidExpiryWindow`; an outsider is refused with `Unauthorized`. |
+| `the_agent_policy_makes_an_omitted_override_fail_closed` (`settlement`) | With the policy off, an omitted override falls through to the global key and fails on that key (`UnauthorizedTransferAgent`); with it on, the same omission fails earlier and for the right reason (`MintAgentRequired`); passing the mint's own key still settles. |
+| `anyone_can_close_an_expired_order_and_the_maker_keeps_the_value` (`order_book`) | Before the deadline a non-maker's close is refused (`OrderNotExpired`); after it, a taker that never placed the order closes successfully, the maker's balance rises by the escrowed 1 000, the maker's lamports rise (both rents came back to them), and the order and escrow accounts are gone. |
+
+## Verification this round
+
+* `cargo test --workspace` — **209 unit tests, exit 0**.
+* `cargo test --manifest-path tests/e2e/Cargo.toml` — **85 cases, all green**
+  (`clmm` 14, `dlmm` 8, `hooks` 4, `kyc_gate` 9, `maverick` 9, `oracle` 14,
+  `order_book` 14, `rwa_mint` 1, `settlement` 7, `transfer_hook` 1, `twamm` 4).
+  The `hooks` additions drive `after_swap` directly — the routed path was only
+  covered through an `order_book` fill — and assert the vault it has the
+  settlement program create (taker, mint, amount, slot, deadline, status) along
+  with its four guards.
+* `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings`
+  — both clean, and both are now CI steps, so this is the last round where
+  either has to be checked by hand.
+* `cd app/web && bun test` — 33 tests, exit 0.
+
+**Still not verified:** `tests/ts` and a live cluster (both need a validator),
+and the AMMs' curve/fill internals, which are unchanged by this round. No
+fuzzing was added; `twamm::walk_order_list` remains the surface where a fuzzer
+would earn its runtime.

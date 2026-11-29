@@ -389,8 +389,8 @@ const MINT_EXTENSIONS: [ExtensionType; 4] = [
 
 /// Length of the `TokenMetadata` TLV entry the token program writes for these
 /// strings: the 12-byte TLV header (an 8-byte SPL type discriminator and a
-/// 4-byte length) plus the Borsh length of the struct - `update_authority` (32)
-/// + `mint` (32) + the three 4-byte-length-prefixed strings + the
+/// 4-byte length) plus the Borsh length of the struct: `update_authority` (32),
+/// `mint` (32), the three 4-byte-length-prefixed strings and the
 /// `additional_metadata` vector (4 while it is empty). In other words
 /// `92 + |name| + |symbol| + |uri|` bytes.
 ///

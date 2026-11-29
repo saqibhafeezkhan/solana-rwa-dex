@@ -41,3 +41,5 @@ solana-program = "5.0"
 hooks = { path = "../hooks", features = ["cpi"] }
 oracle = { path = "../oracle", features = ["cpi"] }
 kyc_gate = { path = "../kyc_gate", features = ["cpi"] }
+[lints]
+workspace = true

@@ -23,3 +23,6 @@ default = []
 anchor-lang = "1.2"
 anchor-spl = "1.2"
 solana-program = "5.0"
+
+[lints]
+workspace = true

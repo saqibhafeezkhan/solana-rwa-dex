@@ -9,3 +9,6 @@ name = "program_governance"
 
 [dependencies]
 anchor-lang = "1.2"
+
+[lints]
+workspace = true

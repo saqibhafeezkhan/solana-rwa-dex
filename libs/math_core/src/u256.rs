@@ -82,9 +82,9 @@ impl U256 {
     pub(crate) fn checked_add(self, other: Self) -> Option<Self> {
         let mut out = [0u64; 4];
         let mut carry = 0u64;
-        for i in 0..4 {
-            let sum = (self.0[i] as u128) + (other.0[i] as u128) + (carry as u128);
-            out[i] = sum as u64;
+        for (slot, (a, b)) in out.iter_mut().zip(self.0.iter().zip(other.0.iter())) {
+            let sum = (*a as u128) + (*b as u128) + (carry as u128);
+            *slot = sum as u64;
             carry = (sum >> 64) as u64;
         }
         if carry == 0 {
@@ -98,10 +98,10 @@ impl U256 {
     pub(crate) fn checked_sub(self, other: Self) -> Option<Self> {
         let mut out = [0u64; 4];
         let mut borrow = 0u64;
-        for i in 0..4 {
-            let (diff, b1) = self.0[i].overflowing_sub(other.0[i]);
+        for (slot, (a, b)) in out.iter_mut().zip(self.0.iter().zip(other.0.iter())) {
+            let (diff, b1) = a.overflowing_sub(*b);
             let (diff, b2) = diff.overflowing_sub(borrow);
-            out[i] = diff;
+            *slot = diff;
             borrow = u64::from(b1 || b2);
         }
         if borrow == 0 {
@@ -126,14 +126,12 @@ impl U256 {
         let bit_shift = shift % 64;
         let mut out = [0u64; 4];
         if bit_shift == 0 {
-            for i in (0..4 - limb_shift).rev() {
-                out[i + limb_shift] = self.0[i];
-            }
+            out[limb_shift..].copy_from_slice(&self.0[..4 - limb_shift]);
         } else {
             let mut carry = 0u64;
-            for i in 0..4 - limb_shift {
-                let value = ((self.0[i] as u128) << bit_shift) | (carry as u128);
-                out[i + limb_shift] = value as u64;
+            for (slot, limb) in out[limb_shift..].iter_mut().zip(self.0.iter()) {
+                let value = ((*limb as u128) << bit_shift) | (carry as u128);
+                *slot = value as u64;
                 carry = (value >> 64) as u64;
             }
         }
@@ -148,12 +146,12 @@ impl U256 {
         let limb_shift = (shift / 64) as usize;
         let bit_shift = shift % 64;
         let mut out = [0u64; 4];
-        for i in 0..4 - limb_shift {
+        for (i, slot) in out.iter_mut().enumerate().take(4 - limb_shift) {
             let mut value = self.0[i + limb_shift] >> bit_shift;
             if bit_shift > 0 && i + limb_shift + 1 < 4 {
                 value |= self.0[i + limb_shift + 1] << (64 - bit_shift);
             }
-            out[i] = value;
+            *slot = value;
         }
         Self(out)
     }
@@ -234,9 +232,9 @@ impl U256 {
         v[..n].copy_from_slice(&d.0[..n]);
         if shift > 0 {
             let mut carry = 0u64;
-            for i in 0..n {
-                let value = ((v[i] as u128) << shift) | (carry as u128);
-                v[i] = value as u64;
+            for limb in v.iter_mut().take(n) {
+                let value = ((*limb as u128) << shift) | (carry as u128);
+                *limb = value as u64;
                 carry = (value >> 64) as u64;
             }
             debug_assert_eq!(carry, 0);
@@ -602,6 +600,6 @@ mod tests {
         assert_eq!(U256([0, 0, 0, 1u64 << 63]).checked_shl(1), None);
         assert_eq!(U256::from_u128(1).bit_len(), 1);
         assert_eq!(U256::ZERO.bit_len(), 0);
-        assert!(U256::ZERO.bit(200) == false);
+        assert!(!U256::ZERO.bit(200));
     }
 }

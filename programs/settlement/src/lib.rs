@@ -423,10 +423,7 @@ pub mod settlement {
     pub fn set_agent_policy(ctx: Context<SetExpiryWindow>, per_mint_required: bool) -> Result<()> {
         ctx.accounts.settlement_config.per_mint_agents_required = u8::from(per_mint_required);
 
-        msg!(
-            "Per-mint agent overrides required: {}",
-            per_mint_required
-        );
+        msg!("Per-mint agent overrides required: {}", per_mint_required);
         Ok(())
     }
 
@@ -1677,7 +1674,7 @@ mod tests {
 
     #[test]
     fn the_expiry_window_extends_past_the_settlement_slot() {
-        assert!(EXPIRY_WINDOW_SLOTS > 0);
+        const { assert!(EXPIRY_WINDOW_SLOTS > 0) };
         let settlement_slot = 1_000u64;
         let expiry = settlement_slot
             .checked_add(EXPIRY_WINDOW_SLOTS)

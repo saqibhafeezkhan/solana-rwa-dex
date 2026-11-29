@@ -12,6 +12,15 @@ resolver = "2"
 edition = "2021"
 rust-version = "1.89.0"
 
+# Lints are opt-in per crate (`[lints] workspace = true`), so a new program
+# inherits them with one line. CI runs clippy with `-D warnings`, which makes
+# these the build's real lint policy rather than advice.
+[workspace.lints.rust]
+# `#[program]` expands to `#[cfg(target_os = "solana")]` inside anchor-syn's
+# heap/panic helpers. The host compiler's built-in target list does not contain
+# `solana`, so without this declaration every program warns inside the macro.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }
+
 [profile.release]
 overflow-checks = true
 lto = "fat"
