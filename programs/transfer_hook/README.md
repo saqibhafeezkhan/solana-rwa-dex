@@ -296,7 +296,7 @@ Creates or refreshes an institution's `WhitelistEntry` at `[b"whitelist", owner]
 
 The institution does not sign: the authority vouches for it, which is what lets an institution be onboarded from a cold vault or a custodian's account.
 
-The owner does not have to be a wallet. A program-owned custody account works the same way, **provided the address is stable**: the hook resolves the entry from a token account's `owner` field on both sides of every transfer, so anything that holds or sends this mint needs an entry written against the live root. A fixed PDA (an AMM custody account, the hooks program's `hook_authority`) is registered once. A *per-trade* PDA is not — a settlement escrow owned by a per-trade vault PDA needs a fresh entry (and therefore a rotated root, which every other member's entry has to be refreshed for) on every trade; see the "escrow's whitelist entry is per trade" note in `programs/settlement/README.md` and proposal P16 in `docs/proposed-features.md`.
+The owner does not have to be a wallet. A program-owned custody account works the same way, **provided the address is stable**: the hook resolves the entry from a token account's `owner` field on both sides of every transfer, so anything that holds or sends this mint needs an entry written against the live root. A fixed PDA (an AMM custody account, the hooks program's `hook_authority`) is registered once. A *per-trade* PDA is not — a settlement escrow owned by a per-trade vault PDA needs a fresh entry (and therefore a rotated root, which every other member's entry has to be refreshed for) on every trade. That is why `settlement`'s escrow token accounts are owned by one fixed `[b"escrow_authority"]` PDA rather than by the per-trade vault; see the Token-2022 note in [`docs/features.md` §3.5](../../docs/features.md#35-tn-settlement-clearinghouse--settlement) and the escrow section of [`programs/settlement/README.md`](../settlement/README.md).
 
 ```rust
 pub fn set_whitelist_entry(ctx: Context<SetWhitelistEntry>, proof: Vec<[u8; 32]>) -> Result<()>
@@ -730,6 +730,30 @@ A client therefore has to include five hook accounts in the transfer's remaining
 
 ---
 
+## 🔔 Events
+
+Every state change emits a typed Anchor event via `emit!` (a `Program data` log;
+full catalog in [`docs/features.md` §5.5](../../docs/features.md#55-typed-events)).
+The whitelist's only durable state is the current root plus one entry per
+wallet, so these events are the only on-chain record of a rotation or delist
+that has since been overwritten.
+
+| Event | Emitted by | Carries |
+| :--- | :--- | :--- |
+| `WhitelistInitialized` | `initialize` | `authority` |
+| `RootUpdated` | `update_root` | `root`, `authority` |
+| `PausedSet` | `set_paused` | `paused`, `authority` |
+| `AuthorityUpdated` | `set_authority` | `previous`, `current` |
+| `ExtraAccountMetaListInitialized` | `initialize_extra_account_meta_list` | `mint` |
+| `WhitelistEntrySet` | `set_whitelist_entry` | `owner`, `proof_len` |
+| `WhitelistEntryClosed` | `close_whitelist_entry` | `owner` |
+| `TransferApproved` | `execute` | `source_owner`, `destination_owner`, `amount` |
+
+`TransferApproved` is emitted on the hot path — every transfer that passes the
+hook — and is the per-transfer compliance trail. `execute`'s `amount` argument
+is now used for it; the wire format is unchanged (Token-2022 always sent the
+u64).
+
 ## Error Codes
 
 | Code | Hex | Name | Message |
@@ -751,7 +775,7 @@ A client therefore has to include five hook accounts in the transfer's remaining
 
 ## Known Gaps & Hardening
 
-1. **A rotation is only half a write.** `update_root` replaces the whole whitelist atomically and revokes every entry whose path no longer folds to the new root — which is the desired failure direction (delisting is instant and cannot be forgotten), but it means re-granting access is `update_root` **plus** one `set_whitelist_entry` per member. For a large whitelist that is a keeper job, and there is no batch instruction yet (see `docs/proposed-features.md`, which proposes one for the settlement program's analogous flow). Announce rotations, because until the entries are refreshed the affected institutions simply cannot transfer.
+1. **A rotation is only half a write.** `update_root` replaces the whole whitelist atomically and revokes every entry whose path no longer folds to the new root — which is the desired failure direction (delisting is instant and cannot be forgotten), but it means re-granting access is `update_root` **plus** one `set_whitelist_entry` per member. For a large whitelist that is a keeper job, and there is no batch instruction yet — the analogous `settlement::cancel_settlement_batch` has shipped, but `set_whitelist_entry` is still one entry per transaction. Announce rotations, because until the entries are refreshed the affected institutions simply cannot transfer.
 
 2. **Entries are the on-chain footprint.** One 681-byte account per institution (~0.0048 SOL of rent-exempt deposit, refunded by `close_whitelist_entry`). Storing the path is what makes the proofs reachable at all; the alternative — trusting an entry's existence as proof of membership — would drop the root check, and with it the single-commitment audit story.
 

@@ -26,6 +26,10 @@
 // them into structs would only rename the arguments.
 #![allow(clippy::too_many_arguments)]
 
+// Only the event helpers are used here (this suite has its own send/read
+// helpers); the module is shared with the suites that use the rest.
+mod common;
+
 use {
     litesvm::LiteSVM,
     solana_account::Account,
@@ -1752,7 +1756,7 @@ fn a_token_2022_pool_deposits_and_swaps() {
     assert!(deposited_a > 0, "the pool's A vault holds the deposit");
 
     let balance_a_before = token_balance(&svm, user_token_a);
-    send(
+    let logs = common::send_capture(
         &mut svm,
         &payer,
         &[Instructions::swap_wired(
@@ -1771,6 +1775,21 @@ fn a_token_2022_pool_deposits_and_swaps() {
             },
         )],
     );
+
+    // The swap event names the pool, the trader, the direction, both legs and
+    // the price the walk ended at, with no settlement id since the rail is off.
+    let mut swap = common::events::event(&logs, "SwapExecuted");
+    assert_eq!(swap.pubkey(), pool);
+    assert_eq!(swap.pubkey(), payer_address);
+    assert!(swap.bool(), "A into B");
+    let amount_in = swap.u64();
+    assert!(amount_in > 0 && amount_in <= 100_000_000, "input consumed");
+    assert!(swap.u64() > 0, "output paid");
+    assert!(swap.u128() > 0, "price after the walk");
+    swap.i32(); // tick after the walk
+    assert_eq!(swap.u64(), 0, "no settlement id without the rail");
+    assert!(!swap.bool(), "not settlement-routed");
+    swap.expect_fully_read();
 
     // Selling A bought B out of the pool, and only the consumed input plus fee
     // left the trader: the whole 2022 path — transfer in, transfer out under the

@@ -17,7 +17,7 @@ Real-world assets are not permissionless. An RWA pool has to be able to answer o
 
 This program puts the answer in the institution's own wallet:
 
-1. **The authority issues an attestation.** `initialize_kyc_mint` runs once, creating the attestation mint; `issue_kyc` mints exactly one token of it to an approved institution's token account.
+1. **The authority issues an attestation.** `initialize_kyc_mint` runs once, creating the attestation mint; `issue_kyc` mints exactly one token of it to an approved institution's token account, and `issue_kyc_batch` does the same for a cohort (up to 20) in one transaction.
 2. **Token-2022 makes it soulbound.** The mint carries the `NonTransferable` extension, so the token program rejects every transfer of it — it cannot be sold, lent, or moved to a wallet the authority did not approve.
 3. **Pools verify with accounts they already have.** Before a swap, a pool CPIs into `verify_kyc` with the trader and the trader's token account. If it holds the attestation the swap proceeds; if not, the CPI fails with `NotKycApproved` and the swap reverts with it.
 4. **The authority can revoke.** `revoke_kyc` burns the attestation, and the institution is refused from that transaction on.
@@ -149,6 +149,21 @@ Burns the attestation. The institution does not sign.
 * **Accounts**: as `issue_kyc`.
 * **Checks**: authority (`Unauthorized`), and the account actually holds one (`NotKycApproved`).
 * **Effect**: burns one token as the mint's permanent delegate. The token account is left in place, empty.
+
+### 3b. `issue_kyc_batch` / `revoke_kyc_batch`
+
+```rust
+pub fn issue_kyc_batch<'info>(ctx: Context<'info, IssueKycBatch<'info>>) -> Result<()>
+pub fn revoke_kyc_batch<'info>(ctx: Context<'info, RevokeKycBatch<'info>>) -> Result<()>
+```
+
+Cohort onboarding and sanctions sweeps in one transaction: up to **20** attestations minted or burned per call.
+
+* **Accounts**: `kyc_config` (PDA, `has_one = authority`), `kyc_mint` (mut), `authority` (signer), `token_program` (Token-2022), then one **remaining account per institution**: its attestation token account, writable.
+* **Checks, per item**: the account is owned by the configured Token-2022 program (`WrongTokenProgram`) and belongs to the KYC mint (`WrongMint`) — exactly what `IssueKyc` / `RevokeKyc` pin for the single-item path.
+* **Semantics**: **skip-and-report**. `issue_kyc_batch` skips accounts that already hold an attestation; `revoke_kyc_batch` skips accounts that hold none. So onboarding a cohort or sweeping a sanction can be re-run after a partial failure without unwinding what already landed. A duplicate account *within one call* is refused (`DuplicateInBatch`) before the first CPI, and an empty list (`EmptyBatch`) or more than 20 accounts (`BatchTooLarge`) is refused up front.
+* **Effect**: one mint/burn per non-skipped item, through the config PDA's signature; one `KycIssued` / `KycRevoked` event per item, and a `msg!` with the issued/revoked and skipped counts.
+* **Compute**: a token CPI plus an event per item — 20 fits comfortably inside the 200k budget, which is what sets the ceiling rather than the account limit.
 
 ### 4. `verify_kyc`
 
@@ -363,6 +378,23 @@ kyc_gate::cpi::verify_kyc(cpi_ctx)?; // fails => the swap reverts
 
 ---
 
+## 🔔 Events
+
+Every state change emits a typed Anchor event via `emit!` (a `Program data` log;
+full catalog in [`docs/features.md` §5.5](../../docs/features.md#55-typed-events)).
+An attestation is a soulbound token worth `0` or `1`, so the events — not the
+token — are the issuance/revocation history.
+
+| Event | Emitted by | Carries |
+| :--- | :--- | :--- |
+| `KycGateInitialized` | `initialize_kyc_mint` | `kyc_mint`, `authority` |
+| `KycIssued` | `issue_kyc`, `issue_kyc_batch` | `kyc_mint`, `institution`, `token_account`, `amount` |
+| `KycRevoked` | `revoke_kyc`, `revoke_kyc_batch` | `kyc_mint`, `institution`, `token_account`, `amount` |
+| `AuthorityUpdated` | `set_authority` | `previous`, `current` |
+
+`verify_kyc` is read-only and emits nothing: it changes no state and is called
+on every gated swap.
+
 ## 🚨 Error Codes
 
 | Error Code | Error Message | Description |
@@ -374,6 +406,10 @@ kyc_gate::cpi::verify_kyc(cpi_ctx)?; // fails => the swap reverts
 | `AlreadyApproved` (6004) | `Institution already holds a KYC attestation` | `issue_kyc` on an account that is not empty. |
 | `InvalidAuthority` (6005) | `The new authority cannot be the default pubkey` | `set_authority` aimed at key zero, which would freeze the role with no way to take it back. |
 | `UnauthorizedInitializer` (6006) | `Only the program's upgrade authority may initialize the KYC gate` | `initialize_kyc_mint` signed by a key that is not the program's upgrade authority — including the case where no authority is recorded at all. |
+| `EmptyBatch` (6007) | `A KYC batch must carry at least one attestation account` | A batch call with no remaining accounts. |
+| `BatchTooLarge` (6008) | `A KYC batch may carry at most 20 attestation accounts` | More than `MAX_KYC_BATCH` accounts in one call. |
+| `DuplicateInBatch` (6009) | `The same attestation account appears twice in one batch` | A repeated account — a caller bug, refused before the first mint or burn. |
+| `WrongTokenProgram` (6010) | `The attestation funder must be the KYC mint's Token-2022 program` | A batch account is not owned by the Token-2022 program the config expects. |
 
 Failures raised by the *token* program are reported with its own codes — `NonTransferableNeedsImmutableOwnership`, for instance, when someone tries to mint into an account that lacks the required extensions. (The token program's own source calls that name "not totally correct", since the same check also requires `NonTransferableAccount`; it is what to match on in a client, whichever extension is missing.)
 
@@ -384,7 +420,7 @@ Failures raised by the *token* program are reported with its own codes — `NonT
 ```bash
 cargo test -p kyc_gate           # 6 unit tests, no validator needed
 ./scripts/build-programs.sh      # IDLs + SBF v1 images (the e2e suite loads target/deploy/kyc_gate.so)
-(cd tests/e2e && cargo test --test kyc_gate)   # 9 end-to-end tests
+(cd tests/e2e && cargo test --test kyc_gate)   # 10 end-to-end tests
 ```
 
 **Unit tests** cover the pieces that are pure: the attestation policy in all four outcomes (approved, wrong mint, wrong owner, empty), and both account sizes — the config's `LEN` against what it serializes, and the mint's required length against `try_calculate_account_len`.
@@ -395,6 +431,7 @@ cargo test -p kyc_gate           # 6 unit tests, no validator needed
 * an account created through `InitializeAccount3` really does come out carrying the two extensions the mint requires, and minting into a bare account really is refused by the token program;
 * the gate can only be created by the program's upgrade authority: the first test boots the program with no upgrade authority on record and has a funded stranger refused, then records one and shows the stranger still refused and only the recorded key accepted;
 * only the configured authority can issue or revoke, an impostor is refused before the token program is even called;
+* a batch onboards three wallets in one transaction and emits one `KycIssued` per wallet, a re-run mints nothing (skip-and-report), a sweep burns two of the three and leaves the third approved, a repeated sweep is a no-op, and a duplicate account or an empty batch is refused before any CPI (`batches_onboard_and_offboard_a_cohort_idempotently`);
 * an attestation is binary: one token, a second issue refused, a revoke that empties the account, a second revoke refused;
 * the authority can be rotated, the refusal is total for the outgoing key (`Unauthorized` on both `issue_kyc` and `revoke_kyc`), the incoming one gains both powers, and an attestation issued before the rotation still verifies after it;
 * `verify_kyc` accepts exactly the wallet that holds an attestation of the right mint and reports *why* it refuses otherwise, and the trader's signature is required;

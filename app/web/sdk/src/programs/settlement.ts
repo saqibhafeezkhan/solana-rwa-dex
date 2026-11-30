@@ -10,6 +10,7 @@ import type { PublicKey } from '@solana/web3.js'
 import type { AccountKey } from '../core/connection'
 import {
   settlementCancel,
+  settlementCancelBatch,
   settlementClearMintAgent,
   settlementClose,
   settlementInitiate,
@@ -23,6 +24,7 @@ import {
   settlementSetTransferAgent,
   settlementSettle,
   type SettlementCancelArgs,
+  type SettlementCancelBatchArgs,
   type SettlementInitiateArgs,
 } from '../core/instructions-rails'
 import {
@@ -106,6 +108,10 @@ export function createSettlementModule(ctx: SdkContext) {
     cancel: (args: SettlementCancelArgs, tx?: TxOptions) =>
       sendBuilt(ctx, settlementCancel(args), tx),
 
+    /** A compliance exit over up to eight pending trades of one mint. */
+    cancelBatch: (args: SettlementCancelBatchArgs, tx?: TxOptions) =>
+      sendBuilt(ctx, settlementCancelBatch(args), tx),
+
     /** Permissionless auto-refund once the window has lapsed. */
     refundExpired: (
       args: {
@@ -147,6 +153,7 @@ export function createSettlementModule(ctx: SdkContext) {
       initiate: settlementInitiate,
       settle: settlementSettle,
       cancel: settlementCancel,
+      cancelBatch: settlementCancelBatch,
       refundExpired: settlementRefundExpired,
       close: settlementClose,
       setMintAgent: settlementSetMintAgent,

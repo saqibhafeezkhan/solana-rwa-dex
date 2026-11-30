@@ -532,7 +532,23 @@ fn ask_fills_partially_then_completely() {
         400,
         800,
     );
-    send(&mut w.svm, &w.taker, &[ix]);
+    let logs = send_capture(&mut w.svm, &w.taker, &[ix]);
+
+    // A fill is one typed event carrying every figure a tape needs: the two
+    // legs, what is left, and the settlement id (0 here, the rail is off).
+    let mut fill = events::event(&logs, "OrderFilled");
+    assert_eq!(fill.pubkey(), book);
+    assert_eq!(fill.pubkey(), order);
+    assert_eq!(fill.pubkey(), w.maker.pubkey());
+    assert_eq!(fill.pubkey(), w.taker.pubkey());
+    assert_eq!(fill.u64(), 7, "order id");
+    assert_eq!(fill.u64(), 400, "filled from the escrow");
+    assert_eq!(fill.u64(), 400, "base leg");
+    assert_eq!(fill.u64(), 800, "quote leg");
+    assert_eq!(fill.u64(), 600, "remaining in the escrow");
+    assert_eq!(fill.u64(), 0, "no settlement id without the rail");
+    assert!(!fill.bool(), "not settlement-routed");
+    fill.expect_fully_read();
 
     assert_eq!(token_balance(&w.svm, escrow), 600);
     assert_eq!(
@@ -558,7 +574,20 @@ fn ask_fills_partially_then_completely() {
         600,
         1_200,
     );
-    send(&mut w.svm, &w.taker, &[ix]);
+    let logs = send_capture(&mut w.svm, &w.taker, &[ix]);
+    let mut fill = events::event(&logs, "OrderFilled");
+    assert_eq!(fill.pubkey(), book);
+    assert_eq!(fill.pubkey(), order);
+    assert_eq!(fill.pubkey(), w.maker.pubkey());
+    assert_eq!(fill.pubkey(), w.taker.pubkey());
+    assert_eq!(fill.u64(), 7);
+    assert_eq!(fill.u64(), 600, "the rest of the escrow");
+    assert_eq!(fill.u64(), 600, "base leg");
+    assert_eq!(fill.u64(), 1_200, "quote leg");
+    assert_eq!(fill.u64(), 0, "nothing remains");
+    assert_eq!(fill.u64(), 0, "no settlement id");
+    assert!(!fill.bool(), "not settlement-routed");
+    fill.expect_fully_read();
 
     assert_eq!(token_balance(&w.svm, escrow), 0);
     assert_eq!(u64_at(&data_of(&w.svm, order), ORDER_REMAINING), 0);

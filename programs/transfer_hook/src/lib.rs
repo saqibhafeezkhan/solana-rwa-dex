@@ -94,6 +94,10 @@ pub mod transfer_hook {
         config.bump = ctx.bumps.config;
 
         msg!("Transfer Hook initialized. Authority: {}", config.authority);
+        emit!(WhitelistInitialized {
+            authority: config.authority,
+        });
+
         Ok(())
     }
 
@@ -115,6 +119,11 @@ pub mod transfer_hook {
 
         config.merkle_root = new_root;
 
+        emit!(RootUpdated {
+            root: new_root,
+            authority: ctx.accounts.authority.key(),
+        });
+
         msg!("Merkle root updated to: {:?}", new_root);
         Ok(())
     }
@@ -135,6 +144,11 @@ pub mod transfer_hook {
         );
 
         config.paused = paused;
+
+        emit!(PausedSet {
+            paused,
+            authority: ctx.accounts.authority.key(),
+        });
 
         msg!("Transfers paused: {}", paused);
         Ok(())
@@ -161,7 +175,13 @@ pub mod transfer_hook {
             ErrorCode::InvalidAuthority
         );
 
+        let previous = config.authority;
         config.authority = new_authority;
+
+        emit!(AuthorityUpdated {
+            previous,
+            current: new_authority,
+        });
 
         msg!("Whitelist authority updated to: {}", new_authority);
         Ok(())
@@ -238,6 +258,8 @@ pub mod transfer_hook {
         )?;
 
         msg!("ExtraAccountMetaList initialized with whitelist-entry and config resolution");
+        emit!(ExtraAccountMetaListInitialized { mint });
+
         Ok(())
     }
 
@@ -294,6 +316,11 @@ pub mod transfer_hook {
             owner_key,
             proof.len()
         );
+        emit!(WhitelistEntrySet {
+            owner: owner_key,
+            proof_len: proof.len() as u32,
+        });
+
         Ok(())
     }
 
@@ -307,10 +334,10 @@ pub mod transfer_hook {
             ErrorCode::Unauthorized
         );
 
-        msg!(
-            "Whitelist entry closed for {}",
-            ctx.accounts.whitelist_entry.load()?.owner
-        );
+        let owner = ctx.accounts.whitelist_entry.load()?.owner;
+        emit!(WhitelistEntryClosed { owner });
+
+        msg!("Whitelist entry closed for {}", owner);
         Ok(())
     }
 
@@ -329,7 +356,7 @@ pub mod transfer_hook {
     /// the `ExtraAccountMetaList` derives from each token account's owner. Both
     /// sides are checked, not just the recipient.
     #[instruction(discriminator = ExecuteInstruction::SPL_DISCRIMINATOR_SLICE)]
-    pub fn execute<'info>(ctx: Context<Execute<'info>>, _amount: u64) -> Result<()> {
+    pub fn execute<'info>(ctx: Context<Execute<'info>>, amount: u64) -> Result<()> {
         let config = &ctx.accounts.config;
 
         // 1. Check the whitelist is live
@@ -381,6 +408,12 @@ pub mod transfer_hook {
             root_from_entry(&destination_owner_key, &destination_entry) == config.merkle_root,
             ErrorCode::DestinationNotWhitelisted
         );
+
+        emit!(TransferApproved {
+            source_owner: source_owner_key,
+            destination_owner: destination_owner_key,
+            amount,
+        });
 
         msg!(
             "Transfer approved. Source: {}, Destination: {}",
@@ -513,6 +546,75 @@ fn store_entry(entry: &mut WhitelistEntry, owner: &Pubkey, proof: &[[u8; 32]]) {
     entry.depth = proof.len() as u8;
     entry.proof = [[0u8; 32]; MAX_PROOF_DEPTH];
     entry.proof[..proof.len()].copy_from_slice(proof);
+}
+
+// -----------------------------------------------------------------------
+// EVENTS
+// -----------------------------------------------------------------------
+
+// Typed events (catalog: `docs/features.md` §5.5), emitted through
+// `sol_log_data`. The whitelist is the compliance record of the protocol and
+// its only durable state is the current root plus one entry per wallet, so
+// without events a delist or a root rotation leaves no on-chain trace. See
+// `docs/features.md` for the catalog.
+
+/// The hook config was created; every transfer halts until a root is published.
+#[event]
+pub struct WhitelistInitialized {
+    pub authority: Pubkey,
+}
+
+/// A new whitelist root was published. Every entry written against the old root
+/// stops verifying.
+#[event]
+pub struct RootUpdated {
+    pub root: [u8; 32],
+    pub authority: Pubkey,
+}
+
+/// Transfers were halted or resumed.
+#[event]
+pub struct PausedSet {
+    pub paused: bool,
+    pub authority: Pubkey,
+}
+
+/// The whitelist authority rotated.
+#[event]
+pub struct AuthorityUpdated {
+    pub previous: Pubkey,
+    pub current: Pubkey,
+}
+
+/// The mint's `ExtraAccountMetaList` was created, so Token-2022 can resolve the
+/// two whitelist entries and the config for every transfer of that mint.
+#[event]
+pub struct ExtraAccountMetaListInitialized {
+    pub mint: Pubkey,
+}
+
+/// A wallet's whitelist path was created or refreshed. The path itself is not
+/// logged (it is a Merkle proof, up to 32 hashes); `proof_len` is enough to tell
+/// a refreshed entry from a new one at a given root.
+#[event]
+pub struct WhitelistEntrySet {
+    pub owner: Pubkey,
+    pub proof_len: u32,
+}
+
+/// A wallet's entry was closed and its rent reclaimed.
+#[event]
+pub struct WhitelistEntryClosed {
+    pub owner: Pubkey,
+}
+
+/// Both sides of a transfer folded to the live root, so Token-2022 proceeded.
+/// Emitted on the hot path: it is the per-transfer compliance trail.
+#[event]
+pub struct TransferApproved {
+    pub source_owner: Pubkey,
+    pub destination_owner: Pubkey,
+    pub amount: u64,
 }
 
 // -----------------------------------------------------------------------

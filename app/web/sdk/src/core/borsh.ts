@@ -32,8 +32,12 @@ export function snakeCase(name: string): string {
   return name.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase()
 }
 
-/** sha256 via the Web Crypto API, available in every modern browser. */
-async function sha256(message: string): Promise<Uint8Array> {
+/**
+ * sha256 via the Web Crypto API, available in every modern browser (and Node's
+ * `globalThis.crypto`). Exported for the event decoder, which derives event
+ * discriminators the same way Anchor does.
+ */
+export async function sha256(message: string): Promise<Uint8Array> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(message))
   return new Uint8Array(digest)
 }

@@ -7,7 +7,9 @@ import type { PublicKey } from '@solana/web3.js'
 import {
   kycInitializeMint,
   kycIssue,
+  kycIssueBatch,
   kycRevoke,
+  kycRevokeBatch,
   kycSetAuthority,
   kycVerify,
 } from '../core/instructions-rails'
@@ -31,6 +33,23 @@ export function createKycModule(ctx: SdkContext) {
     revoke: (authority: PublicKey, institution: PublicKey, tx?: TxOptions) =>
       sendBuilt(ctx, kycRevoke(authority, institution), tx),
 
+    /**
+     * Onboards a cohort (up to 20) in one transaction. Already-approved wallets
+     * are skipped, so a re-run after a partial onboarding is safe.
+     */
+    issueBatch: (
+      authority: PublicKey,
+      institutions: PublicKey[],
+      tx?: TxOptions,
+    ) => sendBuilt(ctx, kycIssueBatch(authority, institutions), tx),
+
+    /** A sanctions sweep over up to 20 wallets; empty wallets are skipped. */
+    revokeBatch: (
+      authority: PublicKey,
+      institutions: PublicKey[],
+      tx?: TxOptions,
+    ) => sendBuilt(ctx, kycRevokeBatch(authority, institutions), tx),
+
     /** The gate's own check — succeeds only if the attestation is valid today. */
     verify: (user: PublicKey, tx?: TxOptions) => sendBuilt(ctx, kycVerify(user), tx),
 
@@ -41,6 +60,8 @@ export function createKycModule(ctx: SdkContext) {
       initializeMint: kycInitializeMint,
       issue: kycIssue,
       revoke: kycRevoke,
+      issueBatch: kycIssueBatch,
+      revokeBatch: kycRevokeBatch,
       verify: kycVerify,
       setAuthority: kycSetAuthority,
     },

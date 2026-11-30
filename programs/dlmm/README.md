@@ -568,6 +568,28 @@ async function removeLiquidity(pool: PublicKey, binId: number, shares: bigint, m
 
 ---
 
+## 🔔 Events
+
+Every state transition emits a typed Anchor event via `emit!` (a `Program data`
+log; full catalog in [`docs/features.md` §5.5](../../docs/features.md#55-typed-events)).
+Bins hold cumulative reserves and positions one share count, so these events are
+the swap tape and the deposit history; the oracle rail emits its own
+`ObservationRecorded` in the same swap transaction.
+
+| Event | Emitted by | Carries |
+| :--- | :--- | :--- |
+| `PoolInitialized` | `initialize_pool` | `pool`, mints, `active_bin_id`, `bin_step`, `base_fee_bps`, `authority`, `kyc_config`, `oracle_state`, `hooks_authority`, `settlement_slots` |
+| `BinArrayInitialized` | `initialize_bin_array` | `pool`, `index` |
+| `LiquidityAdded` | `add_liquidity` | `pool`, `position`, `owner`, `bin_id`, received `amount_a`/`amount_b`, minted `shares` |
+| `LiquidityRemoved` | `remove_liquidity` | `pool`, `position`, `owner`, `bin_id`, `amount_a`, `amount_b`, burned `shares` |
+| `SwapExecuted` | `swap` | `pool`, `user`, `is_a_to_b`, `amount_in`, `amount_out`, `active_bin_id_after`, `price_after_x64`, `trade_id`, `settlement_routed` |
+| `PausedSet` | `set_paused` | `pool`, `paused` |
+| `AuthorityUpdated` | `set_authority` | `pool`, `previous`, `current` |
+
+`price_after_x64` is the active bin's raw-unit price after the trade — the same
+quantity the oracle check compares, so an indexer does not need the bin table to
+price the swap. `trade_id` is `0` when the settlement rail is off.
+
 ## 🚨 Error Codes
 
 | Error Code | Error Message | Description |

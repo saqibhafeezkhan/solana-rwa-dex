@@ -30,6 +30,10 @@
 //! anchor build -p kyc_gate && (cd tests/e2e && cargo test --test kyc_gate)
 //! ```
 
+// The shared harness is used only for its log capture (the batch emits one
+// event per attestation); this suite has its own send/limit helpers.
+mod common;
+
 use {
     litesvm::LiteSVM,
     solana_account::Account,
@@ -61,6 +65,8 @@ const IX_ISSUE_KYC: [u8; 8] = [17, 74, 181, 26, 37, 126, 173, 108];
 const IX_REVOKE_KYC: [u8; 8] = [170, 100, 20, 190, 192, 242, 236, 232];
 const IX_VERIFY_KYC: [u8; 8] = [102, 127, 254, 101, 12, 246, 86, 71];
 const IX_SET_AUTHORITY: [u8; 8] = [133, 250, 37, 21, 110, 163, 26, 121];
+const IX_ISSUE_KYC_BATCH: [u8; 8] = [91, 13, 231, 219, 114, 60, 182, 47];
+const IX_REVOKE_KYC_BATCH: [u8; 8] = [113, 198, 95, 124, 100, 121, 37, 127];
 
 /// Program errors this test asserts on, in the enum's order.
 const ERR_UNAUTHORIZED: u32 = 6000;
@@ -68,6 +74,8 @@ const ERR_NOT_KYC_APPROVED: u32 = 6001;
 const ERR_WRONG_MINT: u32 = 6002;
 const ERR_WRONG_OWNER: u32 = 6003;
 const ERR_ALREADY_APPROVED: u32 = 6004;
+const ERR_EMPTY_BATCH: u32 = 6007;
+const ERR_DUPLICATE_IN_BATCH: u32 = 6009;
 const ERR_INVALID_AUTHORITY: u32 = 6005;
 const ERR_UNAUTHORIZED_INITIALIZER: u32 = 6006;
 
@@ -398,6 +406,24 @@ impl Instructions {
         }
     }
 
+    /// One batch call over `attestations`. The shared accounts come first and
+    /// every institution's token account follows, writable.
+    fn issue_kyc_batch(authority: Address, attestations: &[Address]) -> Instruction {
+        Instruction {
+            program_id: PROGRAM_ID,
+            accounts: batch_accounts(authority, attestations),
+            data: IX_ISSUE_KYC_BATCH.to_vec(),
+        }
+    }
+
+    fn revoke_kyc_batch(authority: Address, attestations: &[Address]) -> Instruction {
+        Instruction {
+            program_id: PROGRAM_ID,
+            accounts: batch_accounts(authority, attestations),
+            data: IX_REVOKE_KYC_BATCH.to_vec(),
+        }
+    }
+
     /// Rotates the config's authority. The incoming key is an argument rather
     /// than an account, so it may be a multisig vault PDA that cannot sign a
     /// transaction of its own.
@@ -474,6 +500,21 @@ impl Instructions {
             data,
         }
     }
+}
+
+/// The account list every KYC batch shares: config, mint, authority, token
+/// program, then one writable attestation account per institution.
+fn batch_accounts(authority: Address, attestations: &[Address]) -> Vec<AccountMeta> {
+    let mut accounts = vec![
+        AccountMeta::new_readonly(kyc_config_pda(), false),
+        AccountMeta::new(kyc_mint_pda(), false),
+        AccountMeta::new_readonly(authority, true),
+        AccountMeta::new_readonly(TOKEN_2022_ID, false),
+    ];
+    for attestation in attestations {
+        accounts.push(AccountMeta::new(*attestation, false));
+    }
+    accounts
 }
 
 // -----------------------------------------------------------------------
@@ -554,6 +595,120 @@ fn setup() -> Fixture {
 /// The authority the config currently names.
 fn config_authority(svm: &LiteSVM) -> Address {
     address_at(&data_of(svm, kyc_config_pda()), CONFIG_AUTHORITY)
+}
+
+/// A cohort onboard is one transaction, and so is a sanctions sweep. The batch
+/// is skip-and-report: re-running it is safe, while a duplicate account in a
+/// single call is a caller bug and is refused before the first mint.
+#[test]
+fn batches_onboard_and_offboard_a_cohort_idempotently() {
+    let mut fixture = setup();
+
+    // Three institutions, each with the token account an integrator would make.
+    let mut attestations = Vec::new();
+    for _ in 0..3 {
+        let account = Keypair::new();
+        let payer = fixture.authority.pubkey();
+        send_with(
+            &mut fixture.svm,
+            &fixture.authority,
+            &[&fixture.authority, &account],
+            &[
+                Instructions::create_account(
+                    payer,
+                    account.pubkey(),
+                    ACCOUNT_LAMPORTS,
+                    KYC_ACCOUNT_LEN as u64,
+                    TOKEN_2022_ID,
+                ),
+                Instructions::initialize_account_3(
+                    account.pubkey(),
+                    kyc_mint_pda(),
+                    Keypair::new().pubkey(),
+                ),
+            ],
+        );
+        attestations.push(account.pubkey());
+    }
+
+    let issue = Instructions::issue_kyc_batch(fixture.authority.pubkey(), &attestations);
+    let logs = common::send_capture(&mut fixture.svm, &fixture.authority, &[issue]);
+
+    for attestation in &attestations {
+        assert_eq!(
+            u64_at(&data_of(&fixture.svm, *attestation), 64),
+            1,
+            "the batch minted the attestation"
+        );
+    }
+    // One event per institution actually onboarded.
+    assert_eq!(
+        common::events::events_named(&logs, "KycIssued").len(),
+        3
+    );
+
+    // Re-running is idempotent: already-approved accounts are skipped, and the
+    // call still succeeds.
+    let rerun = Instructions::issue_kyc_batch(fixture.authority.pubkey(), &attestations);
+    let logs = common::send_capture(&mut fixture.svm, &fixture.authority, &[rerun]);
+    assert!(
+        common::events::events_named(&logs, "KycIssued").is_empty(),
+        "nothing was minted twice"
+    );
+    for attestation in &attestations {
+        assert_eq!(u64_at(&data_of(&fixture.svm, *attestation), 64), 1);
+    }
+
+    // A sweep burns what exists and skips what does not.
+    let sweep_targets = &attestations[..2];
+    let revoke = Instructions::revoke_kyc_batch(fixture.authority.pubkey(), sweep_targets);
+    let logs = common::send_capture(&mut fixture.svm, &fixture.authority, &[revoke]);
+    assert_eq!(
+        common::events::events_named(&logs, "KycRevoked").len(),
+        2
+    );
+    for attestation in sweep_targets {
+        assert_eq!(
+            u64_at(&data_of(&fixture.svm, *attestation), 64),
+            0,
+            "the attestation was burned"
+        );
+    }
+    assert_eq!(
+        u64_at(&data_of(&fixture.svm, attestations[2]), 64),
+        1,
+        "the institution outside the sweep keeps its attestation"
+    );
+
+    // Sweeping the same two again is a no-op, not a failure.
+    let again = Instructions::revoke_kyc_batch(fixture.authority.pubkey(), sweep_targets);
+    send_with(
+        &mut fixture.svm,
+        &fixture.authority,
+        &[&fixture.authority],
+        &[again],
+    );
+
+    // A duplicate inside one call is refused, and so is an empty batch.
+    let duplicate = Instructions::issue_kyc_batch(
+        fixture.authority.pubkey(),
+        &[attestations[2], attestations[2]],
+    );
+    send_kyc_error(
+        &mut fixture.svm,
+        &fixture.authority,
+        &[&fixture.authority],
+        &[duplicate],
+        ERR_DUPLICATE_IN_BATCH,
+    );
+    let empty = Instructions::issue_kyc_batch(fixture.authority.pubkey(), &[]);
+    send_kyc_error(
+        &mut fixture.svm,
+        &fixture.authority,
+        &[&fixture.authority],
+        &[empty],
+        ERR_EMPTY_BATCH,
+    );
 }
 
 #[test]

@@ -1043,7 +1043,9 @@ knowing before you rely on a feature:
 
 - `services/indexer`, `services/oracle`, `services/analytics`, `infra` and
   `packages/shared` are **README-only specifications**; no code ships.
-- **No Anchor events** — an indexer must diff account state, not subscribe.
+- **Events are transitions, not snapshots** — every state change emits a typed
+  event (catalog: [`features.md` §5.5](features.md#55-typed-events)), but current
+  values still come from account reads.
 - **No smart routing / matching engine** — one trade hits one pool or one order.
 - **TWAMM exposes no public `swap`** by design.
 - **No protocol fee / treasury cut** in any engine or the book.
@@ -1057,8 +1059,8 @@ knowing before you rely on a feature:
   no override cannot settle.
 - `order_book` cancellation is maker-only **while an order is live**;
   `close_expired_order` opens the same cleanup to anyone after expiry.
-- **No Anchor events**, no routing/matching engine, no protocol fee, no public
-  TWAMM `swap` — as listed in `features.md` §10.
+- **No routing/matching engine**, no protocol fee, no public TWAMM `swap` — as
+  listed in `features.md` §10.
 
 See also: [`architecture.md`](architecture.md) for topology,
 [`trading-strategies.md`](trading-strategies.md) for strategy,

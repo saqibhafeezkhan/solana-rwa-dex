@@ -137,6 +137,16 @@ pub mod hooks {
         // Execute the CPI to lock the funds
         settlement::cpi::initiate_settlement(cpi_ctx, trade_id, target_settlement_slot, amount)?;
 
+        emit!(SwapRouted {
+            trade_id,
+            taker: ctx.accounts.taker.key(),
+            token_mint: ctx.accounts.token_mint.key(),
+            amount,
+            settlement_slot: target_settlement_slot,
+            settlement_vault,
+            escrow: ctx.accounts.settlement_vault_token.key(),
+        });
+
         msg!(
             "AfterSwap hook executed. Funds routed to settlement vault {}.",
             settlement_vault
@@ -162,8 +172,43 @@ pub mod hooks {
         )?;
 
         msg!("Hook authority funded with {} lamports", lamports);
+        emit!(HookAuthorityFunded {
+            payer: ctx.accounts.payer.key(),
+            amount: lamports,
+        });
+
         Ok(())
     }
+}
+
+// -----------------------------------------------------------------------
+// EVENTS
+// -----------------------------------------------------------------------
+
+// Typed events (catalog: `docs/features.md` §5.5). `SwapRouted` is the one an
+// indexer needs to join an AMM swap to the T+N escrow it funded; the settlement
+// program emits the matching `SettlementInitiated` for the same `trade_id`.
+// See `docs/features.md` for the catalog.
+
+/// Swap output was intercepted and escrowed under `trade_id`.
+#[event]
+pub struct SwapRouted {
+    pub trade_id: u64,
+    pub taker: Pubkey,
+    pub token_mint: Pubkey,
+    pub amount: u64,
+    pub settlement_slot: u64,
+    /// The settlement vault PDA the trade was escrowed into.
+    pub settlement_vault: Pubkey,
+    /// The per-trade escrow token account that received the output.
+    pub escrow: Pubkey,
+}
+
+/// The hook authority PDA was topped up to pay for escrow rent.
+#[event]
+pub struct HookAuthorityFunded {
+    pub payer: Pubkey,
+    pub amount: u64,
 }
 
 // -----------------------------------------------------------------------

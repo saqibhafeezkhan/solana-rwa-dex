@@ -8,11 +8,24 @@
 
 The console reads chain state directly over RPC, which is correct for "what is
 true now" and wrong for everything else: fill history, realised spread, T+N
-latency, a maker's fill rate, or "what did this book look like an hour ago". The
-programs also emit **no `#[event]` types** — every instruction logs with `msg!`
-and leaves the durable record in account state. An indexer therefore has to be
-built on account diffs and instruction decoding, not on a log schema that does
-not exist.
+latency, a maker's fill rate, or "what did this book look like an hour ago".
+
+The programs now emit **typed Anchor events** for every state transition (catalog
+in [`docs/features.md` §5.5](../../docs/features.md#55-typed-events)), so the
+service is built on a named event stream and uses account reads only for
+current-value snapshots. Events are `sol_log_data` payloads —
+`[8-byte discriminator][Borsh]`, discriminator `sha256("event:<Name>")[..8]` —
+and the decoder can be generated from each program's IDL `events` section.
+
+Before that work landed the only durable record was account state, so the
+historical/backfill path below still matters: a pruned node drops logs, and a
+closed vault or order account leaves no state to diff. Keep decoding
+instructions as well as events, and treat the two as complementary:
+
+* **events** name what happened (fill, settle, move, revoke) and carry the ids
+  and amounts;
+* **account reads/diffs** say what the state is now and what it was, including
+  for anything that no longer exists.
 
 ## What it ingests
 
@@ -31,10 +44,10 @@ Two ingestion paths, both required:
 * **Backfill** — `getSignaturesForAddress` per program id, then
   `getTransaction` with `maxSupportedTransactionVersion: 0`, decoding inner
   instructions too (the hook and settlement work happens inside CPIs).
-* **Live** — `logsSubscribe` on the program ids for instruction-level events,
-  plus `accountSubscribe` for the handful of accounts that matter to the UI
-  (books, pools, vaults). Account subscriptions alone would miss history;
-  log subscriptions alone would miss state.
+* **Live** — `logsSubscribe` (or `blockSubscribe`) on the program ids for the
+  typed events and instruction logs, plus `accountSubscribe` for the handful of
+  accounts that matter to the UI (books, pools, vaults). Account subscriptions
+  alone would miss history; log subscriptions alone would miss state.
 
 `getProgramAccounts` with a discriminator `memcmp` and a `dataSize` filter is the
 right way to bootstrap each table (books, pools, open orders, pending vaults).
@@ -116,9 +129,9 @@ indexer that returns 200 is the failure mode that silently breaks a dashboard.
   analytics. ClickHouse only if query volume justifies it.
 * Process shape: one binary with per-program workers, so a slow venue cannot
   starve the others.
-* Whether to add typed `#[event]` types to the programs first (see
-  `docs/proposed-features.md` §2). That would simplify this service considerably,
-  but it is a program change with a redeploy cost.
+* Event persistence window: how long raw `Program data` logs are kept before
+  compaction. A consumer that misses more than its RPC provider retains must be
+  able to rebuild from instruction decoding plus the delta log.
 * Hosting: managed RPC vs a dedicated node. The backfill volume decides it.
 
 ## Non-goals

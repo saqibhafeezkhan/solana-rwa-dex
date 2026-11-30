@@ -258,6 +258,60 @@ export async function settlementCancel(args: SettlementCancelArgs) {
   return instruction(SETTLEMENT_PROGRAM_ID, 'cancel_settlement', keys, () => {})
 }
 
+export interface SettlementCancelBatchArgs {
+  /** Up to 8 trade ids, all escrowed in `tokenMint`. */
+  tradeIds: bigint[]
+  /** The one asset the whole batch is escrowed in. */
+  tokenMint: PublicKey
+  /** The config authority; the pool path is single-trade only. */
+  authority: PublicKey
+  /** One refund account per trade id, in the same order. */
+  refundTokenAccounts: PublicKey[]
+  tokenProgramId: PublicKey
+  /**
+   * The mint's transfer-hook accounts, when the mint is hook-gated. Appended to
+   * every transfer in the batch, so it must include the entry for each distinct
+   * refund owner as well as the escrow authority's: Token-2022 picks the one it
+   * needs out of the list.
+   */
+  hookAccounts?: AccountKey[]
+}
+
+/**
+ * A compliance exit in one transaction: cancels and refunds up to eight pending
+ * trades of one mint. Non-pending trades are skipped, so a retried sweep is
+ * idempotent; the refund destination per trade is still the vault's own funder
+ * (or recorded taker), so the batch cannot divert funds.
+ */
+export async function settlementCancelBatch(args: SettlementCancelBatchArgs) {
+  if (args.tradeIds.length === 0) throw new Error('a settlement batch needs at least one trade id')
+  if (args.tradeIds.length > 8) throw new Error('a settlement batch carries at most 8 trade ids')
+  if (args.refundTokenAccounts.length !== args.tradeIds.length) {
+    throw new Error('one refund account per trade id, in the same order')
+  }
+
+  const keys: AccountKey[] = [
+    { pubkey: settlementConfig(), isSigner: false, isWritable: false },
+    { pubkey: args.authority, isSigner: true, isWritable: false },
+    { pubkey: args.tokenMint, isSigner: false, isWritable: false },
+    { pubkey: settlementEscrowAuthority(), isSigner: false, isWritable: false },
+    { pubkey: args.tokenProgramId, isSigner: false, isWritable: false },
+  ]
+  args.tradeIds.forEach((tradeId, index) => {
+    keys.push(
+      { pubkey: settlementVault(tradeId), isSigner: false, isWritable: true },
+      { pubkey: settlementEscrowToken(tradeId), isSigner: false, isWritable: true },
+      { pubkey: args.refundTokenAccounts[index], isSigner: false, isWritable: true },
+    )
+  })
+  keys.push(...(args.hookAccounts ?? []))
+
+  return instruction(SETTLEMENT_PROGRAM_ID, 'cancel_settlement_batch', keys, (w) => {
+    w.u32(args.tradeIds.length)
+    for (const tradeId of args.tradeIds) w.u64(tradeId)
+  })
+}
+
 /**
  * Permissionless auto-refund once the T+N window has lapsed
  * (`clock.slot >= vault.expiry_slot`). The destination is derived on chain from
@@ -394,6 +448,59 @@ export async function kycRevoke(authority: PublicKey, institution: PublicKey) {
     { pubkey: TOKEN_2022_PROGRAM_ID, isSigner: false, isWritable: false },
   ]
   return instruction(KYC_PROGRAM_ID, 'revoke_kyc', keys, () => {})
+}
+
+/**
+ * Onboards a cohort in one transaction: mints one attestation each. Either
+ * accepts the institutions' wallets and derives their ATAs, or takes explicit
+ * token accounts for accounts that are not standard ATAs. Already-approved
+ * wallets are skipped, so a re-run is safe; up to 20 per batch.
+ */
+export async function kycIssueBatch(
+  authority: PublicKey,
+  institutions: PublicKey[],
+  tokenAccounts?: PublicKey[],
+) {
+  const accounts = batchAttestations(institutions, tokenAccounts)
+  const keys: AccountKey[] = [
+    { pubkey: kycConfig(), isSigner: false, isWritable: false },
+    { pubkey: kycMint(), isSigner: false, isWritable: true },
+    { pubkey: authority, isSigner: true, isWritable: false },
+    { pubkey: TOKEN_2022_PROGRAM_ID, isSigner: false, isWritable: false },
+    ...accounts.map((pubkey) => ({ pubkey, isSigner: false, isWritable: true })),
+  ]
+  return instruction(KYC_PROGRAM_ID, 'issue_kyc_batch', keys, () => {})
+}
+
+/** A sanctions sweep in one transaction: burns up to 20 attestations, skipping
+ * wallets that hold none, so it is idempotent. */
+export async function kycRevokeBatch(
+  authority: PublicKey,
+  institutions: PublicKey[],
+  tokenAccounts?: PublicKey[],
+) {
+  const accounts = batchAttestations(institutions, tokenAccounts)
+  const keys: AccountKey[] = [
+    { pubkey: kycConfig(), isSigner: false, isWritable: false },
+    { pubkey: kycMint(), isSigner: false, isWritable: true },
+    { pubkey: authority, isSigner: true, isWritable: false },
+    { pubkey: TOKEN_2022_PROGRAM_ID, isSigner: false, isWritable: false },
+    ...accounts.map((pubkey) => ({ pubkey, isSigner: false, isWritable: true })),
+  ]
+  return instruction(KYC_PROGRAM_ID, 'revoke_kyc_batch', keys, () => {})
+}
+
+/** The attestation accounts a KYC batch targets, with the on-chain limits
+ * checked here so a mistake is a build-time error rather than a failed send. */
+function batchAttestations(institutions: PublicKey[], tokenAccounts?: PublicKey[]) {
+  if (institutions.length === 0) throw new Error('a KYC batch needs at least one institution')
+  if (institutions.length > 20) throw new Error('a KYC batch carries at most 20 institutions')
+  if (tokenAccounts && tokenAccounts.length !== institutions.length) {
+    throw new Error('one token account per institution, in the same order')
+  }
+  return institutions.map((institution, index) =>
+    tokenAccounts?.[index] ?? ata(institution, kycMint(), TOKEN_2022_PROGRAM_ID),
+  )
 }
 
 /**

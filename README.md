@@ -17,6 +17,7 @@ route through the same rails.
 | Frontend | Vite + React + TypeScript trading console (`app/web`) |
 | Unit tests | `cargo test --workspace` — 209 tests, green |
 | End-to-end tests | `tests/e2e` (LiteSVM, built SBF images) — 85 cases, green |
+| Observability | Typed Anchor events on every state transition in all 11 programs (catalog: [`docs/features.md` §5.5](docs/features.md#55-typed-events)) |
 | Security review | [`docs/security-review.md`](docs/security-review.md) — findings fixed or explicitly accepted |
 
 ## Repository layout
@@ -50,9 +51,10 @@ solana-rwa-dex/
 ├── docs/
 │   ├── README.md               # documentation hub and index
 │   ├── features.md             # full-stack feature catalog
-│   ├── proposed-features.md    # candidate additions and feasibility analysis
+│   ├── proposed-features.md    # open proposals and feasibility analysis
 │   ├── security-review.md      # findings, fixes and accepted risks
 │   ├── architecture.md
+│   ├── algorithms.md           # one diagram + worked example per algorithm
 │   ├── risk.md
 │   └── trading-strategies.md
 ├── scripts/                    # deploy + validator helpers (see scripts/README.md)
@@ -67,9 +69,9 @@ solana-rwa-dex/
 | --- | --- |
 | `rwa_mint` | Creates and manages Token-2022 RWA mints (transfer hook, metadata pointer, transfer fee, permanent delegate). Permissionless factory; the mint authority is the on-chain issuer. |
 | `transfer_hook` | RFC-6962 Merkle whitelist enforced on every transfer, checking **both** source and destination proofs. The proofs are held in per-institution `WhitelistEntry` PDAs, since Token-2022 builds the hook's instruction data itself and forwards nothing from the transfer. |
-| `kyc_gate` | Issues soulbound (non-transferable) KYC attestations and exposes `verify_kyc`, which pools CPI into before a swap. |
+| `kyc_gate` | Issues soulbound (non-transferable) KYC attestations, in cohort batches (`issue_kyc_batch` / `revoke_kyc_batch`), and exposes `verify_kyc`, which pools CPI into before a swap. |
 | `oracle` | Time-weighted average price from pool-recorded observations, plus a circuit breaker that blocks deviating trades. |
-| `settlement` | T+N escrow for swap output: release requires the settlement slot, an active expiry window, and a valid secp256k1 Transfer Agent signature over `keccak256(trade_id ‖ taker ‖ mint ‖ amount)`. Includes hard deadline (`refund_expired`) and optional per-mint agent keys. |
+| `settlement` | T+N escrow for swap output: release requires the settlement slot, an active expiry window, and a valid secp256k1 Transfer Agent signature over `keccak256(trade_id ‖ taker ‖ mint ‖ amount)`. Includes hard deadline (`refund_expired`), optional per-mint agent keys, and authority-signed batch exits (`cancel_settlement_batch`). |
 | `order_book` | Resting limit orders with partial fills. Makers escrow base (ask) or quote (bid) into an order-owned ATA; takers fill any amount at the maker's price. Proceeds route through the hooks → settlement T+N rail when wired, and every order's funds are isolated in its own escrow. |
 | `hooks` | Post-swap hook (`after_swap`) that routes AMM output into the settlement escrow instead of paying the taker directly. |
 | `dlmm` | Bin-based dynamic liquidity market maker. |
@@ -190,15 +192,18 @@ products traded with compliance-aware execution and auditable settlement.
 
 Implemented today: Token-2022 asset issuance with a transfer-hook whitelist,
 soulbound KYC gating, a TWAP circuit breaker, T+N escrow settlement, a
-partial-fill limit order book, and four AMM engines that plug into those rails.
+partial-fill limit order book, four AMM engines that plug into those rails, and
+typed events for every state transition so an indexer can follow fills, KYC,
+whitelist and settlement without diffing account state.
 
 Still ahead:
 
 - Off-chain order management services (order history, fills index, desk APIs)
 - Smart routing across pools and venues
-- Off-chain indexing and analytics (the `services/` placeholders are unfilled)
+- Off-chain indexing and analytics (the `services/` placeholders are unfilled,
+  but no longer blocked on missing on-chain events)
 - Portfolio strategy automation and rebalancing
-- Production monitoring, observability, and multi-asset risk limits
+- Production monitoring and dashboards, and multi-asset risk limits
 
 See the [Documentation Hub](docs/README.md), [`docs/architecture.md`](docs/architecture.md),
 [`docs/risk.md`](docs/risk.md), [`docs/trading-strategies.md`](docs/trading-strategies.md), and

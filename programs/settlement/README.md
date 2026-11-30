@@ -23,7 +23,7 @@ Real-world assets do not settle at the swap: an institution that buys a tokenize
 | `hooks` | `initiate_settlement` | The only CPI into this program: the AMM/book routes output into the hook's custody ATA, and the hook escrows it here with the hook authority PDA signing. For an order-book fill the recorded `taker` (the release beneficiary) is the maker, so the Transfer Agent's signature binds to the party that placed the resting order |
 | anyone | `settle` | Permissionless; the Transfer Agent's recovered signature is the authorization |
 | anyone | `refund_expired` | Permissionless crank after the 216 000-slot deadline; the destination is pinned to `refund_source`, or to the recorded `taker` on a settlement-routed trade (S-1) |
-| config authority | `cancel_settlement`, `close_settlement`, `set_transfer_agent`, `set_mint_agent` / `clear_mint_agent`, `set_authority` | Compliance exit, rent reclamation, agent-key and authority rotation |
+| config authority | `cancel_settlement`, `cancel_settlement_batch`, `close_settlement`, `set_transfer_agent`, `set_mint_agent` / `clear_mint_agent`, `set_authority` | Compliance exit (single or in bulk), rent reclamation, agent-key and authority rotation |
 
 Nothing else in the repo calls it directly; a venue that wants T+N goes through
 `hooks`, which is what keeps the unlock-slot and account-pinning rules in one
@@ -274,6 +274,24 @@ Compliance exit: returns the full escrow to a refund account and marks the trade
 * **Validations**: signer is the config `authority` (`Unauthorized`) or the initiating pool PDA (pool path); status is `Pending` (`NotPending`); the refund destination is the account that funded the escrow, or — when that funder is the hooks program's custody ATA — a token account owned by the vault's recorded `taker` (`InvalidRefundAccount`), with mint == the vault's mint (`MintMismatch`); `token_mint.key() == vault.token_mint` (`MintMismatch`).
 * **Accounts**: `settlement_vault` (mut), `settlement_config` (optional), `pool` (optional), `token_mint`, `vault_token_account` (mut), `escrow_authority`, `refund_token_account` (mut), `authority` (signer), `token_program` (Interface), then `remaining_accounts` (the refund transfer's hook accounts, the escrow side being the escrow authority's).
 * **Note**: the refund goes back to the account that funded the escrow, recorded on the vault at initiation — the canceller cannot redirect it, because the destination is a function of the vault's own state rather than a choice made at cancellation time. The one exception is a **routed** trade: `hooks::after_swap` funds the escrow from the hook authority's custody ATA, which has no instruction that could ever pay it out, so refunding there would strand a trader's output. When the funder is that ATA the refund must therefore go to the vault's recorded `taker` — the same key `settle` pays, and equally not the caller's choice (S-1).
+
+### 5b. `cancel_settlement_batch`
+
+```rust
+pub fn cancel_settlement_batch<'info>(
+    ctx: Context<'info, CancelSettlementBatch<'info>>,
+    trade_ids: Vec<u64>,
+) -> Result<()>
+```
+
+A compliance exit in bulk: cancels and refunds up to **8** pending trades of one mint in a single authority-signed transaction (a sanctions sweep, a jurisdiction change, a desk-wide unwind).
+
+* **Parameters**: `trade_ids` — 1 to `MAX_SETTLEMENT_BATCH` (8) ids, no duplicates.
+* **Accounts**: `config` (read-only, `has_one = authority`), `authority` (signer), `token_mint`, `escrow_authority`, `token_program`, then **three remaining accounts per trade id, in the same order** — `settlement_vault` (mut), `vault_token_account` (mut), `refund_token_account` (mut) — followed by the transfer-hook accounts, shared by every transfer in the batch.
+* **Checks, per item**: the id's vault is the canonical `[b"settlement", trade_id]` PDA (`InvalidBatchAccount`) and its mint is the batch's (`MintMismatch`); the escrow is `[b"escrow", trade_id]` whose mint and owner match the vault and the escrow authority (`InvalidVaultTokenAccount`); the refund destination follows the same rule as `cancel_settlement` — the vault's recorded funder, or the recorded taker when that funder is the hooks custody ATA (`InvalidRefundAccount`). Every account that is written must be writable (`BatchAccountNotWritable`).
+* **Semantics**: a vault that is not `Pending` is **skipped**, not refused, so a retried sweep is idempotent; a duplicate id is refused before anything runs (`DuplicateInBatch`), as is an empty list (`EmptyBatch`); more than 8 ids is refused (`BatchTooLarge`); a missing per-trade account is refused (`BatchAccountsMismatch`). The pool path has no batch: this is authority-only.
+* **Effect**: each refunded vault is marked `Cancelled` and emits its own `SettlementCancelled`.
+* **Compute**: two PDA derivations, one transfer and one event per item — which is why the ceiling is 8, not the ~16 the account limit would allow.
 
 ### 6. `refund_expired`
 
@@ -627,6 +645,36 @@ The **escrow is a participant** as far as the hook is concerned: it checks both 
 
 ---
 
+## 🔔 Events
+
+Every config change and every trade transition emits a typed Anchor event via
+`emit!` (a `Program data` log; full catalog in
+[`docs/features.md` §5.5](../../docs/features.md#55-typed-events)). These matter
+here because `close_settlement` deletes the vault record: the terminal event is
+the only durable history of a reclaimed trade.
+
+| Event | Emitted by | Carries |
+| :--- | :--- | :--- |
+| `ConfigInitialized` | `initialize` | `authority`, `pools_require_gate` |
+| `HooksAuthorityUpdated` | `set_hooks_authority` | `hooks_authority` |
+| `TransferAgentUpdated` | `set_transfer_agent` | `transfer_agent` (64-byte secp256k1 key) |
+| `ExpiryWindowUpdated` | `set_expiry_window` | `window_slots` |
+| `AgentPolicyUpdated` | `set_agent_policy` | `per_mint_required` |
+| `AuthorityUpdated` | `set_authority` | `previous`, `current` |
+| `SettlementInitiated` | `initiate_settlement` | `trade_id`, `taker`, `token_mint`, received `amount`, `settlement_slot`, `expiry_slot`, `pool`, `refund_source` |
+| `TradeSettled` | `settle` | `trade_id`, `taker`, `token_mint`, `amount` |
+| `SettlementCancelled` | `cancel_settlement` | `trade_id`, `token_mint`, escrow `amount`, `refund_account` |
+| `SettlementExpired` | `refund_expired` | `trade_id`, `token_mint`, escrow `amount`, `refund_account` |
+| `SettlementClosed` | `close_settlement` | `trade_id`, swept `residual` |
+| `MintAgentSet` | `set_mint_agent` | `token_mint`, `transfer_agent` |
+| `MintAgentCleared` | `clear_mint_agent` | `token_mint` |
+
+`SettlementInitiated.amount` is what the escrow **received**, not what the
+caller asked to settle (a Token-2022 transfer fee can skim part of it in
+flight), so it is the amount `settle` will pay out and what the Transfer Agent
+signs over. `trade_id` joins these events to the AMM/order-book execution event
+and to `hooks::SwapRouted`.
+
 ## 🚨 Error Codes
 
 | Error Code | Error Message | Description |
@@ -656,6 +704,15 @@ The **escrow is a participant** as far as the hook is concerned: it checks both 
 | `InvalidMintAgent` (6022) | `The per-mint agent account is not the canonical [b"agent", mint] PDA` | `settle` given an account other than the mint's override PDA. |
 | `EscrowNotEmpty` (6023) | `The escrow still holds tokens; settle, cancel or refund it first` | Defence in depth: `close_settlement` re-reads the escrow after the residual sweep and refuses to close if anything is still in it. |
 | `StillPending` (6024) | `The trade is still pending; settle, cancel or expire it before closing` | `close_settlement` on a `Pending` vault. |
+| `InvalidAuthority` (6025) | `The new authority cannot be the default pubkey` | `set_authority` aimed at key zero, which would freeze the role with no way to take it back. |
+| `InvalidExpiryWindow` (6026) | `The expiry window is outside the allowed range` | `set_expiry_window` outside `MIN_EXPIRY_WINDOW_SLOTS … MAX_EXPIRY_WINDOW_SLOTS`. |
+| `MintAgentRequired` (6027) | `This mint must be settled through its per-mint agent override account` | `settle` without the `[b"agent", mint]` account while `set_agent_policy(true)` is in force. |
+| `EmptyBatch` (6028) | `A settlement batch must carry at least one trade id` | `cancel_settlement_batch` with an empty id list. |
+| `BatchTooLarge` (6029) | `A settlement batch may carry at most 8 trade ids` | More than `MAX_SETTLEMENT_BATCH` ids in one call. |
+| `DuplicateInBatch` (6030) | `The same trade id appears twice in one batch` | A duplicated id — a caller bug, refused before any transfer. |
+| `InvalidBatchAccount` (6031) | `A batch account is not the canonical PDA for its trade id` | A vault passed against the wrong id, or a non-canonical vault account. |
+| `BatchAccountsMismatch` (6032) | `A settlement batch needs three remaining accounts per trade, then its hook accounts` | Fewer than `3 × trade_ids.len()` remaining accounts. |
+| `BatchAccountNotWritable` (6033) | `A batch account must be writable` | A vault, escrow or refund account passed read-only. |
 
 ---
 
@@ -670,7 +727,7 @@ The TS integration tests in `tests/ts/rwa-dex.ts` (run by `anchor test` against 
 
 All four pass. Both sides of every transfer have to be whitelisted members for this to work, so the suite publishes a whitelist that contains the institutions **and** the fixed `[b"escrow_authority"]` PDA, then registers an entry for each — the same `update_root` + one `set_whitelist_entry` per member sequence an operator would run. Because the escrow owner is fixed, one entry covers every trade.
 
-The settlement crate's unit tests cover the low-s predicate (boundary, high twin, maximum), the account-size constants and the expiry arithmetic. The TS suite exercises `initiate_settlement`, `settle` and `cancel_settlement`; `refund_expired` has no TS test because that suite cannot warp 216 000 slots — its end-to-end coverage lives in `tests/e2e/tests/order_book.rs` instead, which writes `Clock.slot` directly to the vault's `expiry_slot` and asserts both the refusal of the custody account and the refund to the recorded taker. `cancel_settlement` and `close_settlement` are covered end to end there too (`cancel_settlement_of_a_routed_trade_pays_the_maker_not_the_custody_account`, `close_settlement_refuses_pending_sweeps_a_donation_and_returns_the_rent`) and, on the standalone flow, in the dedicated `tests/e2e/tests/settlement.rs` suite, which also pins the fee-bearing close (T-1) and the per-mint Transfer Agent override (`set_mint_agent` / `clear_mint_agent`). Between the two suites **every instruction this program exposes** now has an executed end-to-end case: `initialize`, `initiate_settlement`, `settle`, `cancel_settlement`, `close_settlement`, `set_transfer_agent`, `set_mint_agent` and `clear_mint_agent` in `settlement.rs`; `refund_expired` and `set_hooks_authority` in `order_book.rs` (the latter as part of wiring the routed rail).
+The settlement crate's unit tests cover the low-s predicate (boundary, high twin, maximum), the account-size constants and the expiry arithmetic. The TS suite exercises `initiate_settlement`, `settle` and `cancel_settlement`; `refund_expired` has no TS test because that suite cannot warp 216 000 slots — its end-to-end coverage lives in `tests/e2e/tests/order_book.rs` instead, which writes `Clock.slot` directly to the vault's `expiry_slot` and asserts both the refusal of the custody account and the refund to the recorded taker. `cancel_settlement` and `close_settlement` are covered end to end there too (`cancel_settlement_of_a_routed_trade_pays_the_maker_not_the_custody_account`, `close_settlement_refuses_pending_sweeps_a_donation_and_returns_the_rent`) and, on the standalone flow, in the dedicated `tests/e2e/tests/settlement.rs` suite, which also pins the fee-bearing close (T-1), the per-mint Transfer Agent override (`set_mint_agent` / `clear_mint_agent`) and the batch sweep (`a_batch_cancels_pending_trades_and_is_idempotent`: two pending trades refunded in one transaction, one event each, a re-run that skips both and a duplicate id that is refused). Between the two suites **every instruction this program exposes** now has an executed end-to-end case: `initialize`, `initiate_settlement`, `settle`, `cancel_settlement`, `cancel_settlement_batch`, `close_settlement`, `set_transfer_agent`, `set_mint_agent` and `clear_mint_agent` in `settlement.rs`; `refund_expired` and `set_hooks_authority` in `order_book.rs` (the latter as part of wiring the routed rail).
 
 Before the fix these cases failed at the first transfer: `initiate_settlement` and `settle` moved tokens with the legacy `Transfer` CPI, which Token-2022 refuses for any account of a hook-bearing mint (`MintRequiredForTransfer`, 0x1f). Moving an RWA mint requires `transfer_checked`, the `token_mint` account (added to `settle` / `cancel_settlement` — an ABI change) and the mint's hook accounts appended to the transfer. The seeder (`bun run bootstrap:localnet`) covers the same three instructions through the web client against a plain SPL mint.
 
@@ -696,5 +753,5 @@ bun run bootstrap:localnet     # deploys and seeds, then exercises every builder
 * **Refunds return to the funder, or to the taker when routed.** `cancel_settlement` and `refund_expired` pay `refund_source` — the account that funded the escrow — and, on a settlement-routed trade where that funder is the hooks custody ATA, the vault's recorded `taker` instead. There is no third option: a desk that needs a *different* destination has to make a separate transfer afterwards.
 * **The deadline is configurable, not per trade.** `config.expiry_window_slots` defaults to `EXPIRY_WINDOW_SLOTS` (216 000) and the authority rotates it with `set_expiry_window`, bounded to `MIN_EXPIRY_WINDOW_SLOTS … MAX_EXPIRY_WINDOW_SLOTS` (100 … 2 160 000). It applies to trades initiated after the call — a live vault keeps the `expiry_slot` it was created with, so a policy change cannot shorten a trade in flight. It is program-wide rather than per trade because a per-trade window would add an argument to every AMM/hooks CPI. `refund_expired` is permissionless, so a keeper can crank it; the destination is derived on chain from `refund_source` / `taker`.
 * **One amount per trade.** The escrowed amount is explicit and measured, but a trade cannot be partially escrowed, partially settled, or split between venue and desk — one vault per trade, released whole.
-* **No events.** State transitions are `msg!`-logged only; indexers should watch for vault PDA creation and status changes rather than waiting for Anchor events.
+* **Events are transition records.** Every config change and trade transition emits a typed event (see [Events](#-events)), but current vault state still comes from an account read — and because `close_settlement` deletes the vault, the terminal event is the only durable history of a reclaimed trade.
 * **Rent reclamation is manual.** Settling/cancelling does not automatically close the vault account or escrow token account in the same transaction (preserving the terminal record on-chain for audit inspection). The config authority reclaims both the vault PDA and escrow token account rent by calling `close_settlement` once the trade is terminal (`Settled`, `Cancelled`, or `Expired`).

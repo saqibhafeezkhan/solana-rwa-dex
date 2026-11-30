@@ -338,6 +338,20 @@ pub fn update_transfer_fee(
 
 ---
 
+## 🔔 Events
+
+Every state change emits a typed Anchor event via `emit!` — a Borsh payload in
+the `Program data` log, with an 8-byte discriminator of
+`sha256("event:<Name>")[..8]`. The full protocol catalog is in
+[`docs/features.md` §5.5](../../docs/features.md#55-typed-events).
+
+| Event | Emitted by | Carries |
+| :--- | :--- | :--- |
+| `MintCreated` | `create_rwa_mint` | `mint`, `authority`, `decimals`, `transfer_hook_program`, `delegate`, `fee_authority`, `name`, `symbol` |
+| `TokensMinted` | `mint_to` | `mint`, `authority`, `recipient`, `amount` |
+| `TokensTransferred` | `transfer` | `mint`, `source`, `destination`, `authority`, `amount` |
+| `TransferFeeUpdated` | `update_transfer_fee` | `mint`, `fee_basis_points`, `maximum_fee` |
+
 ## Account Contexts
 
 ### 1. `CreateRwaMint`
