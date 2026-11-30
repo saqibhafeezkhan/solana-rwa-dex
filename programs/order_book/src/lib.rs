@@ -132,6 +132,16 @@ pub mod order_book {
         book.paused = false;
         book.bump = ctx.bumps.book;
 
+        emit!(BookInitialized {
+            book: book.key(),
+            mint_base: book.mint_base,
+            mint_quote: book.mint_quote,
+            authority: book.authority,
+            kyc_config,
+            hooks_authority,
+            settlement_slots,
+        });
+
         msg!(
             "Order book {} initialized for {} / {}. KYC {}, settlement {} (T+{} slots)",
             book.key(),
@@ -214,6 +224,17 @@ pub mod order_book {
         order.created_at = now;
         order.expiry_timestamp = expiry_timestamp;
         order.bump = ctx.bumps.order;
+
+        emit!(OrderCreated {
+            book: order.book,
+            order: order.key(),
+            maker: order.owner,
+            order_id,
+            side,
+            price,
+            amount: received,
+            expiry_timestamp,
+        });
 
         msg!(
             "Order {} {} on book {}: {} escrowed at price {}/{}",
@@ -549,6 +570,20 @@ pub mod order_book {
             amount,
         )?;
 
+        emit!(OrderFilled {
+            book: order.book,
+            order: order.key(),
+            maker: order.owner,
+            taker: ctx.accounts.taker.key(),
+            order_id: order.order_id,
+            amount,
+            base_amount,
+            quote_amount,
+            remaining_amount: order.remaining_amount,
+            trade_id,
+            settlement_routed: settlement_on,
+        });
+
         msg!(
             "Order {} filled {} ({} base / {} quote). Remaining {}",
             order.order_id,
@@ -630,6 +665,14 @@ pub mod order_book {
             ]],
         )?;
 
+        emit!(OrderCancelled {
+            book: order.book,
+            order: order.key(),
+            maker: order.owner,
+            order_id: order.order_id,
+            refund,
+        });
+
         msg!("Order {} cancelled; {} refunded", order.order_id, refund);
         Ok(())
     }
@@ -709,6 +752,14 @@ pub mod order_book {
             ]],
         )?;
 
+        emit!(OrderExpiredClosed {
+            book: order.book,
+            order: order.key(),
+            maker: order.owner,
+            order_id: order.order_id,
+            refund,
+        });
+
         msg!(
             "Order {} closed after expiry; {} refunded to the maker",
             order.order_id,
@@ -721,6 +772,11 @@ pub mod order_book {
     /// cancellations stay open so committed capital can always exit.
     pub fn set_paused(ctx: Context<Admin>, paused: bool) -> Result<()> {
         ctx.accounts.book.paused = paused;
+        emit!(PausedSet {
+            book: ctx.accounts.book.key(),
+            paused,
+        });
+
         msg!("Book {} paused: {}", ctx.accounts.book.key(), paused);
         Ok(())
     }
@@ -732,7 +788,14 @@ pub mod order_book {
             Pubkey::default(),
             ErrorCode::InvalidAuthority
         );
+        let previous = ctx.accounts.book.authority;
         ctx.accounts.book.authority = new_authority;
+        emit!(AuthorityUpdated {
+            book: ctx.accounts.book.key(),
+            previous,
+            current: new_authority,
+        });
+
         msg!(
             "Book {} authority set to {}",
             ctx.accounts.book.key(),
@@ -740,6 +803,101 @@ pub mod order_book {
         );
         Ok(())
     }
+}
+
+// -----------------------------------------------------------------------
+// EVENTS
+// -----------------------------------------------------------------------
+
+// Typed events (catalog: `docs/features.md` §5.5), emitted through
+// `sol_log_data`. Fills are the order book's trade tape: an order account holds
+// cumulative totals only, so per-fill prices and the settlement `trade_id` that
+// each routed fill created exist nowhere else once the transaction lands. See
+// `docs/features.md` for the catalog.
+
+/// A market was created with its rails fixed.
+#[event]
+pub struct BookInitialized {
+    pub book: Pubkey,
+    pub mint_base: Pubkey,
+    pub mint_quote: Pubkey,
+    pub authority: Pubkey,
+    /// `Pubkey::default()` when the KYC rail is off.
+    pub kyc_config: Pubkey,
+    /// `Pubkey::default()` when proceeds are paid directly instead of being
+    /// escrowed for T+N settlement.
+    pub hooks_authority: Pubkey,
+    pub settlement_slots: u64,
+}
+
+/// A maker's order was placed and its input escrowed. `amount` is what the
+/// escrow received, net of any Token-2022 transfer fee.
+#[event]
+pub struct OrderCreated {
+    pub book: Pubkey,
+    pub order: Pubkey,
+    pub maker: Pubkey,
+    pub order_id: u64,
+    pub side: Side,
+    pub price: u64,
+    pub amount: u64,
+    pub expiry_timestamp: i64,
+}
+
+/// One fill against a resting order, fully or partially.
+#[event]
+pub struct OrderFilled {
+    pub book: Pubkey,
+    pub order: Pubkey,
+    pub maker: Pubkey,
+    pub taker: Pubkey,
+    pub order_id: u64,
+    /// The amount filled in the order's escrow token (base for an ask, quote
+    /// for a bid).
+    pub amount: u64,
+    pub base_amount: u64,
+    pub quote_amount: u64,
+    pub remaining_amount: u64,
+    /// The per-fill settlement id, or `0` when the book is not settlement-routed
+    /// and the proceeds were paid to the maker directly.
+    pub trade_id: u64,
+    pub settlement_routed: bool,
+}
+
+/// A maker cancelled an order; `refund` is the escrow's whole balance, which
+/// includes any unsolicited donation.
+#[event]
+pub struct OrderCancelled {
+    pub book: Pubkey,
+    pub order: Pubkey,
+    pub maker: Pubkey,
+    pub order_id: u64,
+    pub refund: u64,
+}
+
+/// Anyone swept an expired order back to its maker.
+#[event]
+pub struct OrderExpiredClosed {
+    pub book: Pubkey,
+    pub order: Pubkey,
+    pub maker: Pubkey,
+    pub order_id: u64,
+    pub refund: u64,
+}
+
+/// The book's pause flag changed. Exits stay open while paused.
+#[event]
+pub struct PausedSet {
+    pub book: Pubkey,
+    pub paused: bool,
+}
+
+/// The book's admin role rotated.
+#[event]
+pub struct AuthorityUpdated {
+    pub book: Pubkey,
+    pub previous: Pubkey,
+    pub current: Pubkey,
 }
 
 // -----------------------------------------------------------------------

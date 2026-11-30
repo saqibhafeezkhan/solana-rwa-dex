@@ -165,6 +165,17 @@ pub mod rwa_mint {
         )?;
 
         msg!("RWA Mint created: {}", mint_info.key());
+        emit!(MintCreated {
+            mint: mint_info.key(),
+            authority: ctx.accounts.authority.key(),
+            decimals: params.decimals,
+            transfer_hook_program: params.transfer_hook_program,
+            delegate: params.delegate,
+            fee_authority: params.fee_authority,
+            name: params.metadata.name.clone(),
+            symbol: params.metadata.symbol.clone(),
+        });
+
         Ok(())
     }
 
@@ -179,6 +190,13 @@ pub mod rwa_mint {
         let cpi_ctx = CpiContext::new(ctx.accounts.token_program.key(), cpi_accounts);
 
         anchor_spl::token_2022::mint_to(cpi_ctx, amount)?;
+
+        emit!(TokensMinted {
+            mint: ctx.accounts.mint.key(),
+            authority: ctx.accounts.authority.key(),
+            recipient: ctx.accounts.destination.owner,
+            amount,
+        });
 
         msg!(
             "Minted {} RWA tokens to {}",
@@ -250,6 +268,14 @@ pub mod rwa_mint {
 
         invoke(&transfer_ix, &account_infos)?;
 
+        emit!(TokensTransferred {
+            mint: ctx.accounts.mint.key(),
+            source: ctx.accounts.source.key(),
+            destination: ctx.accounts.destination.key(),
+            authority: ctx.accounts.authority.key(),
+            amount,
+        });
+
         msg!("Transferred {} RWA tokens", amount);
         Ok(())
     }
@@ -283,8 +309,66 @@ pub mod rwa_mint {
             new_fee_basis_points,
             new_maximum_fee
         );
+        emit!(TransferFeeUpdated {
+            mint: ctx.accounts.mint.key(),
+            fee_basis_points: new_fee_basis_points,
+            maximum_fee: new_maximum_fee,
+        });
+
         Ok(())
     }
+}
+
+// -----------------------------------------------------------------------
+// EVENTS
+// -----------------------------------------------------------------------
+
+// Typed events (catalog: `docs/features.md` §5.5), emitted through
+// `sol_log_data`. They describe the issuance lifecycle so an indexer does not
+// have to decode Token-2022 mint state to know what was issued. See
+// `docs/features.md` for the catalog.
+
+/// A Token-2022 RWA mint was created. The name and symbol are repeated here
+/// because the metadata entry lives inside the mint and reading it costs an
+/// account fetch per issuance.
+#[event]
+pub struct MintCreated {
+    pub mint: Pubkey,
+    pub authority: Pubkey,
+    pub decimals: u8,
+    pub transfer_hook_program: Pubkey,
+    pub delegate: Pubkey,
+    pub fee_authority: Pubkey,
+    pub name: String,
+    pub symbol: String,
+}
+
+/// Tokens were minted to an approved institution.
+#[event]
+pub struct TokensMinted {
+    pub mint: Pubkey,
+    pub authority: Pubkey,
+    pub recipient: Pubkey,
+    pub amount: u64,
+}
+
+/// Tokens moved between two token accounts, with the whitelist hook applied by
+/// Token-2022.
+#[event]
+pub struct TokensTransferred {
+    pub mint: Pubkey,
+    pub source: Pubkey,
+    pub destination: Pubkey,
+    pub authority: Pubkey,
+    pub amount: u64,
+}
+
+/// The mint's Token-2022 transfer fee was changed.
+#[event]
+pub struct TransferFeeUpdated {
+    pub mint: Pubkey,
+    pub fee_basis_points: u16,
+    pub maximum_fee: u64,
 }
 
 // -----------------------------------------------------------------------

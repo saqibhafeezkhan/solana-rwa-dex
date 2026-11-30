@@ -529,6 +529,29 @@ async function collectFees(
 
 ---
 
+## 🔔 Events
+
+Every state transition emits a typed Anchor event via `emit!` (a `Program data`
+log; full catalog in [`docs/features.md` §5.5](../../docs/features.md#55-typed-events)).
+Positions hold cumulative totals and fee-growth snapshots, so these events are
+the per-swap and per-deposit history; the oracle rail emits its own
+`ObservationRecorded` in the same swap transaction.
+
+| Event | Emitted by | Carries |
+| :--- | :--- | :--- |
+| `PoolInitialized` | `initialize_pool` | `pool`, mints, `sqrt_price_x64`, `tick_spacing`, `fee_pips`, `kyc_config`, `oracle_state`, `hooks_authority`, `settlement_slots` |
+| `LiquidityAdded` | `add_liquidity` | `pool`, `position`, `owner`, tick range, `amount_a`, `amount_b`, resulting `liquidity` |
+| `LiquidityRemoved` | `remove_liquidity` | `pool`, `position`, `owner`, tick range, `amount_a`, `amount_b`, resulting `liquidity` |
+| `FeesCollected` | `collect_fees` | `pool`, `position`, `owner`, `amount_a`, `amount_b` |
+| `SwapExecuted` | `swap` | `pool`, `user`, `is_a_to_b`, consumed `amount_in`, `amount_out`, `sqrt_price_x64_after`, `tick_after`, `trade_id`, `settlement_routed` |
+| `PausedSet` | `set_paused` | `pool`, `paused` |
+| `AuthorityUpdated` | `set_authority` | `pool`, `previous`, `current` |
+
+`SwapExecuted.amount_in` is the input **consumed** by the walk (a partial fill
+consumes less than the caller offered), and the price fields are the post-walk
+state. `trade_id` is `0` when the settlement rail is off. `trip_breaker` emits
+nothing here: it only CPIs the oracle, which emits `BreakerTripped`.
+
 ## 🚨 Error Codes
 
 | Error Code | Error Message | Description |

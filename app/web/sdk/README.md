@@ -464,6 +464,7 @@ return the decoded state described under [Reading state](#reading-state);
 | `initiate` | `SettlementInitiateArgs` |
 | `settle` | `SettlementSettleArgs` |
 | `cancel` | `SettlementCancelArgs` |
+| `cancelBatch` | `SettlementCancelBatchArgs` — up to 8 pending trades of one mint, one transaction; non-pending skipped |
 | `refundExpired` | `{ tradeId, tokenMint, refundTokenAccount, tokenProgramId, hookAccounts? }` |
 | `close` | `{ tradeId, tokenMint, authority, tokenProgramId, residualAccount }` |
 | `setMintAgent` / `clearMintAgent` | `{ authority, tokenMint, … }` |
@@ -483,6 +484,7 @@ return the decoded state described under [Reading state](#reading-state);
 | --- | --- |
 | `initializeMint` | `(authority)` |
 | `issue` / `revoke` | `(authority, institution)` |
+| `issueBatch` / `revokeBatch` | `(authority, institutions[])` — up to 20, skip-and-report |
 | `verify` | `(user)` — the gate's own check |
 | `setAuthority` | `(currentAuthority, newAuthority)` |
 | `build.*` | one per action |
@@ -585,6 +587,41 @@ Everything below is also importable directly, without a client:
   `hookAccountsForTransfers`, `tokenProgramForMint`, `transferFeeForMint`,
   `describeError`, `noneOf`, `lamportsToSol`, `shortAddress`,
   `loadLocalKeypair`.
+
+## Decoding events
+
+Every program emits typed Anchor events ([`docs/features.md` §5.5](../../../docs/features.md)),
+which land in the transaction log as `Program data:` lines. `decodeEvents` turns
+them into typed records — no account diffing, and terminal events survive the
+account being closed (`close_settlement` removes the vault, but
+`SettlementClosed` and the earlier `TradeSettled` stay in the log):
+
+```ts
+import { decodeEvents, decodeOrderFilled, decodeSwapExecuted } from '@rwa-dex/sdk'
+
+const events = await decodeEvents(meta.logMessages)
+for (const event of events) {
+  if (event.name === 'OrderFilled') {
+    const fill = decodeOrderFilled(event) // orderId, base/quote legs, tradeId, …
+  }
+  if (event.name === 'SwapExecuted') {
+    // The discriminator is per event *name*, so the venue decides the layout.
+    const swap = decodeSwapExecuted(event, 'clmm')
+  }
+}
+```
+
+Decoders are also exported for the settlement lifecycle
+(`decodeSettlementInitiated`, `decodeTradeSettled`, `decodeSettlementCancelled`,
+`decodeSettlementExpired`, `decodeSettlementClosed`), routings (`decodeSwapRouted`)
+and the order tape (`decodeOrderCreated`, `decodeOrderCancelled`,
+`decodeOrderExpiredClosed`). `eventDiscriminator(name)` exposes
+`sha256("event:<Name>")[..8]` if you are decoding outside this SDK.
+
+`clmm`, `dlmm` and `maverick` share the `SwapExecuted` name with three different
+payloads, and `PausedSet` / `AuthorityUpdated` are shared by most programs; pass
+the program you are reading (as the `venue` argument does) rather than guessing
+from the log line.
 
 ## What is not included
 

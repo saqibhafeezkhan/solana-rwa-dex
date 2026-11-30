@@ -317,6 +317,8 @@ verify with accounts a swap already carries.
 | `initialize_kyc_mint` | `()` | Creates config + attestation mint; upgrade-authority gated. |
 | `issue_kyc` | `()` | Mints exactly 1 token; authority only; account must be empty. |
 | `revoke_kyc` | `()` | Burns the attestation via the permanent delegate; holder need not sign. |
+| `issue_kyc_batch` | `()` | Mints up to 20 attestations in one call; already-approved accounts skipped. |
+| `revoke_kyc_batch` | `()` | Burns up to 20 attestations in one call; empty accounts skipped. |
 | `verify_kyc` | `()` | Read-only, permissionless pre-trade check (trader must sign). |
 | `set_authority` | `(new_authority: Pubkey)` | Rotates the role; default pubkey rejected. |
 
@@ -329,6 +331,15 @@ verify with accounts a swap already carries.
 - **One token per institution.** `issue_kyc` requires an empty account
   (`AlreadyApproved`); `revoke_kyc` burns exactly one and requires one
   (`NotKycApproved`).
+- **Batches preserve that invariant per item.** `issue_kyc_batch` and
+  `revoke_kyc_batch` take the institutions' token accounts as
+  `remaining_accounts`, apply the same per-account checks, and are
+  **skip-and-report**: an account that is already in the target state is
+  skipped instead of failing the whole call, so a cohort onboarding or a
+  sanctions sweep can be retried. A duplicate account *within one call* is
+  refused (`DuplicateInBatch`) before the first mint or burn, because that is a
+  caller bug rather than a retry. The ceiling is 20 per call (compute-bound:
+  one token CPI plus one event per item).
 - **Mint / freeze / delegate authorities are the config PDA** — no wallet can
   mint or burn outside the instructions.
 - **Account extensions required by the token program:** the mint is 206 bytes
@@ -419,6 +430,7 @@ signature.
 | `initiate_settlement` | `(trade_id, settlement_slot, amount)` | Creates the vault and moves `amount` into escrow. |
 | `settle` | `(signature: [u8; 64], recovery_id: u8)` | Permissionless; no signer required. |
 | `cancel_settlement` | `()` | Config authority or initiating pool; refunds only to `refund_source`. |
+| `cancel_settlement_batch` | `(trade_ids: Vec<u64>)` | Config authority only; cancels up to 8 pending trades of one mint; non-pending trades skipped. |
 | `refund_expired` | `()` | Permissionless after `expiry_slot`; refunds only to `refund_source`, marks `Expired`. |
 | `close_settlement` | `()` | Config authority; closes a terminal trade's empty escrow + vault, returning rent. |
 | `set_authority` | `(new_authority: Pubkey)` | Config authority only; rotates the role; default pubkey rejected. |
@@ -429,12 +441,26 @@ signature.
 
 `initiate_settlement`, `settle`, `cancel_settlement` and `refund_expired` take the mint's **transfer-hook accounts** in `remaining_accounts`, and `settle` / `cancel_settlement` take a `token_mint` account (the vault's own mint) — see the Token-2022 note below. `settle` additionally takes the optional `[b"agent", mint]` account (the program ID is the `None` sentinel).
 
+`cancel_settlement_batch` lays its `remaining_accounts` out as **three accounts
+per trade id, in the same order** — vault, escrow token account, refund token
+account — followed by the transfer-hook accounts shared by every transfer in the
+batch (one batch is one mint, which is what makes them shareable). Every gate
+of the single-item path still runs per item: the vault must be the canonical
+`[b"settlement", trade_id]` PDA, the escrow must be `[b"escrow", trade_id]`
+owned by the escrow authority and holding the batch's mint, and the refund must
+be the vault's own recorded funder (or recorded taker on a routed trade). A
+non-`Pending` vault is skipped, so a retried sweep is idempotent; a duplicate id
+is refused. It is authority-only — the pool path stays one trade at a time.
+
 **Mechanisms & guards**
 
 - **Two independent gates inside a closed window.** Release needs
   `settlement_slot <= Clock::slot < expiry_slot` **and** a low-s signature that
   recovers to the agent key for the mint (a per-mint override when passed,
-  otherwise the config's global key). Either gate alone is inert.
+  otherwise the config's global key). Either gate alone is inert. The signature
+  must also be low-s: `HighSignatureS` refuses the `(s, n − s)` twin, so each
+  authorization has exactly one wire form — otherwise the same release would
+  have two valid signatures and an audit log could not key on one.
 - **Hard deadline, configurable but not per trade.**
   `expiry_slot = settlement_slot + config.expiry_window_slots`, which defaults
   to `EXPIRY_WINDOW_SLOTS` (216 000) and is rotatable by the config authority
@@ -481,7 +507,13 @@ signature.
   member: escrowing an RWA mint is one `transfer_hook::set_whitelist_entry` for the escrow plus an
   entry for the funder. That one escrow entry covers every trade, since every escrow token account
   is owned by the same PDA.
-- **No events.** State transitions are `msg!`-logged only.
+  This is why the escrow owner is a fixed PDA rather than the per-trade vault: an entry is only
+  valid against the root it was written for, so a per-trade owner would mean a fresh entry — and a
+  root rotation, which invalidates every other member's entry — before every single trade. Trade
+  identity lives in the `SettlementVault`; the token account has no need to carry it.
+- **Events.** `SettlementInitiated`, `TradeSettled`, `SettlementCancelled`,
+  `SettlementExpired` and `SettlementClosed` carry the trade lifecycle, and the
+  config changes have their own events (§5.5).
 
 **PDAs / accounts**
 
@@ -862,8 +894,10 @@ price, original/remaining amount, cumulative legs and expiry.
 
 **Limits.** No matching engine, price-time queue, order crossing or routing — a
 fill takes one order. No maker fee or minimum fill. No oracle/circuit breaker:
-protection is the maker's price and the taker's `max_counter_amount`. No events;
-indexers watch order and vault state. The book cannot be closed or migrated, and
+protection is the maker's price and the taker's `max_counter_amount`.
+`BookInitialized`, `OrderCreated`, `OrderFilled` (both legs, remaining amount and
+`trade_id`), `OrderCancelled` and `OrderExpiredClosed` are the trade tape (§5.5).
+The book cannot be closed or migrated, and
 cancellation is maker-only while an order is live (after expiry anyone may call
 `close_expired_order`, which pays the maker).
 
@@ -994,12 +1028,76 @@ owner.
 | Fixed-stride bin layout (SBF heap safety) | `maverick` (M-9 / L-8 fixes) |
 | Upgrade-authority gating | `transfer_hook`, `kyc_gate`, `settlement` |
 
-### 5.5 Observability
+### 5.5 Typed events
 
-The programs intentionally define **no Anchor `#[event]` types**; state
-transitions are emitted as `msg!` logs. Indexers and audit tooling must watch
-**account state transitions** (vault PDAs, status fields) rather than program
-events. This is a documented gap (see §10).
+Every program defines Anchor `#[event]` structs and emits them from the
+instruction that causes the state change. `emit!` writes
+`[8-byte discriminator][Borsh payload]` through the `sol_log_data` syscall, which
+the runtime records as a `Program data: <base64>` log line. The discriminator is
+the first 8 bytes of `sha256("event:<EventName>")` — the Anchor convention — so
+a consumer can identify an event from the log line alone (these docs and the
+per-program READMEs record the field order).
+
+Properties that make them safe to add to a deployed protocol:
+
+- **No account, no instruction, no layout change.** Events carry no accounts and
+  are not invokable, so no client, PDA derivation or stored account changes.
+- **No CPI.** `emit!` is a log syscall (~100 CU), not a self-CPI, so an event
+  cannot fail, change account permissions or add a transaction account.
+- **Events and `msg!` coexist.** The `msg!` lines remain the human-readable log;
+  events are the machine-readable projection of the same transition.
+- **IDL-visible.** The `idl-build` feature includes every event in
+  `target/idl/<program>.json` under `events`, so a generated client can decode
+  them without hand-written coders.
+- **Decoded in the SDK.** `decodeEvents(logs)` turns a transaction's log lines
+  into typed records (`decodeSettlementInitiated`, `decodeOrderFilled`,
+  `decodeSwapExecuted(log, venue)`, …). The discriminator is derived from the
+  event **name only**, so it is not namespaced per program: `SwapExecuted` is
+  shared by `clmm`, `dlmm` and `maverick` with three different payloads, and the
+  decoder takes the venue explicitly.
+
+**Catalog.** One row per program; every event is emitted at most once per
+instruction, after the state transition it describes.
+
+| Program | Events | Emitted from |
+| :--- | :--- | :--- |
+| `rwa_mint` | `MintCreated`, `TokensMinted`, `TokensTransferred`, `TransferFeeUpdated` | `create_rwa_mint`, `mint_to`, `transfer`, `update_transfer_fee` |
+| `transfer_hook` | `WhitelistInitialized`, `RootUpdated`, `PausedSet`, `AuthorityUpdated`, `ExtraAccountMetaListInitialized`, `WhitelistEntrySet`, `WhitelistEntryClosed`, `TransferApproved` | the matching instruction; `TransferApproved` fires on **every** whitelisted transfer |
+| `kyc_gate` | `KycGateInitialized`, `KycIssued`, `KycRevoked`, `AuthorityUpdated` | `initialize_kyc_mint`, `issue_kyc`, `revoke_kyc`, `issue_kyc_batch`, `revoke_kyc_batch`, `set_authority` |
+| `oracle` | `OracleInitialized`, `ObservationRecorded`, `BreakerTripped`, `PoolUnpaused`, `OracleOwnerUpdated` | `initialize`, `record_observation`, `trip_breaker`, `unpause_pool`, `set_owner` |
+| `settlement` | `ConfigInitialized`, `HooksAuthorityUpdated`, `TransferAgentUpdated`, `ExpiryWindowUpdated`, `AgentPolicyUpdated`, `AuthorityUpdated`, `SettlementInitiated`, `TradeSettled`, `SettlementCancelled`, `SettlementExpired`, `SettlementClosed`, `MintAgentSet`, `MintAgentCleared` | the matching instruction |
+| `hooks` | `SwapRouted`, `HookAuthorityFunded` | `after_swap`, `fund_hook_authority` |
+| `clmm` | `PoolInitialized`, `LiquidityAdded`, `LiquidityRemoved`, `FeesCollected`, `SwapExecuted`, `PausedSet`, `AuthorityUpdated` | the matching instruction |
+| `dlmm` | `PoolInitialized`, `BinArrayInitialized`, `LiquidityAdded`, `LiquidityRemoved`, `SwapExecuted`, `PausedSet`, `AuthorityUpdated` | the matching instruction |
+| `maverick` | `PoolInitialized`, `BinArrayInitialized`, `LiquidityAdded`, `LiquidityRemoved`, `BinMoved`, `SwapExecuted`, `PausedSet`, `AuthorityUpdated` | the matching instruction |
+| `twamm` | `PoolInitialized`, `LiquidityAdded`, `LiquidityRemoved`, `OrderCreated`, `VirtualOrdersExecuted`, `ProceedsWithdrawn`, `OrderCancelled`, `PausedSet`, `AuthorityUpdated` | the matching instruction |
+| `order_book` | `BookInitialized`, `OrderCreated`, `OrderFilled`, `OrderCancelled`, `OrderExpiredClosed`, `PausedSet`, `AuthorityUpdated` | the matching instruction; `OrderFilled` carries base/quote legs, the remaining amount, and the settlement `trade_id` |
+
+**What the payloads carry.** Identifiers (`pool`, `book`, `order`, `position`,
+`token_mint`), the parties (`owner` / `taker` / `user` / `maker` /
+`institution`), amounts as they actually moved (post-transfer-fee), and the
+prices/state the transition left behind (`sqrt_price_x64_after`, `tick_after`,
+`price_after_x64`, `active_bin_id_after`, `remaining_amount`). Admin events carry
+`previous` **and** `current` so a rotation chain is reconstructable without
+reading pre-rotation state.
+
+**Joining a trade across programs.** `trade_id` is the join key:
+
+1. an AMM or the order book emits `SwapExecuted` / `OrderFilled` with the id it
+   was given;
+2. `hooks` emits `SwapRouted` when the output is swept into custody;
+3. `settlement` emits `SettlementInitiated` with `trade_id`, the amount the
+   escrow actually received, and the unlock/expiry slots;
+4. the terminal `TradeSettled`, `SettlementCancelled` or `SettlementExpired`
+   closes it, and `SettlementClosed` says the rent was reclaimed.
+
+That sequence is what the [indexer spec](../services/indexer/README.md) now
+subscribes to instead of diffing account state.
+
+**What events do not replace.** A consumer that needs the *current* value of a
+field (a pool's liquidity, an order's remaining amount) still reads the account:
+an event is a transition record, not a snapshot, and an event that a pruned RPC
+node dropped cannot be recovered from chain state.
 
 ---
 
@@ -1026,6 +1124,11 @@ It encodes Anchor instructions directly (**no generated IDL client**).
   settlement vault and config / per-mint agent key / bin-array / token accounts,
   plus the Token-2022 TLV scans for the transfer-fee entry and hook program.
   `app/web/tests/decoders.test.ts` pins the TLV scans against fixed layouts.
+- `app/web/sdk/src/core/events.ts` — the read side of §5.5: `decodeEvents(logs)`
+  attributes `Program data:` lines by discriminator and returns typed records
+  (`decodeSettlementInitiated`, `decodeOrderFilled`, `decodeSwapExecuted(log,
+  venue)`, …), so the console can render fills and settlement transitions from
+  a transaction's logs without diffing accounts.
 - `app/web/sdk/src/core/connection.ts` — cluster endpoints, injected-wallet plumbing, error
   formatting, `tokenProgramForMint` (legacy SPL vs Token-2022),
   `transferFeeForMint`, and `hookAccountsForTransfers`, which resolves a mint's
@@ -1109,7 +1212,7 @@ the feature set and the gap are both explicit.
 
 | Path | Intended feature | Status |
 | :--- | :--- | :--- |
-| `services/indexer` | Real-time account-diff indexer for markets, orders, settlement vaults, compliance state; audit trail. | Placeholder (spec in README) |
+| `services/indexer` | Event-driven indexer for markets, orders, settlement vaults and compliance state: subscribes to the typed events (§5.5), reads accounts for current values, and exports an audit trail. | Placeholder (spec in README) |
 | `services/oracle` | Keeper monitoring `is_paused`, `observation_count`, 30-minute deviation and observation age; alerts the owner multisig. It cannot write observations or trip the breaker — those require the pool PDA signature. | Placeholder (spec in README) |
 | `services/analytics` | Execution-quality, TWAMM savings, portfolio metrics, regulatory exports, with metric definitions fixed in the README. | Placeholder (spec in README) |
 | `infra` | Environments, service topology, secrets, release pipeline, observability. | Placeholder (spec in README) |
@@ -1199,8 +1302,9 @@ and L-1…L-8, plus positive findings; findings are fixed or explicitly accepted
 | Ops | Indexer / oracle keeper / analytics | ⏳ placeholder |
 | Ops | Docker / infra | ⏳ placeholder |
 | Tooling | Shared TS package | ⏳ placeholder |
-| Testing | E2E for settlement/hooks/twamm/transfer_hook/rwa_mint | ⏳ partial |
-| Observability | Anchor events / structured logs | ⏳ gap |
+| Testing | E2E for all 11 programs | ✅ |
+| Observability | Typed Anchor events across all 11 programs | ✅ |
+| Ops | Batch compliance: `cancel_settlement_batch`, `issue_kyc_batch` / `revoke_kyc_batch` | ✅ |
 
 ---
 
@@ -1251,7 +1355,12 @@ a feature:
   maker-only while an order is live, but `close_expired_order` lets anyone sweep
   an expired order once its deadline passes — the whole escrow and both rents go
   to the recorded maker, so cleanup needs no maker cooperation.
-- **No anchor events** — observability is account-state based.
+- **Events are transition records, not snapshots.** Every state transition
+  emits a typed event (§5.5), but a consumer that needs current values still
+  reads the account, and a consumer that needs history must persist the events
+  before its RPC provider prunes them. `transfer_hook::execute` emits
+  `TransferApproved` on the hot path, so a transfer-heavy mint pays ~100 CU per
+  transfer for the compliance trail.
 
 **Engine-level**
 
@@ -1295,9 +1404,11 @@ a feature:
 - Portfolio strategy automation and rebalancing.
 - Production monitoring, observability, and multi-asset risk limits.
 
-For a concrete, costed set of on-chain additions that address several of these
-gaps (batched settlement and KYC administration, an order-book program,
-exact-output swaps, typed events, and governance hardening), see
-[`proposed-features.md`](proposed-features.md). That document also records the
-clearinghouse additions that have since shipped (deadline + `refund_expired`,
-per-mint agent keys, rent reclamation, the fixed escrow authority).
+For a concrete, costed set of on-chain additions that address what remains
+(`settle_batch`, exact-output swaps, transferable LP positions, a protocol fee
+switch, governance hardening), see
+[`proposed-features.md`](proposed-features.md) — it carries only open proposals.
+The additions that have since shipped (deadline + `refund_expired`, per-mint agent
+keys, rent reclamation, the fixed escrow authority, typed events, the order book
+and the `cancel_settlement_batch` / `issue_kyc_batch` / `revoke_kyc_batch`
+compliance batches) are documented above and in the per-program READMEs.

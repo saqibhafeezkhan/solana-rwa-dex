@@ -650,6 +650,29 @@ async function withdraw(pool: PublicKey, binId: number, shares: bigint, minA: bi
 
 ---
 
+## 🔔 Events
+
+Every state transition emits a typed Anchor event via `emit!` (a `Program data`
+log; full catalog in [`docs/features.md` §5.5](../../docs/features.md#55-typed-events)).
+A move rewrites two bins and leaves the source bin's LPs with a claim on another
+bin — a change that is invisible in a snapshot but explicit in `BinMoved`.
+
+| Event | Emitted by | Carries |
+| :--- | :--- | :--- |
+| `PoolInitialized` | `initialize_pool` | `pool`, mints, `active_bin_id`, `bin_step`, `base_fee_bps`, `authority`, `kyc_config`, `oracle_state`, `hooks_authority`, `settlement_slots` |
+| `BinArrayInitialized` | `initialize_bin_array` | `pool`, `index` |
+| `LiquidityAdded` | `add_liquidity` | `pool`, `position`, `owner`, `bin_id`, `kind`, received `amount_a`/`amount_b`, minted `shares` |
+| `LiquidityRemoved` | `remove_liquidity` | `pool`, `position`, `owner`, `bin_id`, `terminal_bin_id`, `amount_a`, `amount_b`, burned `shares` |
+| `BinMoved` | `move_bins` | `pool`, `from_bin_id`, `to_bin_id`, `kind`, `active_bin_id` |
+| `SwapExecuted` | `swap` | `pool`, `user`, `is_a_to_b`, `amount_in`, `amount_out`, `active_bin_id_after`, `price_after_x64`, `trade_id`, `settlement_routed` |
+| `PausedSet` | `set_paused` | `pool`, `paused` |
+| `AuthorityUpdated` | `set_authority` | `pool`, `previous`, `current` |
+
+`LiquidityRemoved.terminal_bin_id` is where the move chain ended — the bin that
+actually held the assets — so a withdrawal from a moved position is attributable
+to the bin whose reserves paid it. `trade_id` is `0` when the settlement rail is
+off.
+
 ## 🚨 Error Codes
 
 | Error | Message | Cause |

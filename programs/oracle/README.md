@@ -367,6 +367,25 @@ The guard's accounts are read-only, and the threshold is not a parameter — it 
 
 ---
 
+## 🔔 Events
+
+State changes emit typed Anchor events via `emit!` (a `Program data` log; full
+catalog in [`docs/features.md` §5.5](../../docs/features.md#55-typed-events)).
+`get_twap` and `check_deviation` are read-only and emit nothing; the skip paths
+in `check_deviation`/`trip_breaker` still emit the `ALARM:` `msg!` lines that a
+keeper watches for an unarmed breaker.
+
+| Event | Emitted by | Carries |
+| :--- | :--- | :--- |
+| `OracleInitialized` | `initialize` | `pool`, `owner`, `max_deviation_bps`, `timestamp` |
+| `ObservationRecorded` | `record_observation` | `pool`, `sqrt_price_x64`, `timestamp`, ring `index`, `count` |
+| `BreakerTripped` | `trip_breaker` | `pool`, `deviation_bps`, `max_deviation_bps`, `sqrt_price_x64` |
+| `PoolUnpaused` | `unpause_pool` | `pool`, `owner` |
+| `OracleOwnerUpdated` | `set_owner` | `pool`, `previous`, `current` |
+
+A pool's own `trip_breaker` CPIs this program, so a tripped pool produces this
+`BreakerTripped` (with the deviation that fired) and nothing extra from the AMM.
+
 ## 🚨 Error Codes
 
 | Error Code | Error Message | Description |

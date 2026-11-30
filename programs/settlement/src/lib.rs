@@ -139,6 +139,14 @@ pub const EXPIRY_WINDOW_SLOTS: u64 = 216_000;
 pub const MIN_EXPIRY_WINDOW_SLOTS: u64 = 100; // ~40 s at 400 ms slots
 pub const MAX_EXPIRY_WINDOW_SLOTS: u64 = 2_160_000; // ~10 days
 
+/// The most trades one `cancel_settlement_batch` may refund.
+///
+/// Each item costs two PDA derivations, a transfer and an event, so the ceiling
+/// is compute rather than transaction size: eight keeps a hook-bearing mint's
+/// transfers inside the 200k budget with headroom for the token program's own
+/// work, and still turns an eight-trade compliance exit into one transaction.
+pub const MAX_SETTLEMENT_BATCH: usize = 8;
+
 /// secp256k1 curve order / 2, big-endian. `settle` rejects `s > n/2` so a
 /// signature has exactly one valid form (no `(s, n-s)` twin), which matters if
 /// signatures are kept as compliance/audit artifacts.
@@ -354,6 +362,11 @@ pub mod settlement {
         config.per_mint_agents_required = 0; // Off until `set_agent_policy`
         config.bump = ctx.bumps.settlement_config;
 
+        emit!(ConfigInitialized {
+            authority: config.authority,
+            pools_require_gate: config.pools_require_gate == 1,
+        });
+
         msg!(
             "Settlement config initialized. Authority: {}, pools_require_gate: {}",
             config.authority,
@@ -372,6 +385,8 @@ pub mod settlement {
         hooks_authority: Pubkey,
     ) -> Result<()> {
         ctx.accounts.settlement_config.hooks_authority = hooks_authority;
+        emit!(HooksAuthorityUpdated { hooks_authority });
+
         msg!("Hooks authority set: {}", hooks_authority);
         Ok(())
     }
@@ -388,6 +403,9 @@ pub mod settlement {
         );
 
         ctx.accounts.settlement_config.transfer_agent_secp256k1 = agent_secp256k1_pubkey;
+        emit!(TransferAgentUpdated {
+            transfer_agent: agent_secp256k1_pubkey,
+        });
 
         msg!("Transfer Agent secp256k1 key updated");
         Ok(())
@@ -409,6 +427,7 @@ pub mod settlement {
         );
 
         ctx.accounts.settlement_config.expiry_window_slots = window_slots;
+        emit!(ExpiryWindowUpdated { window_slots });
 
         msg!("Settlement expiry window set to {} slots", window_slots);
         Ok(())
@@ -422,6 +441,7 @@ pub mod settlement {
     /// the program instead of depending on a client remembering to pass it.
     pub fn set_agent_policy(ctx: Context<SetExpiryWindow>, per_mint_required: bool) -> Result<()> {
         ctx.accounts.settlement_config.per_mint_agents_required = u8::from(per_mint_required);
+        emit!(AgentPolicyUpdated { per_mint_required });
 
         msg!("Per-mint agent overrides required: {}", per_mint_required);
         Ok(())
@@ -441,7 +461,13 @@ pub mod settlement {
             ErrorCode::InvalidAuthority
         );
 
+        let previous = ctx.accounts.settlement_config.authority;
         ctx.accounts.settlement_config.authority = new_authority;
+        emit!(AuthorityUpdated {
+            previous,
+            current: new_authority,
+        });
+
         msg!("Settlement authority rotated to {}", new_authority);
         Ok(())
     }
@@ -639,6 +665,17 @@ pub mod settlement {
         require!(received > 0, ErrorCode::EmptySettlement);
         ctx.accounts.settlement_vault.amount = received;
 
+        emit!(SettlementInitiated {
+            trade_id,
+            taker: ctx.accounts.taker.key(),
+            token_mint: ctx.accounts.token_mint.key(),
+            amount: received,
+            settlement_slot,
+            expiry_slot: ctx.accounts.settlement_vault.expiry_slot,
+            pool: ctx.accounts.settlement_vault.pool,
+            refund_source: ctx.accounts.source_token_account.key(),
+        });
+
         msg!(
             "Settlement initiated. Trade ID: {} unlocks at slot {}",
             trade_id,
@@ -755,6 +792,12 @@ pub mod settlement {
         )?;
 
         ctx.accounts.settlement_vault.status = SettlementStatus::Settled;
+        emit!(TradeSettled {
+            trade_id,
+            taker: ctx.accounts.settlement_vault.taker,
+            token_mint: ctx.accounts.settlement_vault.token_mint,
+            amount,
+        });
 
         msg!("Trade ID {} settled successfully.", trade_id);
         Ok(())
@@ -831,7 +874,161 @@ pub mod settlement {
         )?;
 
         ctx.accounts.settlement_vault.status = SettlementStatus::Cancelled;
+        emit!(SettlementCancelled {
+            trade_id,
+            token_mint: ctx.accounts.settlement_vault.token_mint,
+            amount,
+            refund_account: ctx.accounts.refund_token_account.key(),
+        });
+
         msg!("Trade ID {} cancelled and refunded.", trade_id);
+        Ok(())
+    }
+
+    /// Cancels and refunds many `Pending` trades in one authority-signed
+    /// transaction — a sanctions sweep, a jurisdiction change, or a desk-wide
+    /// unwind.
+    ///
+    /// `trade_ids` is the batch, in any order. `remaining_accounts` is laid out
+    /// as **three accounts per id**, in the same order — the vault, its escrow
+    /// token account and its refund token account — followed by any transfer-hook
+    /// accounts, appended to every transfer in the batch.
+    ///
+    /// Every per-trade gate the single-item path enforces still runs per item:
+    /// the vault must be the canonical `[b"settlement", trade_id]` PDA, the
+    /// escrow must be `[b"escrow", trade_id]` owned by the escrow authority and
+    /// holding the batch's mint, the refund destination must be the vault's own
+    /// recorded funder (or the recorded taker for a routed trade, per S-1), and
+    /// the batch's mint must match the vault's. A batch therefore cannot divert a
+    /// refund to an account the caller picks any more than a single cancel can.
+    ///
+    /// **Skip-and-report**: a vault that is no longer `Pending` is skipped, not
+    /// refused, so a retried sweep is idempotent. Duplicates in one call are
+    /// refused (that is a caller bug, not a retry). Only the config authority may
+    /// call it; the pool path stays one trade at a time.
+    ///
+    /// Emits one [`SettlementCancelled`] per trade actually refunded.
+    pub fn cancel_settlement_batch<'info>(
+        ctx: Context<'info, CancelSettlementBatch<'info>>,
+        trade_ids: Vec<u64>,
+    ) -> Result<()> {
+        require!(!trade_ids.is_empty(), ErrorCode::EmptyBatch);
+        require!(
+            trade_ids.len() <= MAX_SETTLEMENT_BATCH,
+            ErrorCode::BatchTooLarge
+        );
+        for (index, trade_id) in trade_ids.iter().enumerate() {
+            require!(
+                !trade_ids[..index].contains(trade_id),
+                ErrorCode::DuplicateInBatch
+            );
+        }
+
+        // Three per trade (vault, escrow, refund); the rest are hook accounts,
+        // shared by every transfer in the batch, because the mint is shared.
+        let entries = trade_ids.len() * 3;
+        require!(
+            ctx.remaining_accounts.len() >= entries,
+            ErrorCode::BatchAccountsMismatch
+        );
+        let hook_accounts = &ctx.remaining_accounts[entries..];
+
+        let escrow_bump = [ctx.bumps.escrow_authority];
+        let signer_seeds: &[&[&[u8]]] = &[&[b"escrow_authority", &escrow_bump]];
+
+        let mut cancelled: u32 = 0;
+        let mut skipped: u32 = 0;
+
+        for (index, trade_id) in trade_ids.iter().enumerate() {
+            let base = index * 3;
+            let vault_info = &ctx.remaining_accounts[base];
+            let vault_token_info = &ctx.remaining_accounts[base + 1];
+            let refund_token_info = &ctx.remaining_accounts[base + 2];
+
+            // The vault address is derived from the id, so a mismatched pair
+            // (`trade_ids[0]` with trade 4's vault) is refused before any read.
+            let vault_key =
+                Pubkey::find_program_address(&[b"settlement", &trade_id.to_le_bytes()], &crate::ID)
+                    .0;
+            require_keys_eq!(vault_info.key(), vault_key, ErrorCode::InvalidBatchAccount);
+            require!(vault_info.is_writable, ErrorCode::BatchAccountNotWritable);
+
+            let mut vault = Account::<SettlementVault>::try_from(vault_info)?;
+            require_keys_eq!(
+                vault.token_mint,
+                ctx.accounts.token_mint.key(),
+                ErrorCode::MintMismatch
+            );
+
+            if vault.status != SettlementStatus::Pending {
+                skipped += 1;
+                continue;
+            }
+
+            let escrow_key =
+                Pubkey::find_program_address(&[b"escrow", &trade_id.to_le_bytes()], &crate::ID).0;
+            require_keys_eq!(
+                vault_token_info.key(),
+                escrow_key,
+                ErrorCode::InvalidVaultTokenAccount
+            );
+            require!(
+                vault_token_info.is_writable && refund_token_info.is_writable,
+                ErrorCode::BatchAccountNotWritable
+            );
+
+            let vault_token = InterfaceAccount::<TokenAccount>::try_from(vault_token_info)?;
+            require_keys_eq!(
+                *vault_token_info.owner,
+                ctx.accounts.token_program.key(),
+                ErrorCode::MintMismatch
+            );
+            require_keys_eq!(vault_token.mint, vault.token_mint, ErrorCode::MintMismatch);
+            require_keys_eq!(
+                vault_token.owner,
+                ctx.accounts.escrow_authority.key(),
+                ErrorCode::InvalidVaultTokenAccount
+            );
+
+            let refund_token = InterfaceAccount::<TokenAccount>::try_from(refund_token_info)?;
+            require_keys_eq!(
+                *refund_token_info.owner,
+                ctx.accounts.token_program.key(),
+                ErrorCode::MintMismatch
+            );
+            require_refund_destination(&vault, &refund_token, &ctx.accounts.token_program.key())?;
+
+            // The whole balance, as in the single-item path: a donated unit left
+            // behind would block `close_settlement` forever (S-3).
+            let amount = vault_token.amount;
+            transfer_checked_with_hook(
+                &ctx.accounts.token_program.key(),
+                &vault_token_info.clone(),
+                &ctx.accounts.token_mint.to_account_info(),
+                &refund_token_info.clone(),
+                &ctx.accounts.escrow_authority.to_account_info(),
+                ctx.accounts.token_mint.decimals,
+                amount,
+                hook_accounts,
+                signer_seeds,
+            )?;
+
+            vault.status = SettlementStatus::Cancelled;
+            vault.exit(&crate::ID)?;
+            emit!(SettlementCancelled {
+                trade_id: *trade_id,
+                token_mint: vault.token_mint,
+                amount,
+                refund_account: refund_token.key(),
+            });
+            cancelled += 1;
+        }
+
+        msg!(
+            "Settlement batch cancelled {} trade(s), skipped {} not pending",
+            cancelled,
+            skipped
+        );
         Ok(())
     }
 
@@ -887,6 +1084,13 @@ pub mod settlement {
         )?;
 
         vault.status = SettlementStatus::Expired;
+        emit!(SettlementExpired {
+            trade_id,
+            token_mint: vault.token_mint,
+            amount,
+            refund_account: ctx.accounts.refund_token_account.key(),
+        });
+
         msg!("Trade ID {} expired and refunded.", trade_id);
         Ok(())
     }
@@ -985,6 +1189,11 @@ pub mod settlement {
 
         // `settlement_vault` is `close = authority`, so Anchor returns the
         // vault's rent as this instruction returns.
+        emit!(SettlementClosed {
+            trade_id: ctx.accounts.settlement_vault.trade_id,
+            residual,
+        });
+
         msg!(
             "Settlement {} closed; rent returned to the config authority.",
             ctx.accounts.settlement_vault.trade_id
@@ -1005,6 +1214,11 @@ pub mod settlement {
         );
         ctx.accounts.mint_agent.transfer_agent_secp256k1 = agent_secp256k1_pubkey;
         ctx.accounts.mint_agent.bump = ctx.bumps.mint_agent;
+        emit!(MintAgentSet {
+            token_mint: ctx.accounts.token_mint.key(),
+            transfer_agent: agent_secp256k1_pubkey,
+        });
+
         msg!("Mint agent key set for {}", ctx.accounts.token_mint.key());
         Ok(())
     }
@@ -1012,6 +1226,10 @@ pub mod settlement {
     /// Removes a per-mint override, reverting that mint to the config's global
     /// key, and refunds the override PDA's rent to the config authority.
     pub fn clear_mint_agent<'info>(ctx: Context<'info, ClearMintAgent<'info>>) -> Result<()> {
+        emit!(MintAgentCleared {
+            token_mint: ctx.accounts.token_mint.key(),
+        });
+
         msg!(
             "Mint agent key cleared for {}",
             ctx.accounts.token_mint.key()
@@ -1113,6 +1331,129 @@ pub struct MintAgentKey {
 
 impl MintAgentKey {
     pub const LEN: usize = 8 + 64 + 1;
+}
+
+// -----------------------------------------------------------------------
+// EVENTS
+// -----------------------------------------------------------------------
+
+// Typed events (catalog: `docs/features.md` §5.5). They are emitted through
+// `sol_log_data`, so they land in the transaction's program data without
+// changing any account layout or adding an instruction: an indexer can follow
+// the clearinghouse from these instead of diffing account state, and a closed
+// vault (whose record is gone after `close_settlement`) still leaves its
+// terminal event behind. `docs/features.md` carries the full catalog.
+
+/// The clearinghouse config was created. `pools_require_gate` is the immutable
+/// initiation policy recorded at initialization.
+#[event]
+pub struct ConfigInitialized {
+    pub authority: Pubkey,
+    pub pools_require_gate: bool,
+}
+
+/// The Hooks program PDA allowed to route trades into escrow changed (the
+/// default pubkey disables hook routing).
+#[event]
+pub struct HooksAuthorityUpdated {
+    pub hooks_authority: Pubkey,
+}
+
+/// The Transfer Agent's secp256k1 key was set or rotated.
+#[event]
+pub struct TransferAgentUpdated {
+    pub transfer_agent: [u8; 64],
+}
+
+/// The clearing horizon changed. It applies to trades initiated afterwards.
+#[event]
+pub struct ExpiryWindowUpdated {
+    pub window_slots: u64,
+}
+
+/// Whether `settle` must be handed a per-mint agent override was turned on or
+/// off.
+#[event]
+pub struct AgentPolicyUpdated {
+    pub per_mint_required: bool,
+}
+
+/// The config authority rotated. Both keys are emitted so an indexer can follow
+/// the chain of custody without reading the old account state.
+#[event]
+pub struct AuthorityUpdated {
+    pub previous: Pubkey,
+    pub current: Pubkey,
+}
+
+/// A trade was escrowed. `amount` is what the escrow actually received (a
+/// Token-2022 transfer fee can skim part of the transfer in flight), not what
+/// the caller asked to settle.
+#[event]
+pub struct SettlementInitiated {
+    pub trade_id: u64,
+    pub taker: Pubkey,
+    pub token_mint: Pubkey,
+    pub amount: u64,
+    pub settlement_slot: u64,
+    pub expiry_slot: u64,
+    /// The AMM pool PDA that initiated the trade, or the default pubkey for a
+    /// standalone (authority-funded) trade.
+    pub pool: Pubkey,
+    /// The account that funded the escrow and is the only refund destination.
+    pub refund_source: Pubkey,
+}
+
+/// A trade was released against a Transfer Agent signature.
+#[event]
+pub struct TradeSettled {
+    pub trade_id: u64,
+    pub taker: Pubkey,
+    pub token_mint: Pubkey,
+    pub amount: u64,
+}
+
+/// A pending trade was cancelled and refunded by the config authority or the
+/// initiating pool. `amount` is the whole escrow balance, which is what a
+/// refund returns.
+#[event]
+pub struct SettlementCancelled {
+    pub trade_id: u64,
+    pub token_mint: Pubkey,
+    pub amount: u64,
+    pub refund_account: Pubkey,
+}
+
+/// A pending trade passed its release window and was refunded by the
+/// permissionless `refund_expired` path.
+#[event]
+pub struct SettlementExpired {
+    pub trade_id: u64,
+    pub token_mint: Pubkey,
+    pub amount: u64,
+    pub refund_account: Pubkey,
+}
+
+/// A terminal trade's vault and escrow were closed and their rent reclaimed.
+/// `residual` is any donated balance swept to the config authority first.
+#[event]
+pub struct SettlementClosed {
+    pub trade_id: u64,
+    pub residual: u64,
+}
+
+/// A per-mint Transfer Agent override was written.
+#[event]
+pub struct MintAgentSet {
+    pub token_mint: Pubkey,
+    pub transfer_agent: [u8; 64],
+}
+
+/// A per-mint override was removed; the mint falls back to the config's global
+/// key.
+#[event]
+pub struct MintAgentCleared {
+    pub token_mint: Pubkey,
 }
 
 // -----------------------------------------------------------------------
@@ -1395,6 +1736,34 @@ pub struct CancelSettlement<'info> {
     pub token_program: Interface<'info, TokenInterface>,
 }
 
+/// The batch mirror of [`CancelSettlement`]: the config authority, the shared
+/// mint and the escrow authority are named here, and each trade's vault, escrow
+/// and refund accounts arrive as remaining accounts (see
+/// [`crate::settlement::cancel_settlement_batch`]).
+#[derive(Accounts)]
+pub struct CancelSettlementBatch<'info> {
+    #[account(
+        seeds = [b"config"],
+        bump = config.bump,
+        has_one = authority @ ErrorCode::Unauthorized,
+    )]
+    pub config: Account<'info, SettlementConfig>,
+
+    /// The config authority; the only party allowed to sweep a cohort.
+    pub authority: Signer<'info>,
+
+    /// The escrowed mint. One batch is one asset, which is what makes the hook
+    /// accounts shareable: every transfer in the batch runs against this mint.
+    pub token_mint: InterfaceAccount<'info, Mint>,
+
+    /// The PDA that owns every escrow token account and signs the refunds.
+    /// CHECK: derived by seed and pinned by the `seeds` constraint.
+    #[account(seeds = [b"escrow_authority"], bump)]
+    pub escrow_authority: UncheckedAccount<'info>,
+
+    pub token_program: Interface<'info, TokenInterface>,
+}
+
 #[derive(Accounts)]
 pub struct RefundExpired<'info> {
     #[account(
@@ -1629,6 +1998,18 @@ pub enum ErrorCode {
     InvalidExpiryWindow,
     #[msg("This mint must be settled through its per-mint agent override account")]
     MintAgentRequired,
+    #[msg("A settlement batch must carry at least one trade id")]
+    EmptyBatch,
+    #[msg("A settlement batch may carry at most 8 trade ids")]
+    BatchTooLarge,
+    #[msg("The same trade id appears twice in one batch")]
+    DuplicateInBatch,
+    #[msg("A batch account is not the canonical PDA for its trade id")]
+    InvalidBatchAccount,
+    #[msg("A settlement batch needs three remaining accounts per trade, then its hook accounts")]
+    BatchAccountsMismatch,
+    #[msg("A batch account must be writable")]
+    BatchAccountNotWritable,
 }
 
 #[cfg(test)]

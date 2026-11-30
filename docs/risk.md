@@ -316,7 +316,7 @@ flowchart LR
 To support compliance audits and market surveillance:
 
 1. **On-Chain Audit Trail**:
-   - Every state transition emits structured runtime messages via Solana `msg!` logs (recording settlement transitions, KYC verifications, price observations, and execution lifecycle). Strongly-typed Anchor events (`RecordObservation`, `InitiateSettlement`, `SettleTrade`, `BinMoved`, etc.) are tracked under proposed feature P5 for zero-copy off-chain CPI parsing.
+   - Every state transition emits a **strongly-typed Anchor event** alongside its human-readable `msg!` log: settlement transitions (`SettlementInitiated`, `TradeSettled`, `SettlementCancelled`, `SettlementExpired`, `SettlementClosed`), KYC (`KycIssued`, `KycRevoked`), whitelist (`RootUpdated`, `WhitelistEntrySet`, `TransferApproved` on every authorised transfer), price observations (`ObservationRecorded`), breaker latches (`BreakerTripped`), liquidity and execution (`SwapExecuted`, `LiquidityAdded`, `BinMoved`, `OrderFilled`, `VirtualOrdersExecuted`), and every admin rotation (`PausedSet`, `AuthorityUpdated`). The catalog is in [`features.md` §5.5](features.md#55-typed-events). Events are Borsh payloads in the `Program data` log, so a surveillance pipeline parses them without an RPC round trip.
 2. **Off-Chain Indexer Surveillance (`services/indexer`)**:
    - Ingests on-chain logs in real time, validating that every settlement signature maps to an approved Transfer Agent compliance ticket.
    - Generates trade audit reports including trade ID, taker pubkey, timestamp, slippage, and Transfer Agent signature hash.

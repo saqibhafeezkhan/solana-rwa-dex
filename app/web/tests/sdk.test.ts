@@ -19,11 +19,14 @@ import {
   createClient,
   keypairWallet,
   kycConfig,
+  kycIssueBatch,
   kycMint,
+  kycRevokeBatch,
   orderBook,
   orderBookCloseExpiredOrder,
   orderBookOrder,
   railWiring,
+  settlementCancelBatch,
   settlementSetAgentPolicy,
   settlementSetExpiryWindow,
 } from '@rwa-dex/sdk'
@@ -400,6 +403,61 @@ describe('new protocol instructions', () => {
     const makerMeta = ix.keys.find((key) => key.pubkey.equals(maker))
     expect(makerMeta?.isSigner).toBe(false)
     expect(makerMeta?.isWritable).toBe(true)
+  })
+
+  test('the batch calls encode their ids, accounts and limits', async () => {
+    const authority = Keypair.generate().publicKey
+    const mint = Keypair.generate().publicKey
+    const refunds = [Keypair.generate().publicKey, Keypair.generate().publicKey]
+
+    const sweep = await settlementCancelBatch({
+      tradeIds: [1n, 2n],
+      tokenMint: mint,
+      authority,
+      refundTokenAccounts: refunds,
+      tokenProgramId: TOKEN_2022_PROGRAM_ID,
+    })
+    expect([...sweep.data.subarray(0, 8)]).toEqual([164, 244, 195, 4, 94, 243, 106, 231])
+    const view = new DataView(sweep.data.buffer, sweep.data.byteOffset + 8)
+    expect(view.getUint32(0, true)).toBe(2)
+    expect(view.getBigUint64(4, true)).toBe(1n)
+    expect(view.getBigUint64(12, true)).toBe(2n)
+    // Five shared accounts, then (vault, escrow, refund) per trade.
+    expect(sweep.keys.length).toBe(5 + 3 * 2)
+    expect(sweep.keys.filter((key) => key.isSigner).map((key) => key.pubkey.toBase58())).toEqual([
+      authority.toBase58(),
+    ])
+
+    const members = [Keypair.generate().publicKey, Keypair.generate().publicKey]
+    const issue = await kycIssueBatch(authority, members)
+    expect([...issue.data.subarray(0, 8)]).toEqual([91, 13, 231, 219, 114, 60, 182, 47])
+    expect(issue.data.length).toBe(8)
+    // Four shared accounts, then one attestation account per wallet.
+    expect(issue.keys.length).toBe(4 + 2)
+
+    const revoke = await kycRevokeBatch(authority, members)
+    expect([...revoke.data.subarray(0, 8)]).toEqual([113, 198, 95, 124, 100, 121, 37, 127])
+
+    // The limits are checked before sending, so a bad batch is a build error.
+    await expect(
+      settlementCancelBatch({
+        tradeIds: [],
+        tokenMint: mint,
+        authority,
+        refundTokenAccounts: [],
+        tokenProgramId: TOKEN_2022_PROGRAM_ID,
+      }),
+    ).rejects.toThrow('at least one trade id')
+    await expect(
+      settlementCancelBatch({
+        tradeIds: [1n, 2n],
+        tokenMint: mint,
+        authority,
+        refundTokenAccounts: refunds.slice(0, 1),
+        tokenProgramId: TOKEN_2022_PROGRAM_ID,
+      }),
+    ).rejects.toThrow('one refund account per trade id')
+    await expect(kycIssueBatch(authority, [])).rejects.toThrow('at least one institution')
   })
 
   test('the settlement policy calls encode their arguments', async () => {

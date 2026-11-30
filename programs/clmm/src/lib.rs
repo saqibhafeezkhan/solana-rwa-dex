@@ -377,6 +377,19 @@ pub mod clmm {
         pool.hooks_authority = hooks_authority;
         pool.settlement_slots = settlement_slots;
 
+        emit!(PoolInitialized {
+            pool: pool.key(),
+            mint_a: pool.mint_a,
+            mint_b: pool.mint_b,
+            sqrt_price_x64: pool.sqrt_price_x64,
+            tick_spacing: pool.tick_spacing,
+            fee_pips: pool.fee_pips,
+            kyc_config,
+            oracle_state: oracle_state_key,
+            hooks_authority,
+            settlement_slots,
+        });
+
         msg!(
             "CLMM pool initialized at tick {} (fee {} pips, spacing {}). Wiring: kyc {}, oracle {}, hooks {} (T+{} slots)",
             pool.tick_current,
@@ -579,6 +592,17 @@ pub mod clmm {
             )?;
         }
 
+        emit!(LiquidityAdded {
+            pool: pool.key(),
+            position: position.key(),
+            owner: position.owner,
+            lower_tick,
+            upper_tick,
+            amount_a: u64::try_from(amount_a).map_err(|_| error!(ErrorCode::MathOverflow))?,
+            amount_b: u64::try_from(amount_b).map_err(|_| error!(ErrorCode::MathOverflow))?,
+            liquidity: position.liquidity,
+        });
+
         msg!(
             "Added {} liquidity between ticks {} and {}",
             liquidity_amount,
@@ -600,6 +624,7 @@ pub mod clmm {
         min_amount_a: u64,
         min_amount_b: u64,
     ) -> Result<()> {
+        let pool_key = ctx.accounts.pool.key();
         let pool = &mut ctx.accounts.pool;
         let position = &mut ctx.accounts.position;
         let lower_tick_state = &mut ctx.accounts.lower_tick_state;
@@ -725,6 +750,17 @@ pub mod clmm {
             )?;
         }
 
+        emit!(LiquidityRemoved {
+            pool: pool_key,
+            position: position.key(),
+            owner: position.owner,
+            lower_tick,
+            upper_tick,
+            amount_a,
+            amount_b,
+            liquidity: position.liquidity,
+        });
+
         msg!(
             "Removed {} liquidity between ticks {} and {}",
             liquidity_amount,
@@ -809,6 +845,14 @@ pub mod clmm {
                 owed_b,
             )?;
         }
+
+        emit!(FeesCollected {
+            pool: pool.key(),
+            position: position.key(),
+            owner: position.owner,
+            amount_a: owed_a,
+            amount_b: owed_b,
+        });
 
         msg!("Collected {} A and {} B of fees", owed_a, owed_b);
         Ok(())
@@ -1087,6 +1131,12 @@ pub mod clmm {
             pool.settlement_slots,
             pool.oracle_state != Pubkey::default(),
         );
+        // The event's view of the post-walk state, copied while the mutable
+        // borrow above is still ours to read: the CPIs below need the account
+        // itself, which re-borrows it immutably.
+        let pool_key = pool.key();
+        let sqrt_price_after = pool.sqrt_price_x64;
+        let tick_after = pool.tick_current;
         let pool_seeds: [&[u8]; 4] = [
             b"clmm-pool",
             mint_a_key.as_ref(),
@@ -1204,6 +1254,18 @@ pub mod clmm {
             )?;
         }
 
+        emit!(SwapExecuted {
+            pool: pool_key,
+            user: ctx.accounts.user.key(),
+            is_a_to_b,
+            amount_in: consumed,
+            amount_out,
+            sqrt_price_x64_after: sqrt_price_after,
+            tick_after,
+            trade_id: if settlement_on { trade_id } else { 0 },
+            settlement_routed: settlement_on,
+        });
+
         msg!("Swap executed. In: {}, Out: {}", consumed, amount_out);
         Ok(())
     }
@@ -1256,6 +1318,10 @@ pub mod clmm {
     pub fn set_paused(ctx: Context<Admin>, paused: bool) -> Result<()> {
         let pool = &mut ctx.accounts.pool;
         pool.paused = paused;
+        emit!(PausedSet {
+            pool: pool.key(),
+            paused,
+        });
 
         msg!("Pool {} paused: {}", pool.key(), paused);
         Ok(())
@@ -1320,7 +1386,13 @@ pub mod clmm {
         }
 
         let pool = &mut ctx.accounts.pool;
+        let previous = pool.authority;
         pool.authority = new_authority;
+        emit!(AuthorityUpdated {
+            pool: pool.key(),
+            previous,
+            current: new_authority,
+        });
 
         msg!("Pool {} authority: {}", pool.key(), new_authority);
         Ok(())
@@ -1428,6 +1500,103 @@ fn accrue_fees(position: &mut Position, inside_a: u128, inside_b: u128) -> Resul
     position.fee_growth_inside_a = inside_a;
     position.fee_growth_inside_b = inside_b;
     Ok(())
+}
+
+// -----------------------------------------------------------------------
+// EVENTS
+// -----------------------------------------------------------------------
+
+// Typed events (catalog: `docs/features.md` §5.5), emitted through
+// `sol_log_data`. Positions are PDAs holding cumulative totals, so without
+// events a desk has no per-swap trade tape and cannot reconstruct fee accrual.
+// The oracle rail emits its own `ObservationRecorded` for the same swap; these
+// events carry the execution side. See `docs/features.md` for the catalog.
+
+/// A pool was created with its rails (KYC / oracle / settlement) fixed.
+#[event]
+pub struct PoolInitialized {
+    pub pool: Pubkey,
+    pub mint_a: Pubkey,
+    pub mint_b: Pubkey,
+    pub sqrt_price_x64: u128,
+    pub tick_spacing: i32,
+    pub fee_pips: u32,
+    /// `Pubkey::default()` for a rail that is off.
+    pub kyc_config: Pubkey,
+    pub oracle_state: Pubkey,
+    pub hooks_authority: Pubkey,
+    pub settlement_slots: u64,
+}
+
+/// Liquidity was added to a position. `amount_a` / `amount_b` are what the
+/// vaults received, so a Token-2022 transfer fee is already included.
+#[event]
+pub struct LiquidityAdded {
+    pub pool: Pubkey,
+    pub position: Pubkey,
+    pub owner: Pubkey,
+    pub lower_tick: i32,
+    pub upper_tick: i32,
+    pub amount_a: u64,
+    pub amount_b: u64,
+    /// The position's liquidity after the deposit.
+    pub liquidity: u128,
+}
+
+/// Liquidity was removed and paid out to the position owner.
+#[event]
+pub struct LiquidityRemoved {
+    pub pool: Pubkey,
+    pub position: Pubkey,
+    pub owner: Pubkey,
+    pub lower_tick: i32,
+    pub upper_tick: i32,
+    pub amount_a: u64,
+    pub amount_b: u64,
+    /// The position's liquidity after the withdrawal.
+    pub liquidity: u128,
+}
+
+/// A position's accrued fees were paid out.
+#[event]
+pub struct FeesCollected {
+    pub pool: Pubkey,
+    pub position: Pubkey,
+    pub owner: Pubkey,
+    pub amount_a: u64,
+    pub amount_b: u64,
+}
+
+/// A swap. `amount_in` is what was consumed (a partial fill consumes less than
+/// the caller offered), and the price fields are the pool's state after the
+/// walk.
+#[event]
+pub struct SwapExecuted {
+    pub pool: Pubkey,
+    pub user: Pubkey,
+    pub is_a_to_b: bool,
+    pub amount_in: u64,
+    pub amount_out: u64,
+    pub sqrt_price_x64_after: u128,
+    pub tick_after: i32,
+    /// The settlement id when the output was routed, `0` otherwise.
+    pub trade_id: u64,
+    pub settlement_routed: bool,
+}
+
+/// The pool's pause flag changed. Removals and fee collection stay open.
+#[event]
+pub struct PausedSet {
+    pub pool: Pubkey,
+    pub paused: bool,
+}
+
+/// The pool's admin role rotated (and the oracle's unpause owner with it).
+#[event]
+pub struct AuthorityUpdated {
+    pub pool: Pubkey,
+    pub previous: Pubkey,
+    pub current: Pubkey,
 }
 
 // -----------------------------------------------------------------------

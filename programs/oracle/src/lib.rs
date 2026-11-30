@@ -75,6 +75,13 @@ pub mod oracle {
         };
 
         msg!("Oracle initialized for pool {}", pool_key);
+        emit!(OracleInitialized {
+            pool: pool_key,
+            owner,
+            max_deviation_bps,
+            timestamp: clock.unix_timestamp,
+        });
+
         Ok(())
     }
 
@@ -101,6 +108,14 @@ pub mod oracle {
         );
 
         write_observation(oracle_state, clock.unix_timestamp, sqrt_price_x64)?;
+        emit!(ObservationRecorded {
+            pool: oracle_state.pool,
+            sqrt_price_x64,
+            timestamp: clock.unix_timestamp,
+            index: oracle_state.observation_index,
+            count: oracle_state.observation_count,
+        });
+
         Ok(())
     }
 
@@ -220,6 +235,13 @@ pub mod oracle {
         let threshold = oracle_state.max_deviation_bps;
         if deviation_bps > threshold as u128 {
             oracle_state.is_paused = 1;
+            emit!(BreakerTripped {
+                pool: oracle_state.pool,
+                deviation_bps,
+                max_deviation_bps: threshold,
+                sqrt_price_x64: current_sqrt_price_x64,
+            });
+
             msg!(
                 "Circuit breaker tripped: deviation {} bps > {} bps",
                 deviation_bps,
@@ -245,6 +267,11 @@ pub mod oracle {
             OracleError::Unauthorized
         );
         oracle_state.is_paused = 0;
+        emit!(PoolUnpaused {
+            pool,
+            owner: oracle_state.owner,
+        });
+
         msg!("Pool unpaused by authority");
         Ok(())
     }
@@ -264,10 +291,75 @@ pub mod oracle {
         require_keys_eq!(pool, ctx.accounts.pool.key(), OracleError::UnauthorizedPool);
 
         let oracle_state = &mut ctx.accounts.oracle_state.load_mut()?;
+        let previous = oracle_state.owner;
         oracle_state.owner = new_owner;
+        emit!(OracleOwnerUpdated {
+            pool,
+            previous,
+            current: new_owner,
+        });
+
         msg!("Oracle owner for pool {}: {}", pool, new_owner);
         Ok(())
     }
+}
+
+// -----------------------------------------------------------------------
+// EVENTS
+// -----------------------------------------------------------------------
+
+// Typed events (catalog: `docs/features.md` §5.5), emitted through
+// `sol_log_data`. The breaker's two blind spots - a pool that never armed (L-2)
+// and a skipped deviation check - are visible as logs in `check_deviation` and
+// `trip_breaker`; the events below are the state changes an indexer or keeper
+// can follow without polling the ring buffer. See `docs/features.md`.
+
+/// A pool's oracle was created and seeded with a genesis observation.
+#[event]
+pub struct OracleInitialized {
+    pub pool: Pubkey,
+    /// Key allowed to `unpause_pool`.
+    pub owner: Pubkey,
+    pub max_deviation_bps: u16,
+    pub timestamp: i64,
+}
+
+/// The pool recorded a new price into the ring buffer.
+#[event]
+pub struct ObservationRecorded {
+    pub pool: Pubkey,
+    pub sqrt_price_x64: u128,
+    pub timestamp: i64,
+    /// Ring-buffer slot the observation was written to.
+    pub index: u8,
+    /// Observations held so far, saturating at the ring size.
+    pub count: u8,
+}
+
+/// The circuit breaker latched a pause on a pool.
+#[event]
+pub struct BreakerTripped {
+    pub pool: Pubkey,
+    /// The deviation that tripped it and the stored threshold, in bps.
+    pub deviation_bps: u128,
+    pub max_deviation_bps: u16,
+    /// The price the pause was latched on.
+    pub sqrt_price_x64: u128,
+}
+
+/// The owner unpaused a pool after a trip.
+#[event]
+pub struct PoolUnpaused {
+    pub pool: Pubkey,
+    pub owner: Pubkey,
+}
+
+/// The key allowed to unpause rotated; the pool's `set_authority` CPIs this.
+#[event]
+pub struct OracleOwnerUpdated {
+    pub pool: Pubkey,
+    pub previous: Pubkey,
+    pub current: Pubkey,
 }
 
 // -----------------------------------------------------------------------

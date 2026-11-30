@@ -1,16 +1,23 @@
 # Proposed On-Chain Features — Solana RWA DEX
 
-An engineering assessment of features worth adding to the eleven programs, with
-batching examined first. Each proposal states the mechanism, where it plugs into
-the existing code, the constraints that decide whether it is feasible, and the
-security questions it raises.
+An engineering assessment of features the eleven programs do **not** have yet.
+Each proposal states the mechanism, where it plugs into the existing code, the
+constraints that decide whether it is feasible, and the security questions it
+raises.
 
-This is a proposal document, not a specification. The clearinghouse items **P4**
-(deadline + permissionless refund), **P6** (per-mint agent keys), **P7**
-(rent reclamation), **P16** (fixed escrow authority), the **P8** order book, and the low-s normalization are now implemented; everything
-else is still a proposal. The current behaviour of every program is documented
-in [`features.md`](features.md), the per-program READMEs and
-[`security-review.md`](security-review.md).
+This document only carries open proposals. Work that has shipped has been
+removed from it, because a proposal that is already implemented is no longer a
+proposal: the instruction tables, guards, account layouts, error codes and test
+coverage all live in [`features.md`](features.md) and the per-program READMEs.
+The numbering is historical — ids were assigned when the list was first drafted
+— so **a gap in the sequence means that item shipped**, not that it was dropped.
+
+In short: the implemented items — the compliance batches, the settlement deadline
+and refund path, per-mint agents, rent reclamation, the fixed escrow authority,
+the low-s normalization, the order book and typed events — have been removed from
+this list. Their instructions, guards and error codes are documented in
+[`features.md`](features.md) (§3.3 and §3.5 for the clearinghouse and KYC,
+§3.11 for the book, §5.5 for events) and in the per-program READMEs.
 
 ---
 
@@ -18,15 +25,18 @@ in [`features.md`](features.md), the per-program READMEs and
 
 **Ground rules that shape every proposal**
 
-1. **Solana compute budget.** A transaction is capped at **1.4M compute units**.
-   The expensive primitives already in the protocol are `secp256k1_recover`
-   (~25k CU per call), token transfers (~5–15k CU each), and account
-   deserialization. That ceiling, not intent, decides batch sizes.
+1. **Solana compute budget.** A transaction is capped at **1.4M compute units**,
+   and the default a program gets without a `ComputeBudget` request is 200k —
+   which is what a keeper instruction should be sized for. The expensive
+   primitives already in the protocol are `secp256k1_recover` (~25k CU per call),
+   token transfers (~5–15k CU each), and account deserialization. That ceiling,
+   not intent, decides batch sizes.
 2. **Account limits.** A transaction can reference **64 accounts** without
-   address lookup tables (128 with). Each `SettlementVault` release touches
-   roughly four accounts (vault, config, vault token account, taker token
-   account), so ~16 vaults is the realistic per-instruction ceiling even before
-   compute is considered.
+   address lookup tables (128 with). A settlement release touches roughly four
+   accounts (vault, config, escrow, payout), and the shipped
+   `cancel_settlement_batch` is laid out as three per trade plus shared accounts
+   — so ~16 trades is the realistic per-instruction ceiling even before compute
+   is considered.
 3. **Additive by default.** Proposals below avoid changing existing account
    layouts unless explicitly noted, so they do not invalidate deployed state or
    client decoders.
@@ -41,13 +51,6 @@ in [`features.md`](features.md), the per-program READMEs and
 | # | Proposal | Program(s) | Value | Effort | Risk |
 | :-- | :--- | :--- | :--- | :--- | :--- |
 | P1 | `settle_batch` — release many T+N escrows per transaction | `settlement` | High | Med | Med |
-| P2 | `cancel_settlement_batch` — compliance exits in bulk | `settlement` | High | Low | Low |
-| P3 | `issue_kyc_batch` / `revoke_kyc_batch` — onboarding & sanctions sweeps | `kyc_gate` | High | Low | Low |
-| P4 | Settlement deadline + permissionless `refund_expired` (implemented) | `settlement` | High | Low | Low |
-| P5 | Anchor events on all programs | all | High | Low | Very low |
-| P6 | Per-mint / per-asset-class Transfer Agent keys (implemented) | `settlement` | Med | Med | Med |
-| P7 | `close_settlement` — reclaim vault rent (implemented) | `settlement` | Med | Low | Low |
-| P8 | Limit-order / partial-fill order book (implemented) | `order_book` | High | High | High |
 | P9 | Transferable LP positions (Token-2022 position tokens) | all AMMs | Med | High | Med |
 | P10 | `swap_exact_out` on all engines | AMMs | Med | Med | Med |
 | P11 | Protocol fee switch (treasury cut) | AMMs | Med | Low | Low |
@@ -55,73 +58,76 @@ in [`features.md`](features.md), the per-program READMEs and
 | P13 | `close_position` / rent reclamation | AMMs | Low | Low | Low |
 | P14 | On-chain swap router (`swap_split`) | new program | Med | High | High |
 | P15 | Two-step authority handshake + timelock | all | Med | Med | Low |
-| P16 | Fixed escrow authority (one whitelist entry for every escrow) (implemented) | `settlement`, `transfer_hook` | High | Med | Med |
 
 ---
 
 ## 1. Batching
 
-Batching is the highest-value category because every keeper-driven flow in the
-protocol is currently one trade per transaction: T+N settlement, TWAMM cranks
-(already batched over orders within one pool), and KYC administration.
+Two of the three keeper-driven batches have shipped: compliance exits
+(`settlement::cancel_settlement_batch`, up to 8 trades) and KYC administration
+(`issue_kyc_batch` / `revoke_kyc_batch`, up to 20 attestations). Both are
+**skip-and-report** and both are documented in [`features.md`](features.md) —
+they are the working template for what follows, not a proposal.
+
+What remains is the release path, which is the one batch where the
+authorization itself, not just the account plumbing, has to be batched.
 
 ### P1 — `settlement::settle_batch`
 
 **Mechanism.** One instruction that releases many `Pending` vaults, iterating the
 vaults passed as remaining accounts. Each vault keeps its own gates: slot passed
 **and** a valid Transfer Agent signature over its own
-`keccak256(trade_id ‖ taker ‖ mint ‖ amount)` preimage.
+`keccak256(trade_id ‖ taker ‖ mint ‖ amount)` preimage. Nothing is shared except
+the config and the token program — the mint and the payout account can differ per
+trade, so unlike the cancellation batch a release batch cannot assume one asset.
 
 **Signature scheme.** Two options:
 
 - **(a) Per-vault signatures.** Each vault carries its own `(signature,
-  recovery_id)`. No new trust assumptions, no new preimage, and the Transfer
-  Agent's existing signing backend is unchanged. Cost: one `secp256k1_recover`
-  per vault, the dominant CU term.
+  recovery_id)` — 65 bytes per item in the instruction data, so 8 items is 520
+  bytes and 16 is just over 1 KB. Instruction data shares the 1 232-byte
+  transaction packet with signatures and account keys, so beyond ~12 items the
+  batch stops fitting at all. No new trust assumptions, no new preimage, and the
+  Transfer Agent's existing signing backend is unchanged. Cost: one
+  `secp256k1_recover` per vault, the dominant CU term (~25k, so ~8 releases
+  inside a 200k budget).
 - **(b) One signature over a batch Merkle root.** The agent signs a root over the
   batch; the instruction verifies a Merkle path per vault. Cheaper per vault
   (~1 Keccak fold vs. a recover) and mirrors the whitelist design already in the
-  codebase, but it is a genuinely new signing convention the agent must adopt.
+  codebase, but it is a genuinely new signing convention the agent must adopt,
+  and the preimage (and therefore the agent's audit trail) changes.
 
 **Recommendation:** ship (a) first. It is a pure loop over the existing `settle`
 body and introduces no new cryptographic surface. Add (b) only if keeper CU
 costs prove to be the bottleneck.
 
-**Semantics.** Skip vaults whose status is not `Pending` (rather than reverting),
-and require **at least one** release so a no-op batch fails loudly. This keeps an
-already-settled vault from blocking the rest — the alternative, all-or-nothing,
-turns one stale vault in the keeper's list into a failed transaction.
+**Semantics.** Mirror the shipped compliance batch: skip vaults whose status is
+not `Pending` rather than reverting, refuse a duplicate id in one call
+(`DuplicateInBatch` precedent), and cap the list with a `MAX_…_BATCH` constant.
+The one deliberate difference: a release moves value to a third party, so a
+batch that skips **every** item should fail loudly (`NothingToSettle`) instead of
+succeeding as a no-op — the shipped cancel batch reports counts and returns
+`Ok`, which is right for a sweep but wrong for a release the agent thinks it
+authorized. The per-item signature is what makes that distinction cheap: a
+signature that was never used is a clear caller error.
 
-**Constraints.** ~4 accounts and ~25k CU per vault → **~12–16 vaults per
-instruction** is the realistic ceiling. Expose a `max_batch` constant and let
-keepers chunk; do not accept an unbounded number.
+**Constraints.** ~4 accounts and ~25k CU per vault, so the ceiling is
+**compute, not accounts: ~8 releases per instruction** inside a 200k budget
+(~12 if the caller requests more). Expose a `max_batch` constant and let keepers
+chunk; do not accept an unbounded number, and do not accept a batch whose data or
+account list cannot fit.
 
 **Security.** The batch must not weaken any per-vault check: the slot gate, the
-recovery comparison, and the taker-ownership check on the payout account all
-still apply per item. The main new risk is **account duplication** — the same
-vault supplied twice would attempt a double release; the loop must reject
-duplicates explicitly (a settled vault's status flips to `Settled`, so the second
-visit would skip, but relying on that is fragile against reentrancy ordering).
-
-### P2 — `settlement::cancel_settlement_batch`
-
-Same shape, authority-only, for compliance exits (a sanctions batch, a
-jurisdiction change). Low risk because the refund destination is already pinned
-to each vault's recorded `refund_source` (the H-1 fix), so a batch cannot divert
-funds. Skip non-`Pending` vaults.
-
-### P3 — `kyc_gate::issue_kyc_batch` / `revoke_kyc_batch`
-
-Onboarding a cohort and offboarding a sanctions hit are naturally batch
-operations. Neither is CU-heavy: a mint/burn plus a token-account read per
-institution. The ceiling here is accounts (~3 per institution: config, mint,
-attestation account), so ~20–40 per instruction.
-
-**Design note:** `issue_kyc` requires an empty account and `revoke_kyc` requires
-exactly one token — the batch must preserve both invariants per item and skip
-(or fail) on duplicates. For sanctions sweeps, a **skip-and-report** semantic
-(burn those that exist, ignore those that do not) is more useful than
-all-or-nothing, so the sweep is idempotent and re-runnable.
+recovery comparison, the low-s requirement, the expiry check, and the
+taker-ownership check on the payout account all still apply per item. The main
+new risk is **account duplication** — the same vault supplied twice would attempt
+a double release; the loop must reject duplicates explicitly (a settled vault's
+status flips to `Settled`, so the second visit would skip, but relying on that is
+fragile against reentrancy ordering and hides the caller bug). The second risk is
+**signature reuse across items**: put the vault index inside the iteration, not
+the signature, or a batch could be reordered to release a different trade with
+the same signature — the per-trade preimage already prevents that, and the batch
+must not weaken it by signing anything batch-wide under option (a).
 
 ### `kyc_gate::set_authority` needs no batching
 
@@ -152,125 +158,13 @@ accounts) will not fit without address lookup tables.
 
 ---
 
-## 2. Clearinghouse upgrades
+## 2. Order management
 
-### P4 — Settlement deadline and permissionless `refund_expired`
-
-**Status: implemented.** `initiate_settlement` now records
-`expiry_slot = settlement_slot + EXPIRY_WINDOW_SLOTS` (216 000 slots, a program
-constant), `settle` refuses at or after that slot, and the permissionless
-`refund_expired` returns the full escrow to the pinned `refund_source` and marks
-the trade `Expired`. The deadline is one constant for every trade rather than a
-per-trade argument, so the AMM/hooks CPIs did not change.
-
-**Security (as delivered):** expiry is refund-only (never a release), reuses the
-pinned `refund_source`, and is blocked once the trade is no longer `Pending`. A
-keeper can crank it but cannot redirect a unit. Watch the interaction with P1: an
-expiry batch is another remaining-accounts loop.
-
-### P16 — A fixed escrow authority, so one whitelist entry covers every trade
-
-**Status: implemented.** The escrow owner is now `[b"escrow_authority"]` under the settlement
-program; each trade's token account is still the per-trade `[b"escrow", trade_id_le]` PDA. The
-seeder, the web client and `tests/ts/rwa-dex.ts` register and use the single escrow-authority
-entry.
-
-**Problem (historical).** `transfer_hook` resolves each side's `WhitelistEntry` from that token account's
-`owner` field and checks **both** sides. The escrow token account is owned by the **per-trade
-vault PDA**, so every new trade's escrow needs `[b"whitelist", vault]` written before a hooked
-(RWA) mint can move into it — and entries are only valid against the root they were written for,
-so publishing a tree that contains the new vault invalidates every other member until each is
-refreshed. One root rotation per trade is not an operating model.
-
-**Mechanism.** Give the escrow token accounts one fixed owner: a PDA of this program,
-`[b"escrow_authority"]`. Keep the accounts themselves per trade (address
-`[b"escrow", trade_id_le]`) but set their token-account `owner` to that PDA, and sign the release
-and refund with `escrow_authority`'s seeds instead of the vault's. The hook then resolves
-`[b"whitelist", escrow_authority]` on every transfer — one entry, registered once, and valid for
-as long as the root does not rotate.
-
-**Why it is sound.** The whitelist still gates both sides of every transfer, and the
-counterparty (funder, taker, refund source) still has to fold to the live root. Value can only
-leave an escrow through `settle` (agent signature, payout pinned to the recorded `taker`) or
-`cancel_settlement` (pinned to `refund_source`), and both now sign as `escrow_authority`, which
-only this program can produce. Trade identity stays in the per-trade `SettlementVault`.
-
-**Cost (as delivered).** An account-model change: escrow creation (a plain token account via
-`create_account` + `initialize_account`, since it is no longer an ATA of its owner), the release
-and refund signer seeds, `hooks::after_swap`'s pinning of the escrow account, both client
-builders, and the seeder.
-
-### P6 — Per-mint / per-asset-class Transfer Agent keys
-
-**Status: implemented.** `set_mint_agent` writes a `[b"agent", mint]` PDA with
-the same 64-byte uncompressed secp256k1 key format as the config; `settle` uses
-it when the caller passes that account and otherwise falls back to the config's
-global key. `clear_mint_agent` removes the override and refunds its rent. The
-optional account is the settlement program ID (Anchor's `None` sentinel), so the
-non-override path is unchanged.
-
-**Design tension (as delivered):** a per-mint PDA adds one optional account to
-`settle`. The apply-vs-global choice is the caller's account list, which is
-deliberate but means a client must remember to pass the override.
-
-### Signature malleability normalization
-
-**Status: implemented.** `settle` rejects `s > n/2` with `HighSignatureS`, so
-each authorization has exactly one wire form for audit logs. The low-s predicate
-is unit-tested at the boundary, the high twin and the maximum.
-
-### P7 — `close_settlement`
-
-**Status: implemented.** Once a trade is `Settled`, `Cancelled` or `Expired`,
-the config authority can close the empty escrow token account and the vault PDA,
-reclaiming both rents. It refuses a `Pending` vault or a non-empty escrow. The
-permanent vault record is gone after closing, so an indexer that needs the
-history should rely on events (P5) or snapshot before closing.
-
-### P5 — Anchor events
-
-The programs emit `msg!` logs and define **no** `#[event]` types, which pushes
-all indexing onto account-state diffs. Adding typed events
-(`SettlementInitiated`, `TradeSettled`, `BinMoved`, `VirtualOrdersExecuted`,
-`KycIssued`, `KycRevoked`, `RootUpdated`) is low-effort, low-risk, and unblocks
-the indexer/analytics services that are currently placeholders.
-
----
-
-## 3. Order management (the roadmap's biggest gap)
-
-The root README lists "order management services and limit-order / partial-fill
-flows" as not-yet-built. A limit order is the feature that turns this from a swap
-venue into something desks can use.
-
-### P8 — `order_book` program
-
-**Status: implemented** as `programs/order_book`, with an `Orders` page in the
-web console and a LiteSVM e2e suite. The escrow/proceeds accounting below is
-what shipped; each fill names its own `trade_id` (as the AMM swaps do) so every
-partial fill gets its own settlement vault without contending for a shared
-per-book counter.
-
-**Shape.** A maker escrows the input into a PDA and records a price/expiry; a
-taker fills it (fully or partially) against the escrowed balance; the output side
-routes through the **existing** `hooks` → `settlement` T+N rail so compliance and
-clearing are unchanged. Cancellation sweeps the escrow's whole balance back to
-the maker - the unfilled amount plus anything else sent to it.
-
-**Why a new program and not an AMM.** None of the four engines can express a
-resting order with a counterparty who is not the pool: `clmm` range orders are
-synthetic and only work against the curve; `dlmm`/`maverick` bins are LP
-liquidity, not maker orders; `twamm` orders are time-sliced, not price-triggered.
-
-**Reuse.** The escrow/refund pattern, the `trade_id` uniqueness convention, the
-pinned-account discipline (M-1/M-2 fixes), and the settlement CPI are all already
-solved in `hooks`/`settlement`. This is largely a composition of existing
-patterns.
-
-**Risks.** Partial fills make the escrow accounting the hard part (per-fill
-proceeds, fee treatment, and the T+N routing of each fill's output). And the
-"maker may front-run the taker's fill" question needs an explicit answer
-(cancel delay or a fill-commitment window).
+The order book has shipped as its own program (`order_book`, plus an `Orders`
+page in the console and a LiteSVM suite); its escrow accounting, per-fill
+`trade_id` convention and T+N routing are documented in
+[`features.md` §3.11](features.md#311-limit-order-book--order_book). What remains
+here is the position model and the TWAMM crank.
 
 ### P9 — Transferable LP positions
 
@@ -290,7 +184,7 @@ per-pool oracle/wiring accounts each pool drags in.
 
 ---
 
-## 4. Execution-engine additions
+## 3. Execution-engine additions
 
 ### P10 — `swap_exact_out`
 
@@ -331,7 +225,7 @@ misuse and the accounting more robust.
 
 ---
 
-## 5. Routing
+## 4. Routing
 
 ### P14 — On-chain split router
 
@@ -345,7 +239,7 @@ at which point the account-count ceiling is the design constraint.
 
 ---
 
-## 6. Governance hardening
+## 5. Governance hardening
 
 ### P15 — Two-step authority handshake with a timelock
 
@@ -358,18 +252,21 @@ gap this closes.
 
 ---
 
-## 7. If I were sequencing this
+## 6. If I were sequencing this
 
-1. **P5 events + P2/P3 batches + P4 expiry** — low effort, immediately unblocks
-   indexers and removes the settlement-deadline footgun.
-2. **P1 `settle_batch`** — the highest-value keeper primitive, once the batch
-   semantics (skip vs. revert) are agreed.
-3. **P6 per-mint agent keys** — required before more than one asset class is
-   cleared through the same deployment.
-4. **P8 order book** — implemented on the existing escrow + settlement rails;
-   the next step is off-chain order management (history, fills index, desk APIs).
-5. Everything else as the asset classes and volumes justify it.
+1. **P1 `settle_batch`** — the highest-value keeper primitive left, and the
+   shipped compliance batches already settled the account layout and
+   skip-and-report semantics; only the signature batching and the release
+   semantics are new.
+2. **Small keeper work** — TWAMM multi-pool cranks, `transfer_hook` atomic
+   publish, `rwa_mint::mint_to_batch`. Low effort, each removes a recurring
+   operator step.
+3. **P15 governance handshake** — operational safety before more authority-bearing
+   instructions are added.
+4. **P10, P11, P12, P13** — as asset classes and volumes justify them; the fee
+   switch is a business decision before it is an engineering one.
+5. Everything else as the product demands it.
 
-**Explicitly rejected for now:** on-chain routing (P14) and transferable LP
-positions (P9) are both good ideas whose cost lands before their value; a
-client-side router and a documented position model get further per unit of risk.
+**Deferred on purpose:** on-chain routing (P14) and transferable LP positions
+(P9) are both good ideas whose cost lands before their value; a client-side
+router and a documented position model get further per unit of risk.

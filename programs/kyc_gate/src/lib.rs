@@ -72,6 +72,14 @@ pub const KYC_MINT_DECIMALS: u8 = 0;
 /// One token is what "approved" means.
 pub const KYC_ATTESTATION_AMOUNT: u64 = 1;
 
+/// The most attestations one batch may mint or burn.
+///
+/// Each item is a token-account read plus one CPI (mint or burn) and an event,
+/// so the ceiling is the 200k compute budget rather than the account limit; 20
+/// leaves room for the token program's own work on a worst-case `MintTo` and
+/// keeps a cohort onboarding inside a single transaction.
+pub const MAX_KYC_BATCH: usize = 20;
+
 /// The extensions the attestation mint carries, in the order they are
 /// initialized — which is the order the mint's TLV region records them.
 ///
@@ -200,6 +208,11 @@ pub mod kyc_gate {
         config.mint_bump = ctx.bumps.kyc_mint;
 
         msg!("KYC soulbound mint initialized: {}", mint_info.key());
+        emit!(KycGateInitialized {
+            kyc_mint: mint_info.key(),
+            authority: config.authority,
+        });
+
         Ok(())
     }
 
@@ -236,6 +249,13 @@ pub mod kyc_gate {
             ctx.accounts.institution_kyc_account.owner,
             ctx.accounts.institution_kyc_account.key()
         );
+        emit!(KycIssued {
+            kyc_mint: ctx.accounts.kyc_mint.key(),
+            institution: ctx.accounts.institution_kyc_account.owner,
+            token_account: ctx.accounts.institution_kyc_account.key(),
+            amount: KYC_ATTESTATION_AMOUNT,
+        });
+
         Ok(())
     }
 
@@ -271,6 +291,132 @@ pub mod kyc_gate {
         msg!(
             "KYC revoked for institution {}",
             ctx.accounts.institution_kyc_account.owner
+        );
+        emit!(KycRevoked {
+            kyc_mint: ctx.accounts.kyc_mint.key(),
+            institution: ctx.accounts.institution_kyc_account.owner,
+            token_account: ctx.accounts.institution_kyc_account.key(),
+            amount: KYC_ATTESTATION_AMOUNT,
+        });
+
+        Ok(())
+    }
+
+    /// Issues attestations to a cohort in one transaction.
+    ///
+    /// `remaining_accounts` is the institutions' token accounts for the
+    /// attestation mint. Each is validated exactly like the single-item
+    /// instruction: the account must be owned by the KYC mint and live under the
+    /// Token-2022 program the config names.
+    ///
+    /// The batch is **skip-and-report**: an account that already holds an
+    /// attestation is skipped, not refused, so onboarding can be re-run after a
+    /// partial failure without unwinding the institutions that already landed.
+    /// Duplicates *within one call* are refused instead, because those are a
+    /// caller bug (the same institution passed twice) rather than a re-run.
+    ///
+    /// Emits one [`KycIssued`] per attestation actually minted.
+    pub fn issue_kyc_batch<'info>(ctx: Context<'info, IssueKycBatch<'info>>) -> Result<()> {
+        let accounts = ctx.remaining_accounts;
+        require!(!accounts.is_empty(), ErrorCode::EmptyBatch);
+        require!(accounts.len() <= MAX_KYC_BATCH, ErrorCode::BatchTooLarge);
+        require_no_duplicates(accounts)?;
+
+        let config = &ctx.accounts.kyc_config;
+        let config_seeds: &[&[u8]] = &[KYC_CONFIG_SEED, &[config.bump]];
+
+        let mut issued: u32 = 0;
+        let mut skipped: u32 = 0;
+        for info in accounts.iter() {
+            let attestation = checked_attestation(info, config, &ctx.accounts.token_program)?;
+            if attestation.amount >= KYC_ATTESTATION_AMOUNT {
+                skipped += 1;
+                continue;
+            }
+
+            token_2022::mint_to(
+                CpiContext::new_with_signer(
+                    ctx.accounts.token_program.key(),
+                    token_2022::MintTo {
+                        mint: ctx.accounts.kyc_mint.to_account_info(),
+                        to: info.clone(),
+                        authority: ctx.accounts.kyc_config.to_account_info(),
+                    },
+                    &[config_seeds],
+                ),
+                KYC_ATTESTATION_AMOUNT,
+            )?;
+
+            emit!(KycIssued {
+                kyc_mint: ctx.accounts.kyc_mint.key(),
+                institution: attestation.owner,
+                token_account: info.key(),
+                amount: KYC_ATTESTATION_AMOUNT,
+            });
+            issued += 1;
+        }
+
+        msg!(
+            "KYC batch issued {} attestation(s), skipped {}",
+            issued,
+            skipped
+        );
+        Ok(())
+    }
+
+    /// Revokes attestations from a cohort in one transaction (a sanctions sweep).
+    ///
+    /// The mirror of [`Self::issue_kyc_batch`]: `remaining_accounts` are the
+    /// institutions' token accounts, an account that holds no attestation is
+    /// skipped (already revoked, or never approved), and duplicates in one call
+    /// are refused. Burned tokens leave the account in place, so the next
+    /// `verify_kyc` refuses the institution exactly as the single-item path does.
+    ///
+    /// Emits one [`KycRevoked`] per attestation actually burned.
+    pub fn revoke_kyc_batch<'info>(ctx: Context<'info, RevokeKycBatch<'info>>) -> Result<()> {
+        let accounts = ctx.remaining_accounts;
+        require!(!accounts.is_empty(), ErrorCode::EmptyBatch);
+        require!(accounts.len() <= MAX_KYC_BATCH, ErrorCode::BatchTooLarge);
+        require_no_duplicates(accounts)?;
+
+        let config = &ctx.accounts.kyc_config;
+        let config_seeds: &[&[u8]] = &[KYC_CONFIG_SEED, &[config.bump]];
+
+        let mut revoked: u32 = 0;
+        let mut skipped: u32 = 0;
+        for info in accounts.iter() {
+            let attestation = checked_attestation(info, config, &ctx.accounts.token_program)?;
+            if attestation.amount < KYC_ATTESTATION_AMOUNT {
+                skipped += 1;
+                continue;
+            }
+
+            token_2022::burn(
+                CpiContext::new_with_signer(
+                    ctx.accounts.token_program.key(),
+                    token_2022::Burn {
+                        mint: ctx.accounts.kyc_mint.to_account_info(),
+                        from: info.clone(),
+                        authority: ctx.accounts.kyc_config.to_account_info(),
+                    },
+                    &[config_seeds],
+                ),
+                KYC_ATTESTATION_AMOUNT,
+            )?;
+
+            emit!(KycRevoked {
+                kyc_mint: ctx.accounts.kyc_mint.key(),
+                institution: attestation.owner,
+                token_account: info.key(),
+                amount: KYC_ATTESTATION_AMOUNT,
+            });
+            revoked += 1;
+        }
+
+        msg!(
+            "KYC batch revoked {} attestation(s), skipped {}",
+            revoked,
+            skipped
         );
         Ok(())
     }
@@ -316,6 +462,10 @@ pub mod kyc_gate {
         let config = &mut ctx.accounts.kyc_config;
         let previous = config.authority;
         config.authority = new_authority;
+        emit!(AuthorityUpdated {
+            previous,
+            current: new_authority,
+        });
 
         msg!("KYC authority updated: {} -> {}", previous, new_authority);
         Ok(())
@@ -336,6 +486,50 @@ fn check_attestation(
     require_keys_eq!(*account_owner, *expected_owner, ErrorCode::WrongOwner);
     require!(amount >= KYC_ATTESTATION_AMOUNT, ErrorCode::NotKycApproved);
     Ok(())
+}
+
+// -----------------------------------------------------------------------
+// EVENTS
+// -----------------------------------------------------------------------
+
+// Typed events (catalog: `docs/features.md` §5.5), emitted through
+// `sol_log_data`. Attestation issuance and revocation are the compliance trail
+// an indexer or export has to reconstruct, and the attestation token itself
+// only ever holds `0` or `1` - it records no history. See `docs/features.md`
+// for the catalog.
+
+/// The soulbound attestation mint and its config were created.
+#[event]
+pub struct KycGateInitialized {
+    pub kyc_mint: Pubkey,
+    pub authority: Pubkey,
+}
+
+/// One attestation was issued to an institution.
+#[event]
+pub struct KycIssued {
+    pub kyc_mint: Pubkey,
+    /// The wallet that now holds an attestation.
+    pub institution: Pubkey,
+    /// Its token account for the attestation mint.
+    pub token_account: Pubkey,
+    pub amount: u64,
+}
+
+/// An attestation was burned, so the institution is no longer approved.
+#[event]
+pub struct KycRevoked {
+    pub kyc_mint: Pubkey,
+    pub institution: Pubkey,
+    pub token_account: Pubkey,
+    pub amount: u64,
+}
+
+/// The KYC authority rotated. Existing attestations are unaffected.
+#[event]
+pub struct AuthorityUpdated {
+    pub previous: Pubkey,
+    pub current: Pubkey,
 }
 
 // -----------------------------------------------------------------------
@@ -446,6 +640,46 @@ pub struct RevokeKyc<'info> {
     pub token_program: Program<'info, Token2022>,
 }
 
+/// One batch of attestations to mint. The institutions' token accounts arrive as
+/// remaining accounts; everything that does not vary per item (the config, the
+/// attestation mint, the token program) is here.
+#[derive(Accounts)]
+pub struct IssueKycBatch<'info> {
+    #[account(
+        seeds = [KYC_CONFIG_SEED],
+        bump = kyc_config.bump,
+        has_one = authority @ ErrorCode::Unauthorized,
+    )]
+    pub kyc_config: Account<'info, KycConfig>,
+
+    #[account(mut, address = kyc_config.kyc_mint @ ErrorCode::WrongMint)]
+    pub kyc_mint: InterfaceAccount<'info, Mint>,
+
+    /// The authority recorded in the config; it signs, it does not pay.
+    pub authority: Signer<'info>,
+
+    pub token_program: Program<'info, Token2022>,
+}
+
+/// One batch of attestations to burn. Same shape as [`IssueKycBatch`].
+#[derive(Accounts)]
+pub struct RevokeKycBatch<'info> {
+    #[account(
+        seeds = [KYC_CONFIG_SEED],
+        bump = kyc_config.bump,
+        has_one = authority @ ErrorCode::Unauthorized,
+    )]
+    pub kyc_config: Account<'info, KycConfig>,
+
+    #[account(mut, address = kyc_config.kyc_mint @ ErrorCode::WrongMint)]
+    pub kyc_mint: InterfaceAccount<'info, Mint>,
+
+    /// The authority recorded in the config; it signs, it does not pay.
+    pub authority: Signer<'info>,
+
+    pub token_program: Program<'info, Token2022>,
+}
+
 /// Context for rotating the KYC authority. The config is written, so it is
 /// mutable this one time; the signer is the *current* authority.
 #[derive(Accounts)]
@@ -492,6 +726,48 @@ pub enum ErrorCode {
     InvalidAuthority,
     #[msg("Only the program's upgrade authority may initialize the KYC gate")]
     UnauthorizedInitializer,
+    #[msg("A KYC batch must carry at least one attestation account")]
+    EmptyBatch,
+    #[msg("A KYC batch may carry at most 20 attestation accounts")]
+    BatchTooLarge,
+    #[msg("The same attestation account appears twice in one batch")]
+    DuplicateInBatch,
+    #[msg("The attestation funder must be the KYC mint's Token-2022 program")]
+    WrongTokenProgram,
+}
+
+/// Parses one remaining account as an attestation account, checking the three
+/// things the single-item context checks: it is a token account, it is owned by
+/// the configured KYC mint, and it lives under the configured token program.
+/// Returns it parsed so the caller can read `owner`/`amount` without re-parsing.
+fn checked_attestation<'info>(
+    info: &'info AccountInfo<'info>,
+    config: &KycConfig,
+    token_program: &Program<'info, Token2022>,
+) -> Result<InterfaceAccount<'info, TokenAccount>> {
+    require_keys_eq!(
+        *info.owner,
+        token_program.key(),
+        ErrorCode::WrongTokenProgram
+    );
+    let account = InterfaceAccount::<TokenAccount>::try_from(info)?;
+    require_keys_eq!(account.mint, config.kyc_mint, ErrorCode::WrongMint);
+    Ok(account)
+}
+
+/// Rejects the same attestation account appearing twice: the second mint would
+/// fail the `AlreadyApproved` invariant anyway, but only after the first one's
+/// CPI, and a batch that half-applies is worse than one that is refused.
+fn require_no_duplicates(accounts: &[AccountInfo]) -> Result<()> {
+    for (index, account) in accounts.iter().enumerate() {
+        require!(
+            !accounts[..index]
+                .iter()
+                .any(|earlier| earlier.key() == account.key()),
+            ErrorCode::DuplicateInBatch
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

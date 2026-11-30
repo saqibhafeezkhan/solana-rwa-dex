@@ -27,6 +27,7 @@ const SYSTEM_PROGRAM_ID: Address = address!("11111111111111111111111111111111");
 const IX_INITIALIZE: [u8; 8] = [175, 175, 109, 31, 13, 152, 155, 237];
 const IX_INITIATE_SETTLEMENT: [u8; 8] = [21, 206, 83, 9, 54, 135, 177, 194];
 const IX_CANCEL_SETTLEMENT: [u8; 8] = [33, 241, 96, 62, 228, 178, 1, 120];
+const IX_CANCEL_SETTLEMENT_BATCH: [u8; 8] = [164, 244, 195, 4, 94, 243, 106, 231];
 const IX_CLOSE_SETTLEMENT: [u8; 8] = [45, 247, 83, 183, 24, 102, 0, 68];
 const IX_SETTLE: [u8; 8] = [175, 42, 185, 87, 144, 131, 102, 212];
 const IX_SET_TRANSFER_AGENT: [u8; 8] = [35, 191, 232, 217, 214, 140, 220, 143];
@@ -66,6 +67,11 @@ const VAULT_SETTLEMENT_SLOT: usize = 88;
 const VAULT_EXPIRY_SLOT: usize = 96;
 const VAULT_STATUS: usize = 104;
 const STATUS_CANCELLED: u8 = 2;
+
+/// The batch instruction's own refusals, from the IDL's error table (appended
+/// after the single-item codes, so these numbers are stable).
+const ERR_EMPTY_BATCH: u32 = 6028;
+const ERR_DUPLICATE_IN_BATCH: u32 = 6030;
 
 /// The settlement program's own errors this suite asserts on, in `ErrorCode`'s
 /// order.
@@ -391,6 +397,35 @@ fn cancel_settlement(w: &World, trade_id: u64) -> Instruction {
     }
 }
 
+/// One authority-signed sweep over `trade_ids`: the shared accounts, then a
+/// `(vault, escrow, refund)` triple per trade, in the order the ids are given.
+fn cancel_settlement_batch(w: &World, trade_ids: &[u64]) -> Instruction {
+    let mut data = IX_CANCEL_SETTLEMENT_BATCH.to_vec();
+    data.extend_from_slice(&(trade_ids.len() as u32).to_le_bytes());
+    for trade_id in trade_ids {
+        data.extend_from_slice(&trade_id.to_le_bytes());
+    }
+
+    let mut accounts = vec![
+        AccountMeta::new_readonly(config_pda(), false),
+        AccountMeta::new_readonly(w.payer.pubkey(), true),
+        AccountMeta::new_readonly(w.mint, false),
+        AccountMeta::new_readonly(escrow_authority_pda(), false),
+        AccountMeta::new_readonly(w.token_program, false),
+    ];
+    for trade_id in trade_ids {
+        accounts.push(AccountMeta::new(vault_pda(*trade_id), false));
+        accounts.push(AccountMeta::new(escrow_pda(*trade_id), false));
+        accounts.push(AccountMeta::new(w.custody, false));
+    }
+
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts,
+        data,
+    }
+}
+
 fn close_settlement(w: &World, trade_id: u64) -> Instruction {
     Instruction {
         program_id: PROGRAM_ID,
@@ -552,6 +587,72 @@ fn release_signature(
 /// `close_settlement` used to fail after the trade was already terminal. It now
 /// harvests the withheld fee to the mint first, where the issuer's own withdraw
 /// instruction collects it, and the rent comes back.
+/// A compliance exit sweeps a whole cohort in one transaction. The batch must
+/// keep every per-trade gate (canonical PDAs, the mint, the recorded funder) and
+/// stay idempotent: a re-run skips what is already terminal instead of failing
+/// the whole sweep.
+#[test]
+fn a_batch_cancels_pending_trades_and_is_idempotent() {
+    let mut w = plain_world();
+    let settlement_slot = w.svm.get_sysvar::<Clock>().slot + 100;
+    for (trade_id, amount) in [(1u64, 300u64), (2, 200)] {
+        let initiate = initiate_settlement(&w, trade_id, settlement_slot, amount);
+        send(&mut w.svm, &w.payer, &[initiate]);
+    }
+    assert_eq!(token_balance(&w.svm, w.custody), 500, "both escrowed");
+    assert_eq!(token_balance(&w.svm, escrow_pda(1)), 300);
+    assert_eq!(token_balance(&w.svm, escrow_pda(2)), 200);
+
+    let batch = cancel_settlement_batch(&w, &[1, 2]);
+    let logs = send_capture(&mut w.svm, &w.payer, &[batch]);
+
+    assert_eq!(token_balance(&w.svm, w.custody), 1_000, "all refunded");
+    for trade_id in [1, 2] {
+        assert_eq!(
+            data_of(&w.svm, vault_pda(trade_id))[VAULT_STATUS],
+            STATUS_CANCELLED,
+            "trade {trade_id} is terminal"
+        );
+        assert_eq!(token_balance(&w.svm, escrow_pda(trade_id)), 0);
+    }
+
+    // One typed event per trade actually refunded, carrying the whole balance.
+    let events = events::events_named(&logs, "SettlementCancelled");
+    assert_eq!(events.len(), 2, "one event per refunded trade");
+    let mut refunded = Vec::new();
+    for mut event in events {
+        refunded.push((event.u64(), event.pubkey(), event.u64(), event.pubkey()));
+        event.expect_fully_read();
+    }
+    refunded.sort();
+    assert_eq!(
+        refunded,
+        vec![
+            (1, w.mint, 300, w.custody),
+            (2, w.mint, 200, w.custody),
+        ]
+    );
+
+    // A second sweep finds nothing pending and succeeds: that is what makes a
+    // retried compliance run safe.
+    let again = cancel_settlement_batch(&w, &[1, 2]);
+    send(&mut w.svm, &w.payer, &[again]);
+    assert_eq!(token_balance(&w.svm, w.custody), 1_000, "nothing moved twice");
+
+    // A duplicate id is a caller bug, and is refused before anything runs.
+    let duplicate = cancel_settlement_batch(&w, &[1, 1]);
+    assert_eq!(
+        send_error(&mut w.svm, &w.payer, &[duplicate]),
+        ERR_DUPLICATE_IN_BATCH
+    );
+
+    let empty = cancel_settlement_batch(&w, &[]);
+    assert_eq!(
+        send_error(&mut w.svm, &w.payer, &[empty]),
+        ERR_EMPTY_BATCH
+    );
+}
+
 #[test]
 fn close_settlement_harvests_a_fee_bearing_escrows_withheld_fee() {
     let mut w = fee_world();
@@ -692,7 +793,28 @@ fn a_mint_agent_override_is_what_settle_verifies_against() {
     let trade_id = 1;
     let settlement_slot = w.svm.get_sysvar::<Clock>().slot + 100;
     let initiate = initiate_settlement(&w, trade_id, settlement_slot, 1_000);
-    send(&mut w.svm, &w.payer, &[initiate]);
+    let logs = send_capture(&mut w.svm, &w.payer, &[initiate]);
+
+    // The initiation is on the log as a typed event, field for field: an indexer
+    // that follows the clearinghouse from events alone sees the same trade the
+    // vault records.
+    let mut initiated = events::event(&logs, "SettlementInitiated");
+    assert_eq!(initiated.u64(), trade_id);
+    assert_eq!(initiated.pubkey(), w.payer.pubkey(), "taker");
+    assert_eq!(initiated.pubkey(), w.mint, "mint");
+    assert_eq!(initiated.u64(), 1_000, "the escrow's received amount");
+    assert_eq!(initiated.u64(), settlement_slot, "release slot");
+    assert!(
+        initiated.u64() >= settlement_slot,
+        "the refund deadline is after the release slot"
+    );
+    assert_eq!(
+        initiated.pubkey(),
+        Address::default(),
+        "standalone trades name no pool"
+    );
+    assert_eq!(initiated.pubkey(), w.custody, "the funding account");
+    initiated.expect_fully_read();
     let mut clock = w.svm.get_sysvar::<Clock>();
     clock.slot = settlement_slot;
     w.svm.set_sysvar(&clock);
@@ -727,7 +849,13 @@ fn a_mint_agent_override_is_what_settle_verifies_against() {
         recovery_id,
         Some(mint_agent_pda(w.mint)),
     );
-    send(&mut w.svm, &w.payer, &[release]);
+    let logs = send_capture(&mut w.svm, &w.payer, &[release]);
+    let mut settled = events::event(&logs, "TradeSettled");
+    assert_eq!(settled.u64(), trade_id);
+    assert_eq!(settled.pubkey(), w.payer.pubkey(), "taker");
+    assert_eq!(settled.pubkey(), w.mint, "mint");
+    assert_eq!(settled.u64(), 1_000, "the released amount");
+    settled.expect_fully_read();
 
     assert_eq!(
         token_balance(&w.svm, w.residual),

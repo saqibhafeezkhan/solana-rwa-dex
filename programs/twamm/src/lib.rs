@@ -261,6 +261,20 @@ pub mod twamm {
         position.shares = shares;
         position.bump = ctx.bumps.lp_position;
 
+        emit!(PoolInitialized {
+            pool: pool.key(),
+            mint_a,
+            mint_b,
+            reserve_a: pool.reserve_a,
+            reserve_b: pool.reserve_b,
+            lp_supply: pool.lp_supply,
+            authority: pool.authority,
+            kyc_config,
+            oracle_state: oracle_state_key,
+            hooks_authority,
+            settlement_slots,
+        });
+
         msg!(
             "TWAMM pool initialized. Reserves {} A / {} B, {} LP shares, authority {}. Wiring: kyc {}, oracle {}, hooks {} (T+{} slots)",
             deposited_a,
@@ -358,6 +372,15 @@ pub mod twamm {
             .checked_add(shares)
             .ok_or(ErrorCode::MathOverflow)?;
 
+        emit!(LiquidityAdded {
+            pool: pool_key,
+            position: position.key(),
+            owner: owner_key,
+            amount_a: deposited_a,
+            amount_b: deposited_b,
+            shares,
+        });
+
         msg!(
             "Added {} A and {} B for {} shares",
             deposited_a,
@@ -378,6 +401,7 @@ pub mod twamm {
         min_amount_b: u64,
     ) -> Result<()> {
         let pool = &mut ctx.accounts.pool;
+        let pool_key = pool.key();
         let position = &mut ctx.accounts.position;
 
         require!(
@@ -445,6 +469,15 @@ pub mod twamm {
                 amount_b,
             )?;
         }
+
+        emit!(LiquidityRemoved {
+            pool: pool_key,
+            position: position.key(),
+            owner: position.owner,
+            amount_a,
+            amount_b,
+            shares,
+        });
 
         msg!(
             "Removed liquidity. Shares burned: {}, out: {} A / {} B",
@@ -663,6 +696,18 @@ pub mod twamm {
             oracle_record_post_trade(&ctx.accounts.pool, oracle_state)?;
         }
 
+        emit!(OrderCreated {
+            pool: pool_key,
+            order: order_key,
+            owner: owner_key,
+            order_id,
+            is_a_to_b,
+            sell_rate,
+            amount_in: escrowed,
+            duration: duration_seconds as i64,
+            expiry_timestamp,
+        });
+
         msg!(
             "Long-term order {} created. Selling {} {} at {} per second until {}",
             order_id,
@@ -728,6 +773,15 @@ pub mod twamm {
         if let Some(oracle_state) = ctx.accounts.oracle_state.as_ref() {
             oracle_record_post_trade(pool, oracle_state)?;
         }
+
+        emit!(VirtualOrdersExecuted {
+            pool: pool_key,
+            executed_until: now,
+            reserve_a: pool.reserve_a,
+            reserve_b: pool.reserve_b,
+            sell_rate_a: pool.sell_rate_a,
+            sell_rate_b: pool.sell_rate_b,
+        });
 
         msg!("Virtual orders executed to {}", now);
         Ok(())
@@ -904,6 +958,16 @@ pub mod twamm {
                 proceeds,
             )?;
         }
+
+        emit!(ProceedsWithdrawn {
+            pool: ctx.accounts.pool.key(),
+            order: order.key(),
+            owner: ctx.accounts.owner.key(),
+            order_id,
+            proceeds,
+            refund,
+            settlement_routed: settlement_on,
+        });
 
         msg!(
             "Order {} settled: {} out, {} refunded",
@@ -1178,6 +1242,17 @@ pub mod twamm {
             )?;
         }
 
+        emit!(OrderCancelled {
+            pool: pool_key,
+            order: order_key,
+            owner: ctx.accounts.owner.key(),
+            order_id,
+            lived: u64::try_from(lived).map_err(|_| error!(ErrorCode::MathOverflow))?,
+            proceeds,
+            refund,
+            settlement_routed: settlement_on,
+        });
+
         msg!(
             "Order {} cancelled after {} seconds: {} out, {} refunded",
             order_id,
@@ -1194,6 +1269,10 @@ pub mod twamm {
     pub fn set_paused(ctx: Context<Admin>, paused: bool) -> Result<()> {
         let pool = &mut ctx.accounts.pool;
         pool.paused = paused;
+        emit!(PausedSet {
+            pool: pool.key(),
+            paused,
+        });
 
         msg!("Pool {} paused: {}", pool.key(), paused);
         Ok(())
@@ -1257,7 +1336,13 @@ pub mod twamm {
         }
 
         let pool = &mut ctx.accounts.pool;
+        let previous = pool.authority;
         pool.authority = new_authority;
+        emit!(AuthorityUpdated {
+            pool: pool.key(),
+            previous,
+            current: new_authority,
+        });
 
         msg!("Pool {} authority: {}", pool.key(), new_authority);
         Ok(())
@@ -2008,6 +2093,129 @@ fn transfer_checked<'info>(
         amount,
         mint.decimals,
     )
+}
+
+// -----------------------------------------------------------------------
+// EVENTS
+// -----------------------------------------------------------------------
+
+// Typed events (catalog: `docs/features.md` §5.5), emitted through
+// `sol_log_data`. A TWAMM order's fill history is a continuous virtual stream
+// that only ever lands in account state as cumulative totals, so the events
+// below are what an indexer or desk can reconstruct execution from. See
+// `docs/features.md` for the catalog.
+
+/// A pool was created with its genesis liquidity and rails fixed.
+#[event]
+pub struct PoolInitialized {
+    pub pool: Pubkey,
+    pub mint_a: Pubkey,
+    pub mint_b: Pubkey,
+    pub reserve_a: u64,
+    pub reserve_b: u64,
+    /// LP shares minted to the genesis depositor.
+    pub lp_supply: u128,
+    pub authority: Pubkey,
+    /// `Pubkey::default()` for a rail that is off.
+    pub kyc_config: Pubkey,
+    pub oracle_state: Pubkey,
+    pub hooks_authority: Pubkey,
+    pub settlement_slots: u64,
+}
+
+/// An LP deposited both legs and was minted shares.
+#[event]
+pub struct LiquidityAdded {
+    pub pool: Pubkey,
+    pub position: Pubkey,
+    pub owner: Pubkey,
+    /// What the vaults received, net of any Token-2022 transfer fee.
+    pub amount_a: u64,
+    pub amount_b: u64,
+    pub shares: u128,
+}
+
+/// An LP burned shares and was paid out.
+#[event]
+pub struct LiquidityRemoved {
+    pub pool: Pubkey,
+    pub position: Pubkey,
+    pub owner: Pubkey,
+    pub amount_a: u64,
+    pub amount_b: u64,
+    pub shares: u128,
+}
+
+/// A long-term order was escrowed and spliced into the expiry-sorted list.
+#[event]
+pub struct OrderCreated {
+    pub pool: Pubkey,
+    pub order: Pubkey,
+    pub owner: Pubkey,
+    pub order_id: u64,
+    pub is_a_to_b: bool,
+    /// Raw input sold per second.
+    pub sell_rate: u64,
+    /// Raw input escrowed at creation.
+    pub amount_in: u64,
+    pub duration: i64,
+    pub expiry_timestamp: i64,
+}
+
+/// The pool's virtual flow was settled up to `executed_until`, and any expired
+/// orders the walk passed were dropped.
+#[event]
+pub struct VirtualOrdersExecuted {
+    pub pool: Pubkey,
+    pub executed_until: i64,
+    pub reserve_a: u64,
+    pub reserve_b: u64,
+    pub sell_rate_a: u64,
+    pub sell_rate_b: u64,
+}
+
+/// A settled order's proceeds (and any unused escrow) were paid out.
+#[event]
+pub struct ProceedsWithdrawn {
+    pub pool: Pubkey,
+    pub order: Pubkey,
+    pub owner: Pubkey,
+    pub order_id: u64,
+    /// Sold output paid out; routed into escrow when `settlement_routed`.
+    pub proceeds: u64,
+    /// Unused input returned to the owner.
+    pub refund: u64,
+    pub settlement_routed: bool,
+}
+
+/// A live order was cancelled early: it kept what it earned for the time it
+/// sold and its remaining escrow was refunded.
+#[event]
+pub struct OrderCancelled {
+    pub pool: Pubkey,
+    pub order: Pubkey,
+    pub owner: Pubkey,
+    pub order_id: u64,
+    /// Seconds the order was live.
+    pub lived: u64,
+    pub proceeds: u64,
+    pub refund: u64,
+    pub settlement_routed: bool,
+}
+
+/// The pool's pause flag changed. Executions and withdrawals stay open.
+#[event]
+pub struct PausedSet {
+    pub pool: Pubkey,
+    pub paused: bool,
+}
+
+/// The pool's admin role rotated (and the oracle's unpause owner with it).
+#[event]
+pub struct AuthorityUpdated {
+    pub pool: Pubkey,
+    pub previous: Pubkey,
+    pub current: Pubkey,
 }
 
 // -----------------------------------------------------------------------

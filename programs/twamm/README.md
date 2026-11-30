@@ -740,6 +740,30 @@ async function cancelOrder(
 
 ---
 
+## 🔔 Events
+
+Every state transition emits a typed Anchor event via `emit!` (a `Program data`
+log; full catalog in [`docs/features.md` §5.5](../../docs/features.md#55-typed-events)).
+A TWAMM fill is a continuous virtual stream that only ever lands in state as
+cumulative totals, so these events are what execution history is rebuilt from.
+
+| Event | Emitted by | Carries |
+| :--- | :--- | :--- |
+| `PoolInitialized` | `initialize_pool` | `pool`, mints, genesis `reserve_a`/`reserve_b`, `lp_supply`, `authority`, rails |
+| `LiquidityAdded` | `add_liquidity` | `pool`, `position`, `owner`, `amount_a`, `amount_b`, minted `shares` |
+| `LiquidityRemoved` | `remove_liquidity` | `pool`, `position`, `owner`, `amount_a`, `amount_b`, burned `shares` |
+| `OrderCreated` | `create_long_term_order` | `pool`, `order`, `owner`, `order_id`, `is_a_to_b`, `sell_rate`, escrowed `amount_in`, `duration`, `expiry_timestamp` |
+| `VirtualOrdersExecuted` | `execute_virtual_orders` | `pool`, `executed_until`, `reserve_a`, `reserve_b`, `sell_rate_a`, `sell_rate_b` |
+| `ProceedsWithdrawn` | `withdraw_proceeds` | `pool`, `order`, `owner`, `order_id`, `proceeds`, `refund`, `settlement_routed` |
+| `OrderCancelled` | `cancel_order` | `pool`, `order`, `owner`, `order_id`, `lived` (seconds), `proceeds`, `refund`, `settlement_routed` |
+| `PausedSet` | `set_paused` | `pool`, `paused` |
+| `AuthorityUpdated` | `set_authority` | `pool`, `previous`, `current` |
+
+`VirtualOrdersExecuted` is the per-crank record (even a no-op crank proves the
+pool was caught up); `ProceedsWithdrawn` and `OrderCancelled` close an order.
+When `settlement_routed` is true, the same `order_id` appears in
+`settlement::SettlementInitiated` as its `trade_id`.
+
 ## 🚨 Error Codes
 
 | Error Code | Error Message | Description |

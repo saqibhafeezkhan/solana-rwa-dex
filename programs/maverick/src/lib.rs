@@ -237,6 +237,20 @@ pub mod maverick {
         array.index = array_index;
         array.bins = priced_bins(array_index, bin_step, decimals_a, decimals_b)?;
 
+        emit!(PoolInitialized {
+            pool: pool.key(),
+            mint_a: pool.mint_a,
+            mint_b: pool.mint_b,
+            active_bin_id: pool.active_bin_id,
+            bin_step: pool.bin_step,
+            base_fee_bps: pool.base_fee_bps,
+            authority: pool.authority,
+            kyc_config,
+            oracle_state: oracle_state_key,
+            hooks_authority,
+            settlement_slots,
+        });
+
         msg!(
             "Maverick pool initialized. Active bin {}, array {}, price {} (Q64.64 raw A per raw B), authority {}. Wiring: kyc {}, oracle {}, hooks {} (T+{} slots)",
             active_bin_id,
@@ -269,6 +283,11 @@ pub mod maverick {
         array.pool = pool.key();
         array.index = index;
         array.bins = priced_bins(index, pool.bin_step, pool.decimals_a, pool.decimals_b)?;
+
+        emit!(BinArrayInitialized {
+            pool: pool.key(),
+            index,
+        });
 
         msg!(
             "Bin array {} initialized. First bin {}, price {} (Q64.64 raw A per raw B)",
@@ -401,6 +420,17 @@ pub mod maverick {
         if kind == BinKind::Static {
             pool.has_static_baseline = true;
         }
+
+        emit!(LiquidityAdded {
+            pool: pool.key(),
+            position: position.key(),
+            owner: position.owner,
+            bin_id,
+            kind,
+            amount_a: deposited_a,
+            amount_b: deposited_b,
+            shares: shares_to_mint,
+        });
 
         msg!(
             "Added {:?} liquidity to bin {}. Shares minted: {}",
@@ -548,6 +578,17 @@ pub mod maverick {
             )?;
         }
 
+        emit!(LiquidityRemoved {
+            pool: pool_key,
+            position: ctx.accounts.position.key(),
+            owner: ctx.accounts.position.owner,
+            bin_id,
+            terminal_bin_id,
+            amount_a,
+            amount_b,
+            shares,
+        });
+
         msg!(
             "Removed liquidity from bin {}, settled in bin {}. Shares burned: {}",
             bin_id,
@@ -640,6 +681,14 @@ pub mod maverick {
             from_array.bins[source_offset] = source;
             write_bin_at(&mut data, to_at, &dest)?;
         }
+
+        emit!(BinMoved {
+            pool: pool_key,
+            from_bin_id,
+            to_bin_id,
+            kind: ctx.accounts.from_array.bins[source_offset].kind,
+            active_bin_id,
+        });
 
         msg!(
             "Moved bin {} ({:?}) into bin {}. Active bin: {}",
@@ -1136,11 +1185,29 @@ pub mod maverick {
             hooks::cpi::after_swap(cpi_ctx, trade_id, ctx.accounts.pool.settlement_slots, out)?;
         }
 
+        let active_bin_id_after = ctx.accounts.pool.active_bin_id;
+        emit!(SwapExecuted {
+            pool: ctx.accounts.pool.key(),
+            user: ctx.accounts.user.key(),
+            is_a_to_b,
+            amount_in,
+            amount_out: received_out,
+            active_bin_id_after,
+            price_after_x64: bin_price_raw(
+                active_bin_id_after,
+                ctx.accounts.pool.bin_step,
+                ctx.accounts.pool.decimals_a,
+                ctx.accounts.pool.decimals_b,
+            )?,
+            trade_id: if settlement_on { trade_id } else { 0 },
+            settlement_routed: settlement_on,
+        });
+
         msg!(
             "Swap executed. In: {}, Out: {}, active bin: {}",
             amount_in,
             received_out,
-            ctx.accounts.pool.active_bin_id
+            active_bin_id_after
         );
         Ok(())
     }
@@ -1152,6 +1219,10 @@ pub mod maverick {
     pub fn set_paused(ctx: Context<Admin>, paused: bool) -> Result<()> {
         let pool = &mut ctx.accounts.pool;
         pool.paused = paused;
+        emit!(PausedSet {
+            pool: pool.key(),
+            paused,
+        });
 
         msg!("Pool {} paused: {}", pool.key(), paused);
         Ok(())
@@ -1215,7 +1286,13 @@ pub mod maverick {
         }
 
         let pool = &mut ctx.accounts.pool;
+        let previous = pool.authority;
         pool.authority = new_authority;
+        emit!(AuthorityUpdated {
+            pool: pool.key(),
+            previous,
+            current: new_authority,
+        });
 
         msg!("Pool {} authority: {}", pool.key(), new_authority);
         Ok(())
@@ -2129,6 +2206,110 @@ fn transfer_checked<'info>(
         amount,
         mint.decimals,
     )
+}
+
+// -----------------------------------------------------------------------
+// EVENTS
+// -----------------------------------------------------------------------
+
+// Typed events (catalog: `docs/features.md` §5.5), emitted through
+// `sol_log_data`. A bin move rewrites two bins and leaves the moved bin's LPs
+// with a claim on another address, which is exactly the kind of state change
+// that is invisible in a snapshot but obvious in an event. See
+// `docs/features.md` for the catalog.
+
+/// A pool was created with its active bin array and rails fixed.
+#[event]
+pub struct PoolInitialized {
+    pub pool: Pubkey,
+    pub mint_a: Pubkey,
+    pub mint_b: Pubkey,
+    pub active_bin_id: i32,
+    pub bin_step: u16,
+    pub base_fee_bps: u16,
+    pub authority: Pubkey,
+    /// `Pubkey::default()` for a rail that is off.
+    pub kyc_config: Pubkey,
+    pub oracle_state: Pubkey,
+    pub hooks_authority: Pubkey,
+    pub settlement_slots: u64,
+}
+
+/// One bin array was priced and created.
+#[event]
+pub struct BinArrayInitialized {
+    pub pool: Pubkey,
+    pub index: i64,
+}
+
+/// Liquidity was added to a bin, fixing its `kind` on the first deposit.
+#[event]
+pub struct LiquidityAdded {
+    pub pool: Pubkey,
+    pub position: Pubkey,
+    pub owner: Pubkey,
+    pub bin_id: i32,
+    pub kind: BinKind,
+    /// What the vaults received, net of any Token-2022 transfer fee.
+    pub amount_a: u64,
+    pub amount_b: u64,
+    /// LP shares minted for this deposit.
+    pub shares: u128,
+}
+
+/// LP shares were burned and paid out. `terminal_bin_id` is where the move chain
+/// ended, i.e. the bin that actually held the assets.
+#[event]
+pub struct LiquidityRemoved {
+    pub pool: Pubkey,
+    pub position: Pubkey,
+    pub owner: Pubkey,
+    pub bin_id: i32,
+    pub terminal_bin_id: i32,
+    pub amount_a: u64,
+    pub amount_b: u64,
+    pub shares: u128,
+}
+
+/// A bin's liquidity was shifted to a bin nearer the active price. No tokens
+/// move; the source bin's LPs now withdraw from `to_bin_id`.
+#[event]
+pub struct BinMoved {
+    pub pool: Pubkey,
+    pub from_bin_id: i32,
+    pub to_bin_id: i32,
+    pub kind: BinKind,
+    pub active_bin_id: i32,
+}
+
+/// A swap across bins.
+#[event]
+pub struct SwapExecuted {
+    pub pool: Pubkey,
+    pub user: Pubkey,
+    pub is_a_to_b: bool,
+    pub amount_in: u64,
+    pub amount_out: u64,
+    pub active_bin_id_after: i32,
+    pub price_after_x64: u128,
+    /// The settlement id when the output was routed, `0` otherwise.
+    pub trade_id: u64,
+    pub settlement_routed: bool,
+}
+
+/// The pool's pause flag changed. Withdrawals stay open.
+#[event]
+pub struct PausedSet {
+    pub pool: Pubkey,
+    pub paused: bool,
+}
+
+/// The pool's admin role rotated (and the oracle's unpause owner with it).
+#[event]
+pub struct AuthorityUpdated {
+    pub pool: Pubkey,
+    pub previous: Pubkey,
+    pub current: Pubkey,
 }
 
 // -----------------------------------------------------------------------

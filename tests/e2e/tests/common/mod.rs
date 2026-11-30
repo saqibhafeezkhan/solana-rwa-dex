@@ -16,10 +16,15 @@ pub use litesvm::LiteSVM;
 pub use solana_account::Account;
 pub use solana_address::{address, Address};
 pub use solana_clock::Clock;
+// Suites that build their own account lists import everything else; this one
+// export is unused in the suites that only emit system/token instructions.
+#[allow(unused_imports)]
 pub use solana_instruction::{AccountMeta, Instruction};
 pub use solana_keypair::Keypair;
 pub use solana_signer::Signer;
 pub use solana_transaction::Transaction;
+
+pub mod events;
 
 /// The programs the AMMs wire themselves to, from each crate's `declare_id!`.
 pub const ORACLE_PROGRAM_ID: Address = address!("4ENC2RRJGUhttqMvqztBBFtP7dn3cvMQZvgfBG1pmFoj");
@@ -95,6 +100,40 @@ pub fn send_with(
             failure.err,
             failure.meta.logs.join("\n")
         );
+    }
+}
+
+/// Sends a transaction and returns its log, so a test can assert on the events
+/// the programs emitted (see [`events`]).
+pub fn send_capture(
+    svm: &mut LiteSVM,
+    payer: &Keypair,
+    instructions: &[Instruction],
+) -> Vec<String> {
+    send_capture_with(svm, payer, &[payer], instructions)
+}
+
+/// The same, with extra signers.
+pub fn send_capture_with(
+    svm: &mut LiteSVM,
+    payer: &Keypair,
+    signers: &[&Keypair],
+    instructions: &[Instruction],
+) -> Vec<String> {
+    svm.expire_blockhash();
+    let tx = Transaction::new_signed_with_payer(
+        instructions,
+        Some(&payer.pubkey()),
+        signers,
+        svm.latest_blockhash(),
+    );
+    match svm.send_transaction(tx) {
+        Ok(meta) => meta.logs,
+        Err(failure) => panic!(
+            "transaction failed: {:?}\nlogs:\n{}",
+            failure.err,
+            failure.meta.logs.join("\n")
+        ),
     }
 }
 

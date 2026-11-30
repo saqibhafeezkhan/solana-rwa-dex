@@ -616,8 +616,10 @@ dependencies = [
 name = "clmm-e2e"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "k256",
  "litesvm",
+ "sha2 0.10.9",
  "sha3",
  "solana-account",
  "solana-address 2.6.1",

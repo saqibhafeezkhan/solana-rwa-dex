@@ -277,6 +277,18 @@ Keep a `trade_id` allocator in the pool state (e.g. an incrementing `u64`) — t
 
 ---
 
+## 🔔 Events
+
+Both instructions emit a typed Anchor event via `emit!` (a `Program data` log;
+full catalog in [`docs/features.md` §5.5](../../docs/features.md#55-typed-events)).
+`SwapRouted` is the join between an AMM swap and the clearinghouse record: the
+settlement program emits `SettlementInitiated` for the same `trade_id`.
+
+| Event | Emitted by | Carries |
+| :--- | :--- | :--- |
+| `SwapRouted` | `after_swap` | `trade_id`, `taker`, `token_mint`, `amount`, `settlement_slot`, `settlement_vault`, `escrow` |
+| `HookAuthorityFunded` | `fund_hook_authority` | `payer`, `amount` |
+
 ## 🚨 Error Codes
 
 | Error Code | Error Message | Description |

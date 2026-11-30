@@ -497,6 +497,17 @@ order's escrow.
 | Arithmetic is checked | `u128` intermediates with `u64` checked conversions; release profile has `overflow-checks = true`. |
 | Untrusted remaining accounts | Transfer-hook accounts are forwarded but never parsed; Token-2022 validates each against the mint's meta list. |
 
+**Fill vs. cancel ordering — the "maker front-runs the taker" question.** Both
+instructions are single transactions, and each is all-or-nothing: `fill_order`
+writes the order's cumulative state and `exit`s before it touches a token
+account, and `cancel_order` sweeps the whole escrow and closes both accounts. So
+there is no window in which an order is half-filled or half-cancelled. If the
+maker's cancel lands first, the taker's fill fails on the closed order (as a
+stale quote should); if the fill lands first, it pays the maker's stated price
+and the taker's `max_counter_amount` bound — the maker cannot re-price after
+seeing the fill, which is the part that would actually be front-running. What
+remains is ordinary transaction ordering, not value extraction.
+
 ---
 
 ## 🔌 TypeScript integration
@@ -657,6 +668,30 @@ const rows = await connection.getProgramAccounts(ORDER_BOOK_PROGRAM_ID, {
 
 ---
 
+## 🔔 Events
+
+Every state transition emits a typed Anchor event via `emit!` (a `Program data`
+log; full catalog in [`docs/features.md` §5.5](../../docs/features.md#55-typed-events)).
+Fills are the trade tape: an order account holds cumulative totals only, so the
+per-fill price, the maker/taker pair and the settlement id each fill created
+exist nowhere else once the transaction lands.
+
+| Event | Emitted by | Carries |
+| :--- | :--- | :--- |
+| `BookInitialized` | `initialize_book` | `book`, `mint_base`, `mint_quote`, `authority`, `kyc_config`, `hooks_authority`, `settlement_slots` |
+| `OrderCreated` | `create_order` | `book`, `order`, `maker`, `order_id`, `side`, `price`, escrowed `amount`, `expiry_timestamp` |
+| `OrderFilled` | `fill_order` | `book`, `order`, `maker`, `taker`, `order_id`, `amount`, `base_amount`, `quote_amount`, `remaining_amount`, `trade_id`, `settlement_routed` |
+| `OrderCancelled` | `cancel_order` | `book`, `order`, `maker`, `order_id`, `refund` |
+| `OrderExpiredClosed` | `close_expired_order` | `book`, `order`, `maker`, `order_id`, `refund` |
+| `PausedSet` | `set_paused` | `book`, `paused` |
+| `AuthorityUpdated` | `set_authority` | `book`, `previous`, `current` |
+
+`OrderFilled.settlement_routed` mirrors whether the proceeds went into the T+N
+escrow; when it is true the same `trade_id` appears in `hooks::SwapRouted` and
+`settlement::SettlementInitiated`. `OrderCancelled.refund` and
+`OrderExpiredClosed.refund` are the whole escrow balance, so they include any
+unsolicited donation the sweep returned.
+
 ## 🚨 Error codes
 
 | Code | Variant | Meaning |
@@ -755,8 +790,9 @@ warps `Clock.slot` and writes a donation into the escrow, so the sweep and the
 * **No oracle or circuit breaker.** Prices are set by the maker, and the taker's
   protection is `max_counter_amount`. A book over a gated mint still gets the
   KYC rail, but there is no TWAP/deviation check as in the AMMs.
-* **No events.** State changes are `msg!` logs; indexers must watch account
-  transitions (orders, settlement vaults) rather than typed events.
+* **Events cover state changes, not snapshots.** Every instruction emits a
+  typed event (see [Events](#-events)), but current order/book values still come
+  from account reads, and a closed order's history lives only in its events.
 * **`Book` cannot be closed or migrated.** A future layout change needs a new
   book PDA (and therefore a re-init), because there is no `close_book` and
   Anchor deserializes the exact size.
