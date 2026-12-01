@@ -39,11 +39,15 @@ import {
 import {
   hookTransferAccounts,
   settlementCancel,
+  settlementCancelBatch,
   settlementClearMintAgent,
   settlementClose,
   settlementInitialize,
   settlementInitiate,
   settlementRefundExpired,
+  settlementSetAgentPolicy,
+  settlementSetAuthority,
+  settlementSetExpiryWindow,
   settlementSetHooksAuthority,
   settlementSetMintAgent,
   settlementSetTransferAgent,
@@ -85,6 +89,24 @@ export function SettlementPage() {
   // global one for that asset class.
   const [agentMint, setAgentMint] = useState('')
   const [mintAgentHex, setMintAgentHex] = useState('')
+
+  // Config rotation and policy controls. The window and policy are seeded from
+  // the decoded config (they are not immutable, unlike the pool gate); an edit
+  // overrides that value until the send succeeds, so a refresh cannot stomp
+  // what is being typed.
+  const [newAuthority, setNewAuthority] = useState('')
+  const [expiryWindowEdit, setExpiryWindowEdit] = useState<string | null>(null)
+  const [perMintEdit, setPerMintEdit] = useState<boolean | null>(null)
+  const expiryWindow = expiryWindowEdit ?? config.state?.expiryWindowSlots.toString() ?? ''
+  const perMintRequired = perMintEdit ?? config.state?.perMintAgentsRequired ?? false
+
+  // Batch compliance exit: one mint, up to eight trade ids, one refund
+  // destination per id. The program pins each destination to the vault's own
+  // refund source, so these are not arbitrary payout accounts.
+  const [batchMint, setBatchMint] = useState('')
+  const [batchTokenProgram, setBatchTokenProgram] = useState<'spl' | 't22'>('spl')
+  const [batchIds, setBatchIds] = useState('')
+  const [batchRefundAccounts, setBatchRefundAccounts] = useState('')
 
   // `settlementInitialize` is restricted on chain to the program's upgrade
   // authority; read it so the button is only offered to the key that can use
@@ -352,6 +374,20 @@ export function SettlementPage() {
   const canRefundExpired = mintMatchesVault && refundMatches && vaultExpiredPending
   const canClose = canManageConfig && vaultTerminal && mintMatchesVault
 
+  const newAuthorityKey = pk(newAuthority)
+  const expiryWindowValue = Number(expiryWindow)
+  const expiryWindowValid =
+    Number.isInteger(expiryWindowValue) && expiryWindowValue >= 100 && expiryWindowValue <= 2_160_000
+  const batchIdList = batchIds.split(/[\s,]+/).filter(Boolean)
+  const batchRefundList = batchRefundAccounts.split(/[\s,]+/).filter(Boolean)
+  const batchMintKey = pk(batchMint)
+  const batchIdsValid =
+    batchIdList.length > 0 &&
+    batchIdList.length <= 8 &&
+    batchIdList.every((id) => /^\d+$/.test(id)) &&
+    (batchRefundList.length === 0 || batchRefundList.length === batchIdList.length)
+  const canCancelBatch = canManageConfig && batchMintKey !== null && batchIdsValid
+
   return (
     <>
       <div className="grid-2 settlement-grid">
@@ -372,6 +408,11 @@ export function SettlementPage() {
                     : 'not set',
                 ],
                 ['Hooks authority', config.state.hooksAuthority.toBase58()],
+                ['Expiry window', `${config.state.expiryWindowSlots.toString()} slots`],
+                [
+                  'Per-mint agents',
+                  config.state.perMintAgentsRequired ? 'required on every settle' : 'override optional',
+                ],
               ]}
             />
           ) : (
@@ -498,6 +539,73 @@ export function SettlementPage() {
                   }
                 }}
                 disabled={!canManageConfig || !pk(hooksAuth)}
+              />
+            </FormRow>
+            <FormRow>
+              <Field label="New config authority" hint="Rotates who may change config, cancel and close. The default pubkey is refused.">
+                <TextInput value={newAuthority} onChange={(e) => setNewAuthority(e.target.value)} placeholder="Base58 pubkey" />
+              </Field>
+              <ActionButton
+                label="Rotate authority"
+                variant="secondary"
+                onClick={() => {
+                  if (!publicKey || !newAuthorityKey) return
+                  void send('Rotate settlement authority', [settlementSetAuthority(publicKey, newAuthorityKey)]).then(
+                    () => void config.refresh(),
+                  )
+                }}
+                disabled={!canManageConfig || !newAuthorityKey}
+              />
+            </FormRow>
+            <FormRow>
+              <Field
+                label="Expiry window (slots)"
+                hint="Settlement slot to refund deadline. Applies to trades initiated after this call (100–2,160,000 slots)."
+              >
+                <NumberInput value={expiryWindow} onChange={(e) => setExpiryWindowEdit(e.target.value)} />
+              </Field>
+              <ActionButton
+                label="Set expiry window"
+                variant="secondary"
+                onClick={() => {
+                  if (!publicKey) return
+                  void send('Set expiry window', [settlementSetExpiryWindow(publicKey, BigInt(expiryWindowValue))]).then(
+                    () => {
+                      setExpiryWindowEdit(null)
+                      void config.refresh()
+                    },
+                  )
+                }}
+                disabled={!canManageConfig || !expiryWindowValid}
+              />
+            </FormRow>
+            <FormRow>
+              <Field
+                label="Per-mint Transfer Agent policy"
+                hint="Required: a settle must name the mint's own agent account instead of falling back to the global key."
+              >
+                <select
+                  className="text-input"
+                  value={perMintRequired ? 'required' : 'optional'}
+                  onChange={(e) => setPerMintEdit(e.target.value === 'required')}
+                >
+                  <option value="optional">Fall back to the global key</option>
+                  <option value="required">Require the mint&apos;s own agent</option>
+                </select>
+              </Field>
+              <ActionButton
+                label="Set agent policy"
+                variant="secondary"
+                onClick={() => {
+                  if (!publicKey) return
+                  void send('Set agent policy', [settlementSetAgentPolicy(publicKey, perMintRequired)]).then(
+                    () => {
+                      setPerMintEdit(null)
+                      void config.refresh()
+                    },
+                  )
+                }}
+                disabled={!canManageConfig}
               />
             </FormRow>
             {config.state ? (
@@ -891,6 +999,114 @@ export function SettlementPage() {
             />
           </FormRow>
         </div>
+      </Panel>
+
+      <Panel
+        title="Batch compliance exit"
+        subtitle="Cancel up to eight pending escrows of one mint in a single transaction. Non-pending ids are skipped, so a re-run is safe; each refund still goes to that vault's own funder (or recorded taker)."
+        aside={
+          <Badge tone={canManageConfig ? 'good' : 'warn'}>
+            {config.state ? (canManageConfig ? 'config authority' : 'authority only') : 'config not deployed'}
+          </Badge>
+        }
+      >
+        <FormRow>
+          <Field label="Mint (one asset for the batch)">
+            <TextInput value={batchMint} onChange={(e) => setBatchMint(e.target.value)} placeholder="Base58 mint" />
+          </Field>
+          <Field label="Token program">
+            <select
+              className="text-input"
+              value={batchTokenProgram}
+              onChange={(e) => setBatchTokenProgram(e.target.value as 'spl' | 't22')}
+            >
+              <option value="spl">SPL Token</option>
+              <option value="t22">Token-2022</option>
+            </select>
+          </Field>
+        </FormRow>
+        <FormRow>
+          <Field label="Trade ids (comma-separated, max 8)">
+            <TextInput value={batchIds} onChange={(e) => setBatchIds(e.target.value)} placeholder="1, 2, 3" />
+          </Field>
+          <Field
+            label="Refund accounts (optional, one per id)"
+            hint="Each must be the vault's recorded refund source, or its taker on a routed trade. Blank uses your ATA for the mint for every id."
+          >
+            <TextInput
+              value={batchRefundAccounts}
+              onChange={(e) => setBatchRefundAccounts(e.target.value)}
+              placeholder="One base58 account per trade id"
+            />
+          </Field>
+        </FormRow>
+        <ActionButton
+          label={`Cancel batch${batchIdList.length ? ` (${batchIdList.length})` : ''}`}
+          variant="danger"
+          onClick={() => {
+            if (!publicKey || !batchMintKey) return
+            void send('Settlement cancel batch', [
+              // Every refund lands in an ATA; the default one may not exist yet.
+              ...(batchRefundList.length === 0
+                ? [
+                    ensureAtaInstruction(
+                      connection,
+                      publicKey,
+                      batchMintKey,
+                      publicKey,
+                      batchTokenProgram === 't22' ? TOKEN_2022_PROGRAM_ID : TOKEN_PROGRAM_ID,
+                    ),
+                  ]
+                : []),
+              (async () => {
+                const ids = batchIdList.map((id) => BigInt(id))
+                const tokenProgramId = batchTokenProgram === 't22' ? TOKEN_2022_PROGRAM_ID : TOKEN_PROGRAM_ID
+                const defaultRefund = ata(publicKey, batchMintKey, tokenProgramId)
+                const refundAccounts = batchRefundList.length
+                  ? batchRefundList.map((value) => new PublicKey(value))
+                  : ids.map(() => defaultRefund)
+                // A hook-gated mint needs the entry for the escrow authority and
+                // for every distinct refund owner, because one account list
+                // serves every transfer in the batch.
+                let hookAccounts: ReturnType<typeof hookTransferAccounts> = []
+                if (batchTokenProgram === 't22') {
+                  const owners = new Set<string>([settlementEscrowAuthority().toBase58()])
+                  if (batchRefundList.length === 0) {
+                    owners.add(publicKey.toBase58())
+                  } else {
+                    for (const account of refundAccounts) {
+                      try {
+                        owners.add((await loadTokenAccount(connection, account)).owner.toBase58())
+                      } catch {
+                        // Unreadable account: the program will refuse a missing
+                        // entry rather than pay the wrong one.
+                      }
+                    }
+                  }
+                  hookAccounts = [...owners].flatMap((owner) =>
+                    hookTransferAccounts(batchMintKey, settlementEscrowAuthority(), new PublicKey(owner)),
+                  )
+                }
+                return settlementCancelBatch({
+                  tradeIds: ids,
+                  tokenMint: batchMintKey,
+                  authority: publicKey,
+                  refundTokenAccounts: refundAccounts,
+                  tokenProgramId,
+                  hookAccounts,
+                })
+              })(),
+            ]).then(() => {
+              void vault.refresh()
+              void queue.refresh()
+            })
+          }}
+          disabled={!canCancelBatch}
+        />
+        <p className="viz-note">
+          The program re-checks the mint, trade id and refund destination of every item against its vault, so a
+          destination the vault did not record is refused rather than diverted.
+        </p>
       </Panel>
     </>
   )

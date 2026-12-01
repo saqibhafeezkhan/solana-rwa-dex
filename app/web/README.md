@@ -149,17 +149,18 @@ Start at [`examples/README.md`](examples/README.md).
 ## Pages
 
 - **Overview** — protocol map, live infrastructure status (settlement config, KYC mint, hook authority), your T+N escrows
-- **Orders** — resting limit orders (ask/bid) with isolated escrow and expiry, partial or full fills with a slippage bound and caller-named settlement ids, and cancellation for a refund
+- **Orders** — resting limit orders (ask/bid) with isolated escrow and expiry, partial or full fills with a slippage bound and caller-named settlement ids, cancellation for a refund, book pause/authority admin, and permissionless cleanup of expired orders
 - **CLMM** — create pools, add/remove concentrated liquidity over tick ranges, collect fees, swap with an explicit tick walk, trip the circuit breaker
 - **DLMM** — create pools, initialize bin arrays, per-bin liquidity, swap across bin arrays, pause/rotate authority
 - **Maverick** — bin kinds (static/right/left/both), permissionless `move_bins` keeper, swap, remove along the move chain
 - **TWAMM** — LP shares, long-term orders (create / crank / cancel / withdraw), virtual-order execution
-- **Settlement** — clearinghouse config, global and per-mint transfer-agent keys, escrow initiate / settle (secp256k1) / cancel, residual close
-- **KYC & Whitelist** — soulbound attestations (issue/revoke/rotate), transfer-hook Merkle root governance, hook-authority funding
+- **Settlement** — clearinghouse config (authority rotation, expiry window, per-mint agent policy), global and per-mint transfer-agent keys, escrow initiate / settle (secp256k1) / cancel, batch cancel (up to 8), residual close
+- **KYC & Whitelist** — soulbound attestations (single or batch issue/revoke, up to 20; rotate), transfer-hook Merkle root governance, hook-authority funding
 - **RWA Assets** — create Token-2022 RWA mints (hook + metadata + transfer fee), mint, transfer with dual Merkle proofs, fee updates
 - **Portfolio** — every position you hold: CLMM / DLMM / Maverick liquidity, TWAMM LP shares and long-term orders, resting orders, T+N escrows
 - **Enterprise** — address book and whitelist import, role permissions, and the Direct / Multisig proposal queue
 - **Audit** — mint identifier and Token-2022 metadata lookup, plus your wallet's on-chain transaction trail
+- **Events** — the typed events each confirmed action emitted, attributed to their program and decoded (swap amounts, settlement trades, order fills, KYC, liquidity and admin changes), with filters, CSV export, an expandable row that shows every payload field plus the raw bytes, and an event/transaction grouped view
 - **Oracle & risk** — the panel on the pool pages: deviation-breaker state and the owner-only `unpausePool`
 
 ### Orders page (limit order book)

@@ -14,6 +14,7 @@ import { KycPage } from './ui/pages/KycPage'
 import { AssetsPage } from './ui/pages/AssetsPage'
 import { EnterprisePage } from './ui/pages/EnterprisePage'
 import { AuditPage } from './ui/pages/AuditPage'
+import { EventsPage } from './ui/pages/EventsPage'
 
 const PAGES: Record<string, () => React.JSX.Element> = {
   overview: OverviewPage,
@@ -28,6 +29,7 @@ const PAGES: Record<string, () => React.JSX.Element> = {
   assets: AssetsPage,
   enterprise: EnterprisePage,
   audit: AuditPage,
+  events: EventsPage,
 }
 
 function Shell() {

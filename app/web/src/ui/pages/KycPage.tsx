@@ -23,10 +23,13 @@ import {
 } from '@rwa-dex/sdk'
 import { loadKycConfig, loadTokenAccount } from '@rwa-dex/sdk'
 import {
+  ensureAtaInstruction,
   hooksFundHookAuthority,
   kycInitializeMint,
   kycIssue,
+  kycIssueBatch,
   kycRevoke,
+  kycRevokeBatch,
   kycSetAuthority,
   kycVerify,
   transferHookCloseWhitelistEntry,
@@ -52,6 +55,7 @@ export function KycPage() {
 
   // ---- KYC attestations ----
   const [institution, setInstitution] = useState('')
+  const [batchInstitutions, setBatchInstitutions] = useState('')
   const [newAuthority, setNewAuthority] = useState('')
 
   // ---- Transfer hook whitelist ----
@@ -148,6 +152,22 @@ export function KycPage() {
     }
   })()
 
+  // All-or-nothing parse: a typo in one entry must reject the batch, not
+  // silently narrow it to the entries that happened to parse.
+  const batchWallets = useMemo(() => {
+    const values = batchInstitutions.split(/[,\s]+/).filter(Boolean)
+    if (values.length === 0 || values.length > 20) return null
+    const keys: PublicKey[] = []
+    for (const value of values) {
+      try {
+        keys.push(new PublicKey(value))
+      } catch {
+        return null
+      }
+    }
+    return keys
+  }, [batchInstitutions])
+
   return (
     <>
       <div className="grid-2">
@@ -188,14 +208,70 @@ export function KycPage() {
                 </Field>
                 <ActionButton
                   label="Issue KYC"
-                  onClick={() => void send('KYC issue', [kycIssue(publicKey!, new PublicKey(institution))])}
-                  disabled={!publicKey || !institution}
+                  onClick={() => {
+                    if (!publicKey || !config.state) return
+                    const wallet = new PublicKey(institution)
+                    // The gate expects the attestation account to exist; it takes
+                    // no ATA-program account and cannot create one itself.
+                    void send('KYC issue', [
+                      ensureAtaInstruction(connection, wallet, config.state.kycMint, publicKey, TOKEN_2022_PROGRAM_ID),
+                      kycIssue(publicKey, wallet),
+                    ])
+                  }}
+                  disabled={!publicKey || !institution || !config.state}
                 />
                 <ActionButton
                   label="Revoke KYC"
                   variant="danger"
                   onClick={() => void send('KYC revoke', [kycRevoke(publicKey!, new PublicKey(institution))])}
                   disabled={!publicKey || !institution}
+                />
+              </FormRow>
+              <FormRow>
+                <Field
+                  label="Batch wallets (comma/space-separated, max 20)"
+                  hint="Issue onboards the list; revoke burns their attestations. Already-approved (or empty) wallets are skipped, so a re-run is safe."
+                >
+                  <TextInput
+                    value={batchInstitutions}
+                    onChange={(e) => setBatchInstitutions(e.target.value)}
+                    placeholder="WalletA, WalletB, …"
+                  />
+                </Field>
+                <ActionButton
+                  label={`Issue batch${batchWallets ? ` (${batchWallets.length})` : ''}`}
+                  onClick={() => {
+                    if (!publicKey || !config.state || !batchWallets) return
+                    const kycMintAddress = config.state.kycMint
+                    void (async () => {
+                      // The batch's remaining accounts are the attestation
+                      // accounts themselves, and the gate cannot create them.
+                      // Make the missing ones first, in chunks that stay under
+                      // the transaction size limit.
+                      const missing = (
+                        await Promise.all(
+                          batchWallets.map((wallet) =>
+                            ensureAtaInstruction(connection, wallet, kycMintAddress, publicKey, TOKEN_2022_PROGRAM_ID),
+                          ),
+                        )
+                      ).filter((instruction): instruction is NonNullable<typeof instruction> => !!instruction)
+                      for (let start = 0; start < missing.length; start += 6) {
+                        const created = await send(
+                          'Create attestation accounts',
+                          missing.slice(start, start + 6),
+                        )
+                        if (!created) return
+                      }
+                      await send('KYC issue batch', [kycIssueBatch(publicKey, batchWallets)])
+                    })()
+                  }}
+                  disabled={!publicKey || !batchWallets || !config.state}
+                />
+                <ActionButton
+                  label={`Revoke batch${batchWallets ? ` (${batchWallets.length})` : ''}`}
+                  variant="danger"
+                  onClick={() => void send('KYC revoke batch', [kycRevokeBatch(publicKey!, batchWallets!)])}
+                  disabled={!publicKey || !batchWallets}
                 />
               </FormRow>
               <FormRow>

@@ -46,6 +46,9 @@ import {
   orderBookCreateOrder,
   orderBookFillOrder,
   orderBookCancelOrder,
+  orderBookCloseExpiredOrder,
+  orderBookSetAuthority,
+  orderBookSetPaused,
   randomTradeId,
   type OrderSide,
 } from '@rwa-dex/sdk'
@@ -99,7 +102,7 @@ function baseForQuote(quote: bigint, price: bigint): bigint {
 }
 
 export function OrdersPage() {
-  const { connection, publicKey, send, sampleMode } = useApp()
+  const { connection, publicKey, send, sampleMode, notify } = useApp()
   const { mintA, setMintA, mintB, setMintB } = useSampleMints(
     { mintA: SAMPLE_ORDER_BOOK.mintBase, mintB: SAMPLE_ORDER_BOOK.mintQuote },
     sampleMode,
@@ -153,6 +156,18 @@ export function OrdersPage() {
 
   const baseTokenProgramId = useTokenProgram(baseMint)
   const quoteTokenProgramId = useTokenProgram(quoteMint)
+
+  // ---- book administration -------------------------------------------
+  const [bookAuthority, setBookAuthority] = useState('')
+  const newBookAuthority = useMemo(() => {
+    try {
+      return bookAuthority ? new PublicKey(bookAuthority) : null
+    } catch {
+      return null
+    }
+  }, [bookAuthority])
+  const isBookAuthority =
+    publicKey !== null && book.state !== null && book.state.authority.equals(publicKey)
 
   // ---- initialize book ------------------------------------------------
   const [initKyc, setInitKyc] = useState(false)
@@ -432,6 +447,55 @@ export function OrdersPage() {
   const canCancel = (order: OrderView) =>
     publicKey !== null && order.owner.equals(publicKey) && !sampleMode
 
+  // `close_expired_order` is permissionless on chain: it pays the whole escrow
+  // and both rents to the recorded maker, so anyone may clear a dead order but
+  // no one can redirect its capital.
+  const canCloseExpired = (order: OrderView) =>
+    publicKey !== null &&
+    book.state !== null &&
+    !sampleMode &&
+    Number(order.expiryTimestamp) * 1000 <= Date.now()
+
+  const closeExpired = async (order: OrderView) => {
+    try {
+      if (!publicKey || !baseMint || !quoteMint || !book.state) return
+      const escrowMint = order.side === 'ask' ? baseMint : quoteMint
+      const escrowTokenProgram =
+        order.side === 'ask' ? baseTokenProgramId : quoteTokenProgramId
+      // The order PDA owns the escrow, so it is the hook's source side; the
+      // maker receives the refund and is the destination side.
+      const orderAddress = orderBookOrder(book.state.address, order.owner, order.orderId)
+      const hookAccounts = await hookAccountsForTransfers(
+        connection,
+        [escrowMint],
+        [orderAddress],
+        [order.owner],
+      )
+      const ix = await orderBookCloseExpiredOrder({
+        maker: order.owner,
+        baseMint,
+        quoteMint,
+        orderId: order.orderId,
+        side: order.side,
+        tokenProgramId: escrowTokenProgram,
+        hookAccounts,
+      })
+      const ensureMakerAta = await ensureAtaInstruction(
+        connection,
+        order.owner,
+        escrowMint,
+        publicKey,
+        escrowTokenProgram,
+      )
+      await send(`Close expired order ${order.orderId}`, [ensureMakerAta, ix])
+      orders.refresh()
+    } catch (error) {
+      // There is no fill form open for a permissionless close, so a StatusLine
+      // there would never be visible; report through the toast instead.
+      notify('error', `Close expired order ${order.orderId}: ${describeActionError(error)}`)
+    }
+  }
+
   return (
     <>
       <div className="page-heading">
@@ -531,6 +595,48 @@ export function OrdersPage() {
               ['Orders listed', String(orders.state?.length ?? 0)],
             ]}
           />
+        ) : null}
+        {book.state ? (
+          <>
+            <hr className="divider" />
+            <FormRow>
+              <Field label="New book authority" hint="The authority may pause the book and rotate this key.">
+                <TextInput
+                  value={bookAuthority}
+                  onChange={(event) => setBookAuthority(event.target.value)}
+                  placeholder="Base58 pubkey"
+                  readOnly={sampleMode}
+                />
+              </Field>
+              <ActionButton
+                label="Rotate book authority"
+                variant="secondary"
+                onClick={() => {
+                  if (!publicKey || !book.state || !newBookAuthority) return
+                  void send('Rotate order-book authority', [
+                    orderBookSetAuthority(book.state.address, publicKey, newBookAuthority),
+                  ]).then(() => book.refresh())
+                }}
+                disabled={!isBookAuthority || !newBookAuthority || sampleMode}
+              />
+              <ActionButton
+                label={book.state.paused ? 'Resume book' : 'Pause book'}
+                variant={book.state.paused ? 'secondary' : 'danger'}
+                onClick={() => {
+                  if (!publicKey || !book.state) return
+                  void send(book.state.paused ? 'Resume order book' : 'Pause order book', [
+                    orderBookSetPaused(book.state.address, publicKey, !book.state.paused),
+                  ]).then(() => book.refresh())
+                }}
+                disabled={!isBookAuthority || sampleMode}
+              />
+            </FormRow>
+            {!isBookAuthority && !sampleMode ? (
+              <p className="viz-note">
+                Only the book authority ({shortAddress(book.state.authority)}) can pause it or rotate that key.
+              </p>
+            ) : null}
+          </>
         ) : null}
       </Panel>
 
@@ -633,6 +739,13 @@ export function OrdersPage() {
                       label="Cancel"
                       variant="danger"
                       onClick={() => void cancel(row)}
+                    />
+                  ) : null}
+                  {canCloseExpired(row) ? (
+                    <ActionButton
+                      label="Close expired"
+                      variant="secondary"
+                      onClick={() => void closeExpired(row)}
                     />
                   ) : null}
                 </div>
