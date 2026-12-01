@@ -1,4 +1,4 @@
-import { Children, useEffect, useRef, useState } from 'react'
+import { Children, Fragment, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { useApp } from './useApp'
 import { railEnds, railStep, railTarget } from './carousel'
@@ -293,6 +293,7 @@ export function TopBar({ page, setPage }: { page: string; setPage: (page: string
     ['kyc', 'KYC'],
     ['enterprise', 'Enterprise'],
     ['audit', 'Audit'],
+    ['events', 'Events'],
   ]
 
   return (
@@ -483,13 +484,31 @@ export function DataTable<T>({
   rows,
   empty,
   csvName,
+  rowKey,
+  detail,
 }: {
   columns: TableColumn<T>[]
   rows: T[]
   empty: string
   csvName?: string
+  /** Stable identity for a row; required for expansion to survive a refresh. */
+  rowKey?: (row: T) => string
+  /** When present, each row expands to render this below it. */
+  detail?: (row: T) => ReactNode
 }) {
+  // Called before the empty-table return so the hook order is stable when a
+  // refresh empties or refills the table.
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
   if (rows.length === 0) return <EmptyHint>{empty}</EmptyHint>
+
+  const idFor = (row: T, index: number) => (rowKey ? rowKey(row) : String(index))
+  const toggle = (id: string) =>
+    setExpanded((previous) => {
+      const next = new Set(previous)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
 
   const exportCsv = () => {
     // Quote the header the same way values are quoted, so a header containing
@@ -532,13 +551,37 @@ export function DataTable<T>({
             </tr>
           </thead>
           <tbody>
-            {rows.map((row, index) => (
-              <tr key={index}>
-                {columns.map((column) => (
-                  <td key={column.header}>{column.cell(row)}</td>
-                ))}
-              </tr>
-            ))}
+            {rows.map((row, index) => {
+              const id = idFor(row, index)
+              const isOpen = expanded.has(id)
+              return (
+                <Fragment key={id}>
+                  <tr>
+                    {columns.map((column, columnIndex) => (
+                      <td key={column.header}>
+                        {columnIndex === 0 && detail ? (
+                          <button
+                            type="button"
+                            className="row-toggle"
+                            onClick={() => toggle(id)}
+                            aria-expanded={isOpen}
+                            aria-label={isOpen ? 'Hide row details' : 'Show row details'}
+                          >
+                            <span aria-hidden="true">{isOpen ? '▾' : '▸'}</span>
+                          </button>
+                        ) : null}
+                        {column.cell(row)}
+                      </td>
+                    ))}
+                  </tr>
+                  {detail && isOpen ? (
+                    <tr className="detail-row">
+                      <td colSpan={columns.length}>{detail(row)}</td>
+                    </tr>
+                  ) : null}
+                </Fragment>
+              )
+            })}
           </tbody>
         </table>
       </div>

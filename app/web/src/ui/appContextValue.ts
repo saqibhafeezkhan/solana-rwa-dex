@@ -2,6 +2,7 @@ import { createContext } from 'react'
 import type { Connection, Keypair, PublicKey, TransactionInstruction } from '@solana/web3.js'
 import type { ClusterName, WalletLike } from '@rwa-dex/sdk'
 import type { Role } from './enterprise'
+import type { ProtocolEvent } from './eventFeed'
 
 export interface Toast {
   id: number
@@ -53,7 +54,7 @@ export interface AppContextValue {
     label: string,
     instructions: SendableInstruction[],
     extraSigners?: Keypair[],
-  ) => Promise<void>
+  ) => Promise<boolean>
   toasts: Toast[]
   dismiss: (id: number) => void
   /** Pushes a toast; used by shared controls to report a failure they caught. */
@@ -71,6 +72,9 @@ export interface AppContextValue {
   approveProposal: (id: number) => Promise<void>
   rejectProposal: (id: number) => void
   clearProposals: () => void
+  /** Protocol events decoded from transactions this tab confirmed. */
+  events: ProtocolEvent[]
+  clearEvents: () => void
 }
 
 export const AppContext = createContext<AppContextValue | null>(null)

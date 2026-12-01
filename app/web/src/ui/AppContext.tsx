@@ -12,6 +12,7 @@ import {
   type WalletLike,
 } from '@rwa-dex/sdk'
 import { isRole, type Role } from './enterprise'
+import { collectTransactionEvents, type ProtocolEvent } from './eventFeed'
 import {
   AppContext,
   type AppContextValue,
@@ -26,6 +27,9 @@ const ROLE_KEY = 'rwadex.role'
 const MODE_KEY = 'rwadex.executionMode'
 const SAMPLE_MODE_KEY = 'rwadex.sampleMode'
 const PROPOSALS_KEY = 'rwadex.proposals'
+
+/** How many decoded events the live log keeps before dropping the oldest. */
+const MAX_EVENTS = 200
 
 /** Builds the signing surface from an injected provider once it is connected. */
 function walletFromProvider(provider: InjectedProvider, publicKey: PublicKey): WalletLike {
@@ -147,6 +151,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const [proposals, setProposals] = useState<Proposal[]>(() => loadProposals())
 
+  const [events, setEvents] = useState<ProtocolEvent[]>([])
+  // Signatures are unique per transaction and an event is keyed by the log line
+  // that emitted it, so the same transaction decoded twice does not duplicate a
+  // row. The set survives re-renders because it is only ever appended to.
+  const seenEvents = useRef<Set<string>>(new Set())
+  const recordEvents = useCallback((incoming: ProtocolEvent[]) => {
+    const fresh = incoming.filter((event) => !seenEvents.current.has(event.key))
+    if (fresh.length === 0) return
+    for (const event of fresh) seenEvents.current.add(event.key)
+    setEvents((previous) => [...fresh, ...previous].slice(0, MAX_EVENTS))
+  }, [])
+  const clearEvents = useCallback(() => {
+    seenEvents.current = new Set()
+    setEvents([])
+  }, [])
+
   // Storage is written here rather than inside the state updaters: React may run
   // an updater more than once (StrictMode, interrupted renders), and a write is
   // not idempotent work.
@@ -154,12 +174,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
     persistProposals(proposals)
   }, [proposals])
 
-  const setCluster = useCallback((next: ClusterName) => {
-    localStorage.setItem(CLUSTER_KEY, next)
-    setClusterState(next)
-    setPublicKey(null)
-    setWallet(null)
-  }, [])
+  const setCluster = useCallback(
+    (next: ClusterName) => {
+      localStorage.setItem(CLUSTER_KEY, next)
+      setClusterState(next)
+      setPublicKey(null)
+      setWallet(null)
+      // Events and staged proposals belong to one cluster. Keeping them would
+      // replay devnet rows against mainnet, and let a proposal built against
+      // one chain be approved on another (the instruction carries addresses,
+      // not a cluster).
+      clearEvents()
+      setProposals([])
+    },
+    [clearEvents],
+  )
 
   const connect = useCallback(async () => {
     const provider = getInjectedWallet()
@@ -212,6 +241,24 @@ export function AppProvider({ children }: { children: ReactNode }) {
               : toast,
           ),
         )
+        // Best effort: the transaction is already confirmed, and a log read
+        // that fails must not turn a landed transaction into an error toast.
+        void collectTransactionEvents(connection, sent.signature, label)
+          .then((decoded) => {
+            recordEvents(decoded)
+            const names = [...new Set(decoded.map((event) => event.name))]
+            if (names.length === 0) return
+            // Name the events on the toast too, so the log is visible from the
+            // page the action was taken on, not only on the Events page.
+            setToasts((t) =>
+              t.map((toast) =>
+                toast.id === toastId
+                  ? { ...toast, text: `${label}: confirmed · ${names.join(', ')}` }
+                  : toast,
+              ),
+            )
+          })
+          .catch(() => undefined)
         return true
       } catch (error) {
         const text = describeError(error)
@@ -221,7 +268,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         return false
       }
     },
-    [connection, wallet],
+    [connection, wallet, recordEvents],
   )
 
   const send = useCallback(
@@ -240,11 +287,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
           ...t,
           { id: Date.now(), kind: 'error', text: 'Sample data is on — switch it off to send transactions.' },
         ])
-        return
+        return false
       }
       if (!wallet || !publicKey) {
         setToasts((t) => [...t, { id: Date.now(), kind: 'error', text: 'Connect a wallet first.' }])
-        return
+        return false
       }
       try {
         const resolved = (await Promise.all(instructions)).filter(
@@ -253,7 +300,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         )
         if (resolved.length === 0) {
           setToasts((t) => [...t, { id: Date.now(), kind: 'error', text: `${label}: nothing to send.` }])
-          return
+          return false
         }
         if (executionMode === 'multisig') {
           const proposal: Proposal = {
@@ -266,12 +313,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
           }
           setProposals((prev) => [proposal, ...prev])
           setToasts((t) => [...t, { id: proposal.id, kind: 'pending', text: `${label}: queued for multisig approval` }])
-          return
+          return true
         }
-        await dispatch(label, resolved, extraSigners)
+        return await dispatch(label, resolved, extraSigners)
       } catch (error) {
         const text = describeError(error)
         setToasts((t) => [...t, { id: Date.now(), kind: 'error', text: `${label}: ${text}` }])
+        return false
       }
     },
     [wallet, publicKey, executionMode, sampleMode, dispatch],
@@ -374,6 +422,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       approveProposal,
       rejectProposal,
       clearProposals,
+      events,
+      clearEvents,
     }),
     [
       cluster,
@@ -398,6 +448,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       approveProposal,
       rejectProposal,
       clearProposals,
+      events,
+      clearEvents,
     ],
   )
 

@@ -1138,6 +1138,7 @@ It encodes Anchor instructions directly (**no generated IDL client**).
   whitelist-gated pool works like a plain SPL pool.
 - `app/web/sdk/src/core/metadata.ts` — Token-2022 metadata reader plus ISIN/CUSIP detection
   (used by the audit page).
+- `app/web/src/ui/eventFeed.ts` — the console's event log: walks the transaction log's `invoke`/`success` stack to attribute each `Program data:` event to the program that emitted it (including events emitted from a CPI), then summarises the payload with the §5.5 layouts. `AppContext` decodes every confirmed send into it, and the Events page merges that live feed with the wallet's recent transactions.
 - `app/web/src/ui/sampleData.ts` — fixtures for the demo mode (below).
 - `src/ui/` — the app shell, toast transaction feedback, charts,
   `OracleRiskPanel`, `MerkleProofBuilder`, `KeccakShim`, and one page per
@@ -1170,12 +1171,13 @@ It encodes Anchor instructions directly (**no generated IDL client**).
 | **DLMM** | Create pools, initialize bin arrays, per-bin liquidity, swap across arrays, bin-depth heatmap, pause and authority rotation. |
 | **Maverick** | Bin kinds, permissionless `move_bins` keeper, swap, remove along the derived move chain, migration mode simulator. |
 | **TWAMM** | LP shares, long-term orders (create / crank / cancel / withdraw), derived order walks, execution analytics, pool-wired escrows. |
-| **Orders** | Resting limit orders: place ask/bid with a scaled price and expiry, list a book's orders, fill partially or fully (with a slippage bound and a caller-chosen settlement `trade_id`), and cancel for a refund. |
-| **Settlement** | Clearinghouse config, global agent key and per-mint overrides, escrow inspector and cluster-wide escrow list, initiate / settle (secp256k1) / cancel / `refund_expired` / `close_settlement`. |
+| **Orders** | Resting limit orders: place ask/bid with a scaled price and expiry, list a book's orders, fill partially or fully (with a slippage bound and a caller-chosen settlement `trade_id`), cancel for a refund, pause/resume or rotate the book authority, and permissionlessly close expired orders. |
+| **Settlement** | Clearinghouse config (authority rotation, expiry window, per-mint agent policy), global agent key and per-mint overrides, escrow inspector and cluster-wide escrow list, initiate / settle (secp256k1) / cancel / `cancel_settlement_batch` (up to 8) / `refund_expired` / `close_settlement`. |
 | **RWA** | Create Token-2022 RWA mints, mint inspector, mint, transfer with both whitelist entries registered, fee updates, hook-meta registration. |
-| **KYC & Whitelist** | Soulbound issue / revoke / verify / rotate, Merkle root governance, proof builder that fills the entry form with a derived path, hook pause/rotation, hook-authority funding. |
+| **KYC & Whitelist** | Soulbound issue / revoke (single or batch, up to 20) / verify / rotate, Merkle root governance, proof builder that fills the entry form with a derived path, hook pause/rotation, hook-authority funding. |
 | **Enterprise** | Role-based access, direct vs multisig execution, the persisted proposal queue, counterparty address book and imported whitelist. |
 | **Audit** | The wallet's transaction history read from RPC (slot, status, block hash, CSV export) and the Token-2022 NAV/metadata viewer with ISIN/CUSIP detection. |
+| **Events** | The event log: typed events decoded from each confirmed transaction, attributed to the emitting program and summarised (swap legs, settlement `trade_id`s, fills, KYC, liquidity and admin changes), filterable by program and text, exportable as CSV. Each row expands to every decoded payload field and the raw bytes (`src/ui/eventFields.ts` holds the per-program layouts). |
 
 **Order book page wiring.** The Orders page resolves each mint's token program and
 keeps them separate (an ask escrows base under one program and pays quote under
