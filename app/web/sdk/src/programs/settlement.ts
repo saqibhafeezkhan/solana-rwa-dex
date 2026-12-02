@@ -23,9 +23,11 @@ import {
   settlementSetMintAgent,
   settlementSetTransferAgent,
   settlementSettle,
+  settlementSettleBatch,
   type SettlementCancelArgs,
   type SettlementCancelBatchArgs,
   type SettlementInitiateArgs,
+  type SettlementSettleBatchArgs,
 } from '../core/instructions-rails'
 import {
   settlementConfig,
@@ -104,6 +106,10 @@ export function createSettlementModule(ctx: SdkContext) {
         tx,
       ),
 
+    /** Releases up to eight pending escrows, each with its own agent signature. */
+    settleBatch: (args: SettlementSettleBatchArgs, tx?: TxOptions) =>
+      sendBuilt(ctx, settlementSettleBatch(args), tx),
+
     /** Compliance exit: refunds the full escrow to the recorded refund account. */
     cancel: (args: SettlementCancelArgs, tx?: TxOptions) =>
       sendBuilt(ctx, settlementCancel(args), tx),
@@ -152,6 +158,7 @@ export function createSettlementModule(ctx: SdkContext) {
       setTransferAgent: settlementSetTransferAgent,
       initiate: settlementInitiate,
       settle: settlementSettle,
+      settleBatch: settlementSettleBatch,
       cancel: settlementCancel,
       cancelBatch: settlementCancelBatch,
       refundExpired: settlementRefundExpired,

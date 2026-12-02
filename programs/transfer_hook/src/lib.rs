@@ -58,6 +58,21 @@ const ZERO_ROOT: [u8; 32] = [0u8; 32];
 /// here.
 const MAX_PROOF_DEPTH: usize = 20;
 
+/// The most entries one whitelist batch instruction may write or close.
+///
+/// Each entry costs two accounts (the owner and its PDA), and a set also carries
+/// its proof in instruction data, so eight keeps a normal proof depth inside the
+/// transaction packet and leaves room for future per-item metadata.
+const MAX_WHITELIST_BATCH: usize = 8;
+
+/// One institution in `set_whitelist_entries_batch`: its wallet and the Merkle
+/// path that folds to the live root.
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Debug)]
+pub struct WhitelistEntryInput {
+    pub owner: Pubkey,
+    pub proof: Vec<[u8; 32]>,
+}
+
 /// Requires `signer` to be this program's **upgrade authority**, read from the
 /// program's own `ProgramData` account.
 ///
@@ -324,6 +339,163 @@ pub mod transfer_hook {
         Ok(())
     }
 
+    /// Registers or refreshes many institutions' entries in one authority-signed
+    /// transaction. This is the batch form of `set_whitelist_entry`: the same
+    /// proof gate runs per item, and a path that does not fold to the live root
+    /// rejects the whole instruction rather than storing one stale entry.
+    ///
+    /// `remaining_accounts` is **two accounts per item**, in the same order as
+    /// `entries`: the institution wallet (a seed source, not a signer) and its
+    /// `[b"whitelist", owner]` entry. Missing entry accounts are created here and
+    /// paid for by the authority; existing ones are refreshed in place.
+    ///
+    /// Duplicate owners are refused as a caller bug, and the batch is capped at
+    /// `MAX_WHITELIST_BATCH` so the proof payload stays inside the packet limit.
+    pub fn set_whitelist_entries_batch<'info>(
+        ctx: Context<'info, SetWhitelistEntriesBatch<'info>>,
+        entries: Vec<WhitelistEntryInput>,
+    ) -> Result<()> {
+        require!(!entries.is_empty(), ErrorCode::EmptyBatch);
+        require!(
+            entries.len() <= MAX_WHITELIST_BATCH,
+            ErrorCode::BatchTooLarge
+        );
+        for (index, entry) in entries.iter().enumerate() {
+            require!(
+                !entries[..index]
+                    .iter()
+                    .any(|prior| prior.owner == entry.owner),
+                ErrorCode::DuplicateInBatch
+            );
+        }
+        require!(
+            ctx.remaining_accounts.len() == entries.len() * 2,
+            ErrorCode::BatchAccountsMismatch
+        );
+
+        let config = &ctx.accounts.config;
+        let authority_key = ctx.accounts.authority.key();
+        let rent = Rent::get()?.minimum_balance(WhitelistEntry::LEN);
+
+        for (index, input) in entries.iter().enumerate() {
+            require_acceptable_entry(config, &authority_key, &input.owner, &input.proof)?;
+
+            let owner_info = &ctx.remaining_accounts[index * 2];
+            let entry_info = &ctx.remaining_accounts[index * 2 + 1];
+            require_keys_eq!(
+                owner_info.key(),
+                input.owner,
+                ErrorCode::InvalidBatchAccount
+            );
+            require!(entry_info.is_writable, ErrorCode::BatchAccountNotWritable);
+
+            let (expected_entry, entry_bump) =
+                Pubkey::find_program_address(&[b"whitelist", input.owner.as_ref()], &crate::ID);
+            require_keys_eq!(
+                entry_info.key(),
+                expected_entry,
+                ErrorCode::InvalidBatchAccount
+            );
+
+            if entry_info.lamports() == 0 {
+                let signer_seeds: &[&[&[u8]]] =
+                    &[&[b"whitelist", input.owner.as_ref(), &[entry_bump]]];
+                create_account(
+                    CpiContext::new(
+                        ctx.accounts.system_program.key(),
+                        CreateAccount {
+                            from: ctx.accounts.authority.to_account_info(),
+                            to: entry_info.clone(),
+                        },
+                    )
+                    .with_signer(signer_seeds),
+                    rent,
+                    WhitelistEntry::LEN as u64,
+                    &crate::ID,
+                )?;
+            }
+
+            // `load_mut` checks the discriminator, and a freshly created
+            // zero-copy account has not been through Anchor's exit writer yet.
+            {
+                let mut data = entry_info.try_borrow_mut_data()?;
+                require!(
+                    data.len() >= WhitelistEntry::DISCRIMINATOR.len(),
+                    ErrorCode::InvalidWhitelistEntry
+                );
+                data[..WhitelistEntry::DISCRIMINATOR.len()]
+                    .copy_from_slice(WhitelistEntry::DISCRIMINATOR);
+            }
+
+            let loader = AccountLoader::<WhitelistEntry>::try_from(entry_info)?;
+            let mut entry = loader.load_mut()?;
+            store_entry(&mut entry, &input.owner, &input.proof);
+
+            msg!(
+                "Whitelist entry set for {} ({} proof node(s))",
+                input.owner,
+                input.proof.len()
+            );
+            emit!(WhitelistEntrySet {
+                owner: input.owner,
+                proof_len: input.proof.len() as u32,
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Closes many whitelist entries in one authority-signed transaction,
+    /// returning every entry's rent to the authority.
+    ///
+    /// `remaining_accounts` is one entry account per delisted wallet. The owner
+    /// is read from each entry and the address is re-derived from it, so a caller
+    /// cannot close an arbitrary program-owned account. Duplicates are refused.
+    pub fn close_whitelist_entries_batch<'info>(
+        ctx: Context<'info, CloseWhitelistEntriesBatch<'info>>,
+    ) -> Result<()> {
+        let entries = ctx.remaining_accounts;
+        require!(!entries.is_empty(), ErrorCode::EmptyBatch);
+        require!(
+            entries.len() <= MAX_WHITELIST_BATCH,
+            ErrorCode::BatchTooLarge
+        );
+        require_keys_eq!(
+            ctx.accounts.config.authority,
+            ctx.accounts.authority.key(),
+            ErrorCode::Unauthorized
+        );
+
+        let mut seen = [Pubkey::default(); MAX_WHITELIST_BATCH];
+        let authority_info = ctx.accounts.authority.to_account_info();
+
+        for (index, entry_info) in entries.iter().enumerate() {
+            require!(entry_info.is_writable, ErrorCode::BatchAccountNotWritable);
+
+            let owner = {
+                let loader = AccountLoader::<WhitelistEntry>::try_from(entry_info)?;
+                let stored_owner = loader.load()?.owner;
+                stored_owner
+            };
+
+            let (expected_entry, _) =
+                Pubkey::find_program_address(&[b"whitelist", owner.as_ref()], &crate::ID);
+            require_keys_eq!(
+                entry_info.key(),
+                expected_entry,
+                ErrorCode::InvalidBatchAccount
+            );
+            require!(!seen[..index].contains(&owner), ErrorCode::DuplicateInBatch);
+            seen[index] = owner;
+
+            emit!(WhitelistEntryClosed { owner });
+            close_entry_to(entry_info, &authority_info)?;
+            msg!("Whitelist entry closed for {}", owner);
+        }
+
+        Ok(())
+    }
+
     /// Closes a delisted institution's entry and refunds its rent to the
     /// authority. `close = authority` in the context does the accounting; the
     /// handler only has to prove the caller may do it.
@@ -536,6 +708,20 @@ fn hook_extra_account_metas() -> Result<Vec<ExtraAccountMeta>> {
             false, // is_writable
         )?,
     ])
+}
+
+/// Closes a program-owned entry account and returns its lamports to `destination`.
+///
+/// Anchor's `close` constraint only works on accounts named in the instruction
+/// struct, so a batch over `remaining_accounts` has to do the same three steps
+/// itself: move the lamports, assign the account back to the system program, and
+/// resize the data to zero.
+fn close_entry_to(entry: &AccountInfo, destination: &AccountInfo) -> Result<()> {
+    destination.add_lamports(entry.lamports())?;
+    **entry.lamports.borrow_mut() = 0;
+    entry.assign(&anchor_lang::solana_program::system_program::ID);
+    entry.resize(0)?;
+    Ok(())
 }
 
 /// Writes `owner`'s path into its entry, clearing the unused tail so a shorter
@@ -761,6 +947,28 @@ pub struct SetWhitelistEntry<'info> {
 }
 
 #[derive(Accounts)]
+pub struct SetWhitelistEntriesBatch<'info> {
+    #[account(seeds = [b"config"], bump = config.bump)]
+    pub config: Account<'info, Config>,
+
+    /// Pays the rent for entries that do not exist yet.
+    #[account(mut)]
+    pub authority: Signer<'info>,
+
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct CloseWhitelistEntriesBatch<'info> {
+    #[account(seeds = [b"config"], bump = config.bump)]
+    pub config: Account<'info, Config>,
+
+    /// Receives the rent of every closed entry.
+    #[account(mut)]
+    pub authority: Signer<'info>,
+}
+
+#[derive(Accounts)]
 pub struct CloseWhitelistEntry<'info> {
     #[account(seeds = [b"config"], bump = config.bump)]
     pub config: Account<'info, Config>,
@@ -869,6 +1077,18 @@ pub enum ErrorCode {
     ProofNotInWhitelist,
     #[msg("A whitelist entry holds at most 20 proof nodes.")]
     ProofTooLong,
+    #[msg("A whitelist batch must carry at least one item.")]
+    EmptyBatch,
+    #[msg("A whitelist batch may carry at most 8 items.")]
+    BatchTooLarge,
+    #[msg("The same owner appears twice in one batch.")]
+    DuplicateInBatch,
+    #[msg("A whitelist batch has the wrong number of remaining accounts.")]
+    BatchAccountsMismatch,
+    #[msg("A batch account is not the canonical PDA for its owner.")]
+    InvalidBatchAccount,
+    #[msg("A batch account must be writable.")]
+    BatchAccountNotWritable,
 }
 
 // -----------------------------------------------------------------------

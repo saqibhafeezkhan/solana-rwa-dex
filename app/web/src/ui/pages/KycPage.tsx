@@ -32,10 +32,12 @@ import {
   kycRevokeBatch,
   kycSetAuthority,
   kycVerify,
+  transferHookCloseWhitelistEntriesBatch,
   transferHookCloseWhitelistEntry,
   transferHookInitialize,
   transferHookSetAuthority,
   transferHookSetPaused,
+  transferHookSetWhitelistEntriesBatch,
   transferHookSetWhitelistEntry,
   transferHookUpdateRoot,
 } from '@rwa-dex/sdk'
@@ -46,6 +48,61 @@ function hexToBytes(hex: string): Uint8Array {
   const out = new Uint8Array(clean.length / 2)
   for (let i = 0; i < out.length; i++) out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16)
   return out
+}
+
+interface WhitelistBatchEntry {
+  owner: PublicKey
+  proof: Uint8Array[]
+}
+
+/**
+ * One entry per line: `wallet` or `wallet, proofNode, proofNode…`.
+ * All-or-nothing, so one malformed wallet cannot silently narrow the batch.
+ */
+function parseWhitelistBatchEntries(text: string): WhitelistBatchEntry[] | null {
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+  if (lines.length === 0 || lines.length > 8) return null
+
+  const entries: WhitelistBatchEntry[] = []
+  const seen = new Set<string>()
+  for (const line of lines) {
+    const parts = line.split(/[,\s]+/).filter(Boolean)
+    if (parts.length === 0) return null
+    let owner: PublicKey
+    try {
+      owner = new PublicKey(parts[0])
+    } catch {
+      return null
+    }
+    if (seen.has(owner.toBase58())) return null
+    seen.add(owner.toBase58())
+
+    const proof: Uint8Array[] = []
+    for (const node of parts.slice(1)) {
+      const clean = node.replace(/^0x/, '').replace(/[^0-9a-fA-F]/g, '')
+      if (clean.length !== 64) return null
+      proof.push(hexToBytes(clean))
+    }
+    entries.push({ owner, proof })
+  }
+  return entries
+}
+
+function parseWalletList(text: string, max: number): PublicKey[] | null {
+  const values = text.split(/[,\s]+/).filter(Boolean)
+  if (values.length === 0 || values.length > max) return null
+  const keys: PublicKey[] = []
+  for (const value of values) {
+    try {
+      keys.push(new PublicKey(value))
+    } catch {
+      return null
+    }
+  }
+  return keys
 }
 
 export function KycPage() {
@@ -65,6 +122,10 @@ export function KycPage() {
   const [destWallet, setDestWallet] = useState('')
   const [entryWallet, setEntryWallet] = useState('')
   const [entryProofHex, setEntryProofHex] = useState('')
+
+  // Batch whitelist maintenance: one entry per line, then a batch delist list.
+  const [batchEntriesText, setBatchEntriesText] = useState('')
+  const [batchDelistText, setBatchDelistText] = useState('')
 
   // ---- Hooks escrow router ----
   const [fundLamports, setFundLamports] = useState('100000000')
@@ -143,6 +204,9 @@ export function KycPage() {
       return null
     }
   }, [entryProofHex])
+
+  const batchEntries = useMemo(() => parseWhitelistBatchEntries(batchEntriesText), [batchEntriesText])
+  const batchDelist = useMemo(() => parseWalletList(batchDelistText, 8), [batchDelistText])
 
   const institutionAta = (() => {
     try {
@@ -407,6 +471,55 @@ export function KycPage() {
                 disabled={!publicKey || !entryOwner}
               />
             </FormRow>
+            <hr className="divider" />
+            <FormRow>
+              <Field
+                label="Batch entries (one per line: wallet, proof nodes)"
+                hint="Max 8. Example: `WalletA, 0xabc…(64 hex), 0xdef…`; a single-member tree is just the wallet. Every path is checked against the live root before any entry is written."
+              >
+                <textarea
+                  className="text-input"
+                  rows={4}
+                  value={batchEntriesText}
+                  onChange={(e) => setBatchEntriesText(e.target.value)}
+                  placeholder={'WalletA, 0x…, 0x…\nWalletB'}
+                />
+              </Field>
+            </FormRow>
+            <FormRow>
+              <ActionButton
+                label={`Register batch${batchEntries ? ` (${batchEntries.length})` : ''}`}
+                variant="secondary"
+                onClick={() => {
+                  if (!publicKey || !batchEntries) return
+                  void send('Hook set whitelist entries batch', [
+                    transferHookSetWhitelistEntriesBatch(publicKey, batchEntries),
+                  ])
+                }}
+                disabled={!publicKey || !batchEntries}
+              />
+            </FormRow>
+            <FormRow>
+              <Field label="Batch delist wallets (comma/space-separated, max 8)">
+                <TextInput
+                  value={batchDelistText}
+                  onChange={(e) => setBatchDelistText(e.target.value)}
+                  placeholder="WalletA, WalletB, …"
+                />
+              </Field>
+              <ActionButton
+                label={`Close batch${batchDelist ? ` (${batchDelist.length})` : ''}`}
+                variant="danger"
+                onClick={() => {
+                  if (!publicKey || !batchDelist) return
+                  void send('Hook close whitelist entries batch', [
+                    transferHookCloseWhitelistEntriesBatch(publicKey, batchDelist),
+                  ])
+                }}
+                disabled={!publicKey || !batchDelist}
+              />
+            </FormRow>
+
             <p className="viz-note">
               Entries are the on-chain copy of the whitelist: publishing a new root leaves them where they are, and every
               entry whose path no longer folds to it stops verifying — so re-register each institution after a rotation.

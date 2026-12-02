@@ -28,6 +28,7 @@ const IX_INITIALIZE: [u8; 8] = [175, 175, 109, 31, 13, 152, 155, 237];
 const IX_INITIATE_SETTLEMENT: [u8; 8] = [21, 206, 83, 9, 54, 135, 177, 194];
 const IX_CANCEL_SETTLEMENT: [u8; 8] = [33, 241, 96, 62, 228, 178, 1, 120];
 const IX_CANCEL_SETTLEMENT_BATCH: [u8; 8] = [164, 244, 195, 4, 94, 243, 106, 231];
+const IX_SETTLE_BATCH: [u8; 8] = [22, 2, 21, 223, 225, 122, 163, 214];
 const IX_CLOSE_SETTLEMENT: [u8; 8] = [45, 247, 83, 183, 24, 102, 0, 68];
 const IX_SETTLE: [u8; 8] = [175, 42, 185, 87, 144, 131, 102, 212];
 const IX_SET_TRANSFER_AGENT: [u8; 8] = [35, 191, 232, 217, 214, 140, 220, 143];
@@ -72,6 +73,7 @@ const STATUS_CANCELLED: u8 = 2;
 /// after the single-item codes, so these numbers are stable).
 const ERR_EMPTY_BATCH: u32 = 6028;
 const ERR_DUPLICATE_IN_BATCH: u32 = 6030;
+const ERR_NOTHING_TO_SETTLE: u32 = 6034;
 
 /// The settlement program's own errors this suite asserts on, in `ErrorCode`'s
 /// order.
@@ -426,6 +428,37 @@ fn cancel_settlement_batch(w: &World, trade_ids: &[u64]) -> Instruction {
     }
 }
 
+/// One release per `(trade_id, signature, recovery_id)`, sharing the config,
+/// escrow authority and token program and carrying a five-account leg per trade.
+fn settle_batch(w: &World, items: &[(u64, [u8; 64], u8)]) -> Instruction {
+    let mut data = IX_SETTLE_BATCH.to_vec();
+    data.extend_from_slice(&(items.len() as u32).to_le_bytes());
+    for (_, signature, recovery_id) in items {
+        data.extend_from_slice(signature);
+        data.push(*recovery_id);
+        data.push(0); // no hook accounts in the plain-SPL fixture
+    }
+
+    let mut accounts = vec![
+        AccountMeta::new_readonly(config_pda(), false),
+        AccountMeta::new_readonly(escrow_authority_pda(), false),
+        AccountMeta::new_readonly(w.token_program, false),
+    ];
+    for (trade_id, _, _) in items {
+        accounts.push(AccountMeta::new(vault_pda(*trade_id), false));
+        accounts.push(AccountMeta::new(escrow_pda(*trade_id), false));
+        accounts.push(AccountMeta::new_readonly(w.mint, false));
+        accounts.push(AccountMeta::new(w.residual, false));
+        accounts.push(AccountMeta::new_readonly(PROGRAM_ID, false)); // no mint agent
+    }
+
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts,
+        data,
+    }
+}
+
 fn close_settlement(w: &World, trade_id: u64) -> Instruction {
     Instruction {
         program_id: PROGRAM_ID,
@@ -627,17 +660,18 @@ fn a_batch_cancels_pending_trades_and_is_idempotent() {
     refunded.sort();
     assert_eq!(
         refunded,
-        vec![
-            (1, w.mint, 300, w.custody),
-            (2, w.mint, 200, w.custody),
-        ]
+        vec![(1, w.mint, 300, w.custody), (2, w.mint, 200, w.custody),]
     );
 
     // A second sweep finds nothing pending and succeeds: that is what makes a
     // retried compliance run safe.
     let again = cancel_settlement_batch(&w, &[1, 2]);
     send(&mut w.svm, &w.payer, &[again]);
-    assert_eq!(token_balance(&w.svm, w.custody), 1_000, "nothing moved twice");
+    assert_eq!(
+        token_balance(&w.svm, w.custody),
+        1_000,
+        "nothing moved twice"
+    );
 
     // A duplicate id is a caller bug, and is refused before anything runs.
     let duplicate = cancel_settlement_batch(&w, &[1, 1]);
@@ -647,9 +681,76 @@ fn a_batch_cancels_pending_trades_and_is_idempotent() {
     );
 
     let empty = cancel_settlement_batch(&w, &[]);
+    assert_eq!(send_error(&mut w.svm, &w.payer, &[empty]), ERR_EMPTY_BATCH);
+}
+
+/// The release counterpart to the compliance batch: every trade keeps its own
+/// Transfer Agent signature, non-pending items are skipped, and a sweep that
+/// releases nothing fails instead of succeeding as a no-op.
+#[test]
+fn settle_batch_releases_each_trade_with_its_own_signature() {
+    let mut w = plain_world();
+    let (signing, agent) = agent_key(7);
+    let set_agent = set_transfer_agent(&w, agent);
+    send(&mut w.svm, &w.payer, &[set_agent]);
+
+    let settlement_slot = w.svm.get_sysvar::<Clock>().slot + 100;
+    for (trade_id, amount) in [(1u64, 300u64), (2, 200)] {
+        let initiate = initiate_settlement(&w, trade_id, settlement_slot, amount);
+        send(&mut w.svm, &w.payer, &[initiate]);
+    }
+    let mut clock = w.svm.get_sysvar::<Clock>();
+    clock.slot = settlement_slot;
+    w.svm.set_sysvar(&clock);
+
+    let (signature_one, recovery_one) =
+        release_signature(&signing, 1, w.payer.pubkey(), w.mint, 300);
+    let (signature_two, recovery_two) =
+        release_signature(&signing, 2, w.payer.pubkey(), w.mint, 200);
+    let batch = settle_batch(
+        &w,
+        &[
+            (1, signature_one, recovery_one),
+            (2, signature_two, recovery_two),
+        ],
+    );
+    let logs = send_capture(&mut w.svm, &w.payer, &[batch]);
+
+    assert_eq!(token_balance(&w.svm, w.residual), 500, "both takers paid");
+    for trade_id in [1, 2] {
+        assert_eq!(
+            data_of(&w.svm, vault_pda(trade_id))[VAULT_STATUS],
+            1,
+            "trade {trade_id} is settled"
+        );
+        assert_eq!(token_balance(&w.svm, escrow_pda(trade_id)), 0);
+    }
+    assert_eq!(events::events_named(&logs, "TradeSettled").len(), 2);
+
+    // Every item was terminal, so the release batch fails loudly rather than
+    // reporting a successful no-op.
+    let all_skipped = settle_batch(
+        &w,
+        &[
+            (1, signature_one, recovery_one),
+            (2, signature_two, recovery_two),
+        ],
+    );
     assert_eq!(
-        send_error(&mut w.svm, &w.payer, &[empty]),
-        ERR_EMPTY_BATCH
+        send_error(&mut w.svm, &w.payer, &[all_skipped]),
+        ERR_NOTHING_TO_SETTLE
+    );
+
+    let duplicate = settle_batch(
+        &w,
+        &[
+            (1, signature_one, recovery_one),
+            (1, signature_one, recovery_one),
+        ],
+    );
+    assert_eq!(
+        send_error(&mut w.svm, &w.payer, &[duplicate]),
+        ERR_DUPLICATE_IN_BATCH
     );
 }
 
@@ -1015,10 +1116,7 @@ fn the_expiry_window_is_configurable_and_bounded() {
     let outsider = Keypair::new();
     w.svm.airdrop(&outsider.pubkey(), LAMPORTS).unwrap();
     let ix = set_expiry_window_ix(outsider.pubkey(), 5_000);
-    assert_eq!(
-        send_error(&mut w.svm, &outsider, &[ix]),
-        ERR_UNAUTHORIZED
-    );
+    assert_eq!(send_error(&mut w.svm, &outsider, &[ix]), ERR_UNAUTHORIZED);
 }
 
 #[test]
@@ -1043,13 +1141,8 @@ fn the_agent_policy_makes_an_omitted_override_fail_closed() {
 
     // Default policy: the override is optional, so omitting it falls back to the
     // global key - which is exactly the silent behaviour this policy removes.
-    let (signature, recovery_id) = release_signature(
-        &mint_signing,
-        trade_id,
-        w.payer.pubkey(),
-        w.mint,
-        1_000,
-    );
+    let (signature, recovery_id) =
+        release_signature(&mint_signing, trade_id, w.payer.pubkey(), w.mint, 1_000);
     let omitted = settle(&w, trade_id, signature, recovery_id, None);
     assert_eq!(
         send_error(&mut w.svm, &w.payer, &[omitted]),

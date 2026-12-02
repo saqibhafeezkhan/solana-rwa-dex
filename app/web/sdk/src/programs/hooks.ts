@@ -10,14 +10,17 @@ import type { PublicKey } from '@solana/web3.js'
 import {
   hooksAfterSwap,
   hooksFundHookAuthority,
+  transferHookCloseWhitelistEntriesBatch,
   transferHookCloseWhitelistEntry,
   transferHookInitExtraAccountMetaList,
   transferHookInitialize,
   transferHookSetAuthority,
   transferHookSetPaused,
+  transferHookSetWhitelistEntriesBatch,
   transferHookSetWhitelistEntry,
   transferHookUpdateRoot,
   type HooksAfterSwapArgs,
+  type TransferHookWhitelistEntryInput,
 } from '../core/instructions-rails'
 import { hookAuthority, transferHookConfig, transferHookWhitelistEntry } from '../core/pdas'
 import { accountsFor } from '../accounts'
@@ -61,8 +64,19 @@ export function createHooksModule(ctx: SdkContext) {
       tx?: TxOptions,
     ) => sendBuilt(ctx, transferHookSetWhitelistEntry(authority, owner, proof), tx),
 
+    /** Registers or refreshes up to eight entries, all against the live root. */
+    setWhitelistEntriesBatch: (
+      authority: PublicKey,
+      entries: TransferHookWhitelistEntryInput[],
+      tx?: TxOptions,
+    ) => sendBuilt(ctx, transferHookSetWhitelistEntriesBatch(authority, entries), tx),
+
     closeWhitelistEntry: (authority: PublicKey, owner: PublicKey, tx?: TxOptions) =>
       sendBuilt(ctx, transferHookCloseWhitelistEntry(authority, owner), tx),
+
+    /** Closes up to eight entries in one transaction, refunding all their rent. */
+    closeWhitelistEntriesBatch: (authority: PublicKey, owners: PublicKey[], tx?: TxOptions) =>
+      sendBuilt(ctx, transferHookCloseWhitelistEntriesBatch(authority, owners), tx),
 
     setPaused: (authority: PublicKey, paused: boolean, tx?: TxOptions) =>
       sendBuilt(ctx, transferHookSetPaused(authority, paused), tx),
@@ -80,7 +94,9 @@ export function createHooksModule(ctx: SdkContext) {
       initialize: transferHookInitialize,
       updateRoot: transferHookUpdateRoot,
       setWhitelistEntry: transferHookSetWhitelistEntry,
+      setWhitelistEntriesBatch: transferHookSetWhitelistEntriesBatch,
       closeWhitelistEntry: transferHookCloseWhitelistEntry,
+      closeWhitelistEntriesBatch: transferHookCloseWhitelistEntriesBatch,
       setPaused: transferHookSetPaused,
       setAuthority: transferHookSetAuthority,
       initExtraAccountMetaList: transferHookInitExtraAccountMetaList,

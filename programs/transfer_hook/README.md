@@ -30,7 +30,9 @@ Each institution's proof lives in its own `WhitelistEntry` PDA (`[b"whitelist", 
     - [5. `initialize_extra_account_meta_list`](#5-initialize_extra_account_meta_list)
     - [6. `set_whitelist_entry`](#6-set_whitelist_entry)
     - [7. `close_whitelist_entry`](#7-close_whitelist_entry)
-    - [8. `execute`](#8-execute)
+    - [8. `set_whitelist_entries_batch`](#8-set_whitelist_entries_batch)
+    - [9. `close_whitelist_entries_batch`](#9-close_whitelist_entries_batch)
+    - [10. `execute`](#10-execute)
   - [Client Usage Guide](#client-usage-guide)
     - [Prerequisites \& Dependencies](#prerequisites--dependencies)
     - [Step 1: Initialize Hook Config](#step-1-initialize-hook-config)
@@ -335,7 +337,56 @@ pub fn close_whitelist_entry(ctx: Context<CloseWhitelistEntry>) -> Result<()>
 
 ---
 
-### 8. `execute`
+### 8. `set_whitelist_entries_batch`
+
+Creates or refreshes up to **8** entries in one authority-signed transaction.
+Every proof is folded against the live root **before any entry is written**, so a
+stale path cannot leave a half-applied whitelist behind.
+
+```rust
+pub fn set_whitelist_entries_batch<'info>(
+    ctx: Context<'info, SetWhitelistEntriesBatch<'info>>,
+    entries: Vec<WhitelistEntryInput>,
+) -> Result<()>
+```
+
+**Parameters:**
+- `entries`: 1 to `MAX_WHITELIST_BATCH` (8) inputs of
+  `{ owner: Pubkey, proof: Vec<[u8; 32]> }`. Duplicate owners are refused
+  (`DuplicateInBatch`), and each proof is bounded by `MAX_PROOF_DEPTH` (20).
+
+**Accounts:** `config`, `authority` (signer, pays missing accounts' rent), and
+`system_program`, then **two remaining accounts per entry, in item order** — the
+`owner` wallet (seed/leaf only) and the `[b"whitelist", owner]` entry (mut).
+Missing entry accounts are created with a system CPI; existing ones are
+refreshed in place. The account list must be exactly `2 × entries.len()`
+(`BatchAccountsMismatch`).
+
+Each entry emits `WhitelistEntrySet { owner, proof_len }`.
+
+---
+
+### 9. `close_whitelist_entries_batch`
+
+Closes up to **8** entries in one authority-signed transaction and refunds all
+their rent to the authority.
+
+```rust
+pub fn close_whitelist_entries_batch<'info>(
+    ctx: Context<'info, CloseWhitelistEntriesBatch<'info>>,
+) -> Result<()>
+```
+
+**Parameters:** none — `remaining_accounts` is one entry account per delisted
+wallet (1 to 8). The handler reads the owner from each entry, re-derives
+`[b"whitelist", owner]`, refuses duplicates (`DuplicateInBatch`) and closes the
+account manually so a batch of manual closes stays within one transaction. Each
+entry emits `WhitelistEntryClosed { owner }`.
+
+---
+
+### 10. `execute`
+
 The core validation hook. Automatically called by Token-2022 upon every `transfer_checked` instruction.
 
 ```rust
@@ -349,7 +400,7 @@ The only argument is the amount: Token-2022 writes the hook's data itself, as th
 
 **Checks, in order:** the whitelist is not paused (`WhitelistPaused`), a root has been published (`WhitelistNotInitialized`), each entry is the one for the wallet it is proving for (`InvalidWhitelistEntry` — `owner` inside the entry must equal the token account's owner, so a direct caller cannot pair an entry with someone else's wallet), then each owner's leaf is folded with the path stored in *its own* entry and compared with `config.merkle_root` — the source first (`SourceNotWhitelisted`), then the destination (`DestinationNotWhitelisted`). Both owners are read from the token accounts (`source_token.owner` is constrained to the `owner` signer), so neither can be supplied by the caller.
 
-**Tests.** `cargo test -p transfer_hook` calls the program entrypoint with the real tag and hand-built `AccountInfo`s (19 tests): the tag against its own hash, the extra-account metas resolving to each side's entry PDA and the config, a transfer with both sides approved, a source that is not whitelisted even though the destination is, a destination that is not whitelisted even though the source is, an entry paired with the wrong wallet, an uninitialized root, a paused whitelist, a proof built the old un-prefixed way, a tree with a duplicated node, the old Anchor tag no longer dispatching, the zero-root rule, pausing, authority rotation, the write-time proof gate (`set_whitelist_entry` accepted, refused for a path the root does not accept, refused for a path past `MAX_PROOF_DEPTH`, refused for a non-authority, refused with no published root), and the mint check on `initialize_extra_account_meta_list`. The full path — entries resolved by Token-2022 from a real `transfer_checked`, the fold inside `execute`, and the token movement — is covered by `tests/ts/rwa-dex.ts` and by the localnet bootstrap's RWA self-check.
+**Tests.** `cargo test -p transfer_hook` calls the program entrypoint with the real tag and hand-built `AccountInfo`s (19 tests): the tag against its own hash, the extra-account metas resolving to each side's entry PDA and the config, a transfer with both sides approved, a source that is not whitelisted even though the destination is, a destination that is not whitelisted even though the source is, an entry paired with the wrong wallet, an uninitialized root, a paused whitelist, a proof built the old un-prefixed way, a tree with a duplicated node, the old Anchor tag no longer dispatching, the zero-root rule, pausing, authority rotation, the write-time proof gate (`set_whitelist_entry` accepted, refused for a path the root does not accept, refused for a path past `MAX_PROOF_DEPTH`, refused for a non-authority, refused with no published root), and the LiteSVM batch lifecycle (`batch_registers_and_closes_whitelist_entries`: two entries created and refreshed in one call, a duplicate owner refused, then both closed with their rent returned), and the mint check on `initialize_extra_account_meta_list`. The full path — entries resolved by Token-2022 from a real `transfer_checked`, the fold inside `execute`, and the token movement — is covered by `tests/ts/rwa-dex.ts` and by the localnet bootstrap's RWA self-check.
 
 **Parameters:**
 - `_amount`: `u64` – Transfer amount (passed by Token-2022 standard).
@@ -745,8 +796,8 @@ that has since been overwritten.
 | `PausedSet` | `set_paused` | `paused`, `authority` |
 | `AuthorityUpdated` | `set_authority` | `previous`, `current` |
 | `ExtraAccountMetaListInitialized` | `initialize_extra_account_meta_list` | `mint` |
-| `WhitelistEntrySet` | `set_whitelist_entry` | `owner`, `proof_len` |
-| `WhitelistEntryClosed` | `close_whitelist_entry` | `owner` |
+| `WhitelistEntrySet` | `set_whitelist_entry`, `set_whitelist_entries_batch` | `owner`, `proof_len` |
+| `WhitelistEntryClosed` | `close_whitelist_entry`, `close_whitelist_entries_batch` | `owner` |
 | `TransferApproved` | `execute` | `source_owner`, `destination_owner`, `amount` |
 
 `TransferApproved` is emitted on the hot path — every transfer that passes the
@@ -770,12 +821,18 @@ u64).
 | `6009` | `0x1779` | `InvalidWhitelistEntry` | This entry does not belong to the wallet it is proving for. |
 | `6010` | `0x177A` | `ProofNotInWhitelist` | This Merkle path does not match the published whitelist root. |
 | `6011` | `0x177B` | `ProofTooLong` | A whitelist entry holds at most 20 proof nodes. |
+| `6012` | `0x177C` | `EmptyBatch` | A whitelist batch must carry at least one entry. |
+| `6013` | `0x177D` | `BatchTooLarge` | A whitelist batch may carry at most 8 entries. |
+| `6014` | `0x177E` | `DuplicateInBatch` | The same wallet appears twice in one batch. |
+| `6015` | `0x177F` | `BatchAccountsMismatch` | A whitelist set batch needs exactly two remaining accounts per entry. |
+| `6016` | `0x1780` | `InvalidBatchAccount` | A batch account is not the canonical PDA for its entry or owner. |
+| `6017` | `0x1781` | `BatchAccountNotWritable` | A batch entry account was passed read-only. |
 
 ---
 
 ## Known Gaps & Hardening
 
-1. **A rotation is only half a write.** `update_root` replaces the whole whitelist atomically and revokes every entry whose path no longer folds to the new root — which is the desired failure direction (delisting is instant and cannot be forgotten), but it means re-granting access is `update_root` **plus** one `set_whitelist_entry` per member. For a large whitelist that is a keeper job, and there is no batch instruction yet — the analogous `settlement::cancel_settlement_batch` has shipped, but `set_whitelist_entry` is still one entry per transaction. Announce rotations, because until the entries are refreshed the affected institutions simply cannot transfer.
+1. **A rotation is only half a write.** `update_root` replaces the whole whitelist atomically and revokes every entry whose path no longer folds to the new root — which is the desired failure direction (delisting is instant and cannot be forgotten), but it means re-granting access is `update_root` **plus** one `set_whitelist_entry` per member. `set_whitelist_entries_batch` and `close_whitelist_entries_batch` fold eight entries into one transaction, so only a whitelist larger than eight still needs chunking. Announce rotations, because until the entries are refreshed the affected institutions simply cannot transfer.
 
 2. **Entries are the on-chain footprint.** One 681-byte account per institution (~0.0048 SOL of rent-exempt deposit, refunded by `close_whitelist_entry`). Storing the path is what makes the proofs reachable at all; the alternative — trusting an entry's existence as proof of membership — would drop the root check, and with it the single-commitment audit story.
 
