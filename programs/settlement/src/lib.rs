@@ -147,6 +147,19 @@ pub const MAX_EXPIRY_WINDOW_SLOTS: u64 = 2_160_000; // ~10 days
 /// work, and still turns an eight-trade compliance exit into one transaction.
 pub const MAX_SETTLEMENT_BATCH: usize = 8;
 
+/// One leg of `settle_batch`: the Transfer Agent's signature for that vault and
+/// the number of transfer-hook accounts appended after the leg's fixed accounts.
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Debug)]
+pub struct SettleBatchItem {
+    /// Compact secp256k1 signature (`r || s`) over this vault's own preimage.
+    pub signature: [u8; 64],
+    /// The recovery id (0 or 1 in practice).
+    pub recovery_id: u8,
+    /// How many remaining accounts after the leg's five fixed accounts belong to
+    /// this leg's transfer (the mint's whitelist entries, hook program, config).
+    pub hook_account_count: u8,
+}
+
 /// secp256k1 curve order / 2, big-endian. `settle` rejects `s > n/2` so a
 /// signature has exactly one valid form (no `(s, n-s)` twin), which matters if
 /// signatures are kept as compliance/audit artifacts.
@@ -800,6 +813,232 @@ pub mod settlement {
         });
 
         msg!("Trade ID {} settled successfully.", trade_id);
+        Ok(())
+    }
+
+    /// Releases many `Pending` T+N escrows in one transaction, each against its
+    /// own Transfer Agent signature.
+    ///
+    /// This is the release counterpart to `cancel_settlement_batch`, but unlike
+    /// a refund sweep the authorization itself is per item: the agent signs each
+    /// vault's `keccak256(trade_id || taker || mint || amount)` preimage, so the
+    /// batch is handed a signature and recovery id per vault in `items`.
+    ///
+    /// `remaining_accounts` is laid out as **five fixed accounts per item** —
+    /// vault, escrow token account, mint, taker token account, and the optional
+    /// `[b"agent", mint]` override (the settlement program ID is the `None`
+    /// sentinel) — followed by that item's `hook_account_count` transfer-hook
+    /// accounts. The shared config, escrow authority and token program are the
+    /// instruction's own accounts.
+    ///
+    /// Non-`Pending` vaults are skipped, so a keeper list can be retried. A batch
+    /// that skips **every** item fails with `NothingToSettle`: a release the agent
+    /// thinks it authorized must not silently do nothing. Duplicate trade ids are
+    /// rejected as a caller bug.
+    pub fn settle_batch<'info>(
+        ctx: Context<'info, SettleBatch<'info>>,
+        items: Vec<SettleBatchItem>,
+    ) -> Result<()> {
+        require!(!items.is_empty(), ErrorCode::EmptyBatch);
+        require!(
+            items.len() <= MAX_SETTLEMENT_BATCH,
+            ErrorCode::BatchTooLarge
+        );
+
+        let clock = Clock::get()?;
+        let config = &ctx.accounts.settlement_config;
+        let escrow_bump = [ctx.bumps.escrow_authority];
+        let signer_seeds: &[&[&[u8]]] = &[&[b"escrow_authority", &escrow_bump]];
+
+        let mut cursor = 0usize;
+        let mut settled: u32 = 0;
+        let mut skipped: u32 = 0;
+        let mut seen = [0u64; MAX_SETTLEMENT_BATCH];
+
+        for (index, item) in items.iter().enumerate() {
+            let fixed_end = cursor
+                .checked_add(5)
+                .ok_or_else(|| error!(ErrorCode::BatchAccountsMismatch))?;
+            require!(
+                ctx.remaining_accounts.len() >= fixed_end,
+                ErrorCode::BatchAccountsMismatch
+            );
+
+            let vault_info = &ctx.remaining_accounts[cursor];
+            let vault_token_info = &ctx.remaining_accounts[cursor + 1];
+            let token_mint_info = &ctx.remaining_accounts[cursor + 2];
+            let taker_token_info = &ctx.remaining_accounts[cursor + 3];
+            let mint_agent_info = &ctx.remaining_accounts[cursor + 4];
+
+            let hooks_end = fixed_end
+                .checked_add(usize::from(item.hook_account_count))
+                .ok_or_else(|| error!(ErrorCode::BatchAccountsMismatch))?;
+            require!(
+                ctx.remaining_accounts.len() >= hooks_end,
+                ErrorCode::BatchAccountsMismatch
+            );
+            let hook_accounts = &ctx.remaining_accounts[fixed_end..hooks_end];
+            cursor = hooks_end;
+
+            require!(vault_info.is_writable, ErrorCode::BatchAccountNotWritable);
+            let mut vault = Account::<SettlementVault>::try_from(vault_info)?;
+
+            // The vault address is derived from its own stored id, so a vault
+            // paired with another trade's slot is refused before any release.
+            let expected_vault = Pubkey::find_program_address(
+                &[b"settlement", &vault.trade_id.to_le_bytes()],
+                &crate::ID,
+            )
+            .0;
+            require_keys_eq!(
+                vault_info.key(),
+                expected_vault,
+                ErrorCode::InvalidBatchAccount
+            );
+            require!(
+                !seen[..index].contains(&vault.trade_id),
+                ErrorCode::DuplicateInBatch
+            );
+            seen[index] = vault.trade_id;
+
+            if vault.status != SettlementStatus::Pending {
+                skipped += 1;
+                continue;
+            }
+
+            require!(clock.slot < vault.expiry_slot, ErrorCode::SettlementExpired);
+            require!(
+                clock.slot >= vault.settlement_slot,
+                ErrorCode::SettlementPeriodNotOver
+            );
+
+            require_keys_eq!(
+                token_mint_info.key(),
+                vault.token_mint,
+                ErrorCode::MintMismatch
+            );
+            require_keys_eq!(
+                *token_mint_info.owner,
+                ctx.accounts.token_program.key(),
+                ErrorCode::MintMismatch
+            );
+            let token_mint = InterfaceAccount::<Mint>::try_from(token_mint_info)?;
+
+            let expected_escrow = Pubkey::find_program_address(
+                &[b"escrow", &vault.trade_id.to_le_bytes()],
+                &crate::ID,
+            )
+            .0;
+            require_keys_eq!(
+                vault_token_info.key(),
+                expected_escrow,
+                ErrorCode::InvalidVaultTokenAccount
+            );
+            require!(
+                vault_token_info.is_writable && taker_token_info.is_writable,
+                ErrorCode::BatchAccountNotWritable
+            );
+
+            require_keys_eq!(
+                *vault_token_info.owner,
+                ctx.accounts.token_program.key(),
+                ErrorCode::MintMismatch
+            );
+            let vault_token = InterfaceAccount::<TokenAccount>::try_from(vault_token_info)?;
+            require_keys_eq!(vault_token.mint, vault.token_mint, ErrorCode::MintMismatch);
+            require_keys_eq!(
+                vault_token.owner,
+                ctx.accounts.escrow_authority.key(),
+                ErrorCode::InvalidVaultTokenAccount
+            );
+
+            require_keys_eq!(
+                *taker_token_info.owner,
+                ctx.accounts.token_program.key(),
+                ErrorCode::MintMismatch
+            );
+            let taker_token = InterfaceAccount::<TokenAccount>::try_from(taker_token_info)?;
+            require_keys_eq!(taker_token.mint, vault.token_mint, ErrorCode::MintMismatch);
+            require_keys_eq!(
+                taker_token.owner,
+                vault.taker,
+                ErrorCode::InvalidTakerTokenAccount
+            );
+
+            // A per-mint override wins over the config key. The sentinel is the
+            // settlement program id, exactly as in the single-item path.
+            let mint_agent = if mint_agent_info.key() == crate::ID {
+                None
+            } else {
+                Some(Account::<MintAgentKey>::try_from(mint_agent_info)?)
+            };
+            require!(
+                config.per_mint_agents_required == 0 || mint_agent.is_some(),
+                ErrorCode::MintAgentRequired
+            );
+            let expected_agent_key = match &mint_agent {
+                Some(agent) => {
+                    let (canonical, _) = Pubkey::find_program_address(
+                        &[b"agent", vault.token_mint.as_ref()],
+                        &crate::ID,
+                    );
+                    require_keys_eq!(agent.key(), canonical, ErrorCode::InvalidMintAgent);
+                    agent.transfer_agent_secp256k1
+                }
+                None => config.transfer_agent_secp256k1,
+            };
+
+            require!(is_low_s(&item.signature), ErrorCode::HighSignatureS);
+            let trade_id = vault.trade_id;
+            let amount = vault.amount;
+            let mut message = Vec::new();
+            message.extend_from_slice(&trade_id.to_le_bytes());
+            message.extend_from_slice(vault.taker.as_ref());
+            message.extend_from_slice(vault.token_mint.as_ref());
+            message.extend_from_slice(&amount.to_le_bytes());
+            let message_hash = hash(&message).to_bytes();
+            let recovered_pubkey =
+                secp256k1_recover(&message_hash, item.recovery_id, &item.signature)
+                    .map_err(|_| error!(ErrorCode::SignatureVerificationFailed))?;
+            require!(
+                recovered_pubkey.0 == expected_agent_key,
+                ErrorCode::UnauthorizedTransferAgent
+            );
+
+            transfer_checked_with_hook(
+                &ctx.accounts.token_program.key(),
+                vault_token_info,
+                token_mint_info,
+                taker_token_info,
+                &ctx.accounts.escrow_authority.to_account_info(),
+                token_mint.decimals,
+                amount,
+                hook_accounts,
+                signer_seeds,
+            )?;
+
+            vault.status = SettlementStatus::Settled;
+            vault.exit(&crate::ID)?;
+            emit!(TradeSettled {
+                trade_id,
+                taker: vault.taker,
+                token_mint: vault.token_mint,
+                amount,
+            });
+            settled += 1;
+        }
+
+        require!(
+            cursor == ctx.remaining_accounts.len(),
+            ErrorCode::BatchAccountsMismatch
+        );
+        require!(settled > 0, ErrorCode::NothingToSettle);
+
+        msg!(
+            "Settlement batch released {} trade(s), skipped {} not pending",
+            settled,
+            skipped
+        );
         Ok(())
     }
 
@@ -1664,6 +1903,22 @@ pub struct Settle<'info> {
 }
 
 #[derive(Accounts)]
+pub struct SettleBatch<'info> {
+    #[account(
+        seeds = [b"config"],
+        bump = settlement_config.bump
+    )]
+    pub settlement_config: Account<'info, SettlementConfig>,
+
+    /// The fixed owner of every escrow; signs each release inside the program.
+    /// CHECK: derived by seed and pinned by the `seeds` constraint.
+    #[account(seeds = [b"escrow_authority"], bump)]
+    pub escrow_authority: UncheckedAccount<'info>,
+
+    pub token_program: Interface<'info, TokenInterface>,
+}
+
+#[derive(Accounts)]
 pub struct CancelSettlement<'info> {
     #[account(
         mut,
@@ -2010,6 +2265,8 @@ pub enum ErrorCode {
     BatchAccountsMismatch,
     #[msg("A batch account must be writable")]
     BatchAccountNotWritable,
+    #[msg("Nothing to settle: every item in the batch was already terminal")]
+    NothingToSettle,
 }
 
 #[cfg(test)]

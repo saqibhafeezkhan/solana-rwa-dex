@@ -12,10 +12,12 @@ coverage all live in [`features.md`](features.md) and the per-program READMEs.
 The numbering is historical — ids were assigned when the list was first drafted
 — so **a gap in the sequence means that item shipped**, not that it was dropped.
 
-In short: the implemented items — the compliance batches, the settlement deadline
-and refund path, per-mint agents, rent reclamation, the fixed escrow authority,
-the low-s normalization, the order book and typed events — have been removed from
-this list. Their instructions, guards and error codes are documented in
+In short: the implemented items — the compliance, settlement-release and
+whitelist batches, the settlement deadline and refund path, per-mint agents,
+settlement rent reclamation (`close_settlement`), the fixed escrow authority, the
+low-s normalization, the order book and typed events — have been removed from
+this list. Their
+instructions, guards and error codes are documented in
 [`features.md`](features.md) (§3.3 and §3.5 for the clearinghouse and KYC,
 §3.11 for the book, §5.5 for events) and in the per-program READMEs.
 
@@ -50,12 +52,11 @@ this list. Their instructions, guards and error codes are documented in
 
 | # | Proposal | Program(s) | Value | Effort | Risk |
 | :-- | :--- | :--- | :--- | :--- | :--- |
-| P1 | `settle_batch` — release many T+N escrows per transaction | `settlement` | High | Med | Med |
 | P9 | Transferable LP positions (Token-2022 position tokens) | all AMMs | Med | High | Med |
 | P10 | `swap_exact_out` on all engines | AMMs | Med | Med | Med |
 | P11 | Protocol fee switch (treasury cut) | AMMs | Med | Low | Low |
 | P12 | Maverick keeper bounty for `move_bins` | `maverick` | Med | Low | Low |
-| P13 | `close_position` / rent reclamation | AMMs | Low | Low | Low |
+| P13 | `close_position` — AMM position rent reclamation | AMMs | Low | Low | Low |
 | P14 | On-chain swap router (`swap_split`) | new program | Med | High | High |
 | P15 | Two-step authority handshake + timelock | all | Med | Med | Low |
 
@@ -63,71 +64,13 @@ this list. Their instructions, guards and error codes are documented in
 
 ## 1. Batching
 
-Two of the three keeper-driven batches have shipped: compliance exits
-(`settlement::cancel_settlement_batch`, up to 8 trades) and KYC administration
-(`issue_kyc_batch` / `revoke_kyc_batch`, up to 20 attestations). Both are
-**skip-and-report** and both are documented in [`features.md`](features.md) —
-they are the working template for what follows, not a proposal.
-
-What remains is the release path, which is the one batch where the
-authorization itself, not just the account plumbing, has to be batched.
-
-### P1 — `settlement::settle_batch`
-
-**Mechanism.** One instruction that releases many `Pending` vaults, iterating the
-vaults passed as remaining accounts. Each vault keeps its own gates: slot passed
-**and** a valid Transfer Agent signature over its own
-`keccak256(trade_id ‖ taker ‖ mint ‖ amount)` preimage. Nothing is shared except
-the config and the token program — the mint and the payout account can differ per
-trade, so unlike the cancellation batch a release batch cannot assume one asset.
-
-**Signature scheme.** Two options:
-
-- **(a) Per-vault signatures.** Each vault carries its own `(signature,
-  recovery_id)` — 65 bytes per item in the instruction data, so 8 items is 520
-  bytes and 16 is just over 1 KB. Instruction data shares the 1 232-byte
-  transaction packet with signatures and account keys, so beyond ~12 items the
-  batch stops fitting at all. No new trust assumptions, no new preimage, and the
-  Transfer Agent's existing signing backend is unchanged. Cost: one
-  `secp256k1_recover` per vault, the dominant CU term (~25k, so ~8 releases
-  inside a 200k budget).
-- **(b) One signature over a batch Merkle root.** The agent signs a root over the
-  batch; the instruction verifies a Merkle path per vault. Cheaper per vault
-  (~1 Keccak fold vs. a recover) and mirrors the whitelist design already in the
-  codebase, but it is a genuinely new signing convention the agent must adopt,
-  and the preimage (and therefore the agent's audit trail) changes.
-
-**Recommendation:** ship (a) first. It is a pure loop over the existing `settle`
-body and introduces no new cryptographic surface. Add (b) only if keeper CU
-costs prove to be the bottleneck.
-
-**Semantics.** Mirror the shipped compliance batch: skip vaults whose status is
-not `Pending` rather than reverting, refuse a duplicate id in one call
-(`DuplicateInBatch` precedent), and cap the list with a `MAX_…_BATCH` constant.
-The one deliberate difference: a release moves value to a third party, so a
-batch that skips **every** item should fail loudly (`NothingToSettle`) instead of
-succeeding as a no-op — the shipped cancel batch reports counts and returns
-`Ok`, which is right for a sweep but wrong for a release the agent thinks it
-authorized. The per-item signature is what makes that distinction cheap: a
-signature that was never used is a clear caller error.
-
-**Constraints.** ~4 accounts and ~25k CU per vault, so the ceiling is
-**compute, not accounts: ~8 releases per instruction** inside a 200k budget
-(~12 if the caller requests more). Expose a `max_batch` constant and let keepers
-chunk; do not accept an unbounded number, and do not accept a batch whose data or
-account list cannot fit.
-
-**Security.** The batch must not weaken any per-vault check: the slot gate, the
-recovery comparison, the low-s requirement, the expiry check, and the
-taker-ownership check on the payout account all still apply per item. The main
-new risk is **account duplication** — the same vault supplied twice would attempt
-a double release; the loop must reject duplicates explicitly (a settled vault's
-status flips to `Settled`, so the second visit would skip, but relying on that is
-fragile against reentrancy ordering and hides the caller bug). The second risk is
-**signature reuse across items**: put the vault index inside the iteration, not
-the signature, or a batch could be reordered to release a different trade with
-the same signature — the per-trade preimage already prevents that, and the batch
-must not weaken it by signing anything batch-wide under option (a).
+The keeper-driven batches have shipped: compliance exits
+(`settlement::cancel_settlement_batch`, up to 8 trades), KYC administration
+(`issue_kyc_batch` / `revoke_kyc_batch`, up to 20 attestations), settlement
+release (`settlement::settle_batch`, up to 8 per-vault signatures) and whitelist
+maintenance (`set_whitelist_entries_batch` / `close_whitelist_entries_batch`, up
+to 8 entries). All are documented in [`features.md`](features.md); they are the
+template for the smaller distribution batch below, not proposals themselves.
 
 ### `kyc_gate::set_authority` needs no batching
 
@@ -182,6 +125,15 @@ next step is a keeper instruction that cranks **several pools** in one
 transaction (remaining accounts grouped per pool). Feasible; bounded by the
 per-pool oracle/wiring accounts each pool drags in.
 
+### Order book: matching and crossing
+
+The shipped book fills one resting order per instruction. It has no price-time
+queue, no crossing of a taker's order against several makers, and no sweep of
+the book. P14's router splits a swap across pools; it does not match orders. A
+batch `fill_orders` or an on-chain matching pass that consumes a taker's limit
+price across the book would close this gap, bounded by the same account and
+compute ceilings as the other batches.
+
 ---
 
 ## 3. Execution-engine additions
@@ -210,11 +162,16 @@ fees (or a `MaverickConfig` treasury) would make keeper behaviour reliable. Must
 be paid only on a successful, value-neutral move, and must not come out of other
 LPs' fee growth.
 
-### P13 — Rent reclamation
+### P13 — AMM position rent reclamation
 
 `close_position` for `clmm`/`dlmm`/`maverick` positions and spent tick/bin
 accounts would return rent to LPs who fully exit. Small but concrete, and it
-removes the "dust position holds rent hostage" annoyance.
+removes the "dust position holds rent hostage" annoyance. Rent reclamation for
+terminal settlement vaults (`settlement::close_settlement`), expired orders
+(`order_book::close_expired_order`) and whitelist entries
+(`transfer_hook::close_whitelist_entry`) has already shipped; this proposal is
+only about the AMM position and tick/bin accounts, which still stay alive after
+their last liquidity leaves.
 
 ### CLMM: price limits and flip staleness
 
@@ -254,19 +211,40 @@ gap this closes.
 
 ## 6. If I were sequencing this
 
-1. **P1 `settle_batch`** — the highest-value keeper primitive left, and the
-   shipped compliance batches already settled the account layout and
-   skip-and-report semantics; only the signature batching and the release
-   semantics are new.
-2. **Small keeper work** — TWAMM multi-pool cranks, `transfer_hook` atomic
+1. **Small keeper work** — TWAMM multi-pool cranks, `transfer_hook` atomic
    publish, `rwa_mint::mint_to_batch`. Low effort, each removes a recurring
    operator step.
-3. **P15 governance handshake** — operational safety before more authority-bearing
+2. **P15 governance handshake** — operational safety before more authority-bearing
    instructions are added.
-4. **P10, P11, P12, P13** — as asset classes and volumes justify them; the fee
-   switch is a business decision before it is an engineering one.
-5. Everything else as the product demands it.
+3. **P10, P11, P12, P13, per-mint whitelist config, order-book matching** — as
+   asset classes and volumes justify them; the fee switch is a business
+   decision before it is an engineering one.
+4. Everything else as the product demands it.
 
 **Deferred on purpose:** on-chain routing (P14) and transferable LP positions
 (P9) are both good ideas whose cost lands before their value; a client-side
 router and a documented position model get further per unit of risk.
+
+---
+
+## 7. Further gaps found in the repository
+
+These limitations are documented in [`features.md`](features.md) or the program
+READMEs but are not yet written up as numbered proposals. They are recorded
+here so this list does not imply the rest of the protocol is complete.
+
+- **`transfer_hook` has one whitelist config per deployment, not per mint.**
+  `Config` is the single `[b"config"]` PDA, so every mint pointing at the same
+  hook deployment shares one Merkle root, one pause flag and one authority;
+  pausing one mint's compliance gate pauses them all. A per-mint config, or at
+  least a documented deployment-per-tree model, is missing.
+- **`hooks` uses one global hook authority.** The custody ATA and the signer for
+  the settlement CPI are the single `[b"hook_authority"]` PDA, so every
+  settlement-routed pool shares one custody account per mint. Per-pool
+  authority/custody namespacing is missing.
+- **KYC is opt-in per pool.** `initialize_pool` accepts an optional
+  `kyc_config`; a pool created without one runs ungated. A protocol-level
+  default-deny or required-rail policy is missing.
+- **There is no on-chain pool registry.** The console's pool rail is sample
+  data because there is no account to enumerate pools or mints from; an indexer
+  or registry program is missing.

@@ -20,10 +20,12 @@ playbook says so instead of inventing a workaround.
 | 6 | [06-fund-share-classes-lifecycle.md](06-fund-share-classes-lifecycle.md) | Two share classes plus the full fund lifecycle runbook | RWA, KYC, DLMM, Settlement, Enterprise, Audit |
 | 7 | [07-per-mint-transfer-agents.md](07-per-mint-transfer-agents.md) | Two instruments cleared by two different Transfer Agents on one clearinghouse | RWA, KYC, DLMM, Settlement, Audit |
 | 8 | [08-oracle-breaker-runbook.md](08-oracle-breaker-runbook.md) | Risk desk: arming the deviation breaker, tripping it and restoring the pool | DLMM, CLMM, Maverick, KYC |
+| 9 | [09-batch-keeper-operations.md](09-batch-keeper-operations.md) | Operations desk: releasing a T+N cohort and rotating the whitelist in batches | Settlement, KYC |
 
-Files 1–6 are asset-class walkthroughs; 7 and 8 are **operational runbooks** for
-surfaces that apply across assets — per-mint settlement keys, and the oracle
-circuit breaker. They assume the mint and whitelist steps from [01](01-tokenized-fund-nav.md)
+Files 1–6 are asset-class walkthroughs; 7–9 are **operational runbooks** for
+surfaces that apply across assets — per-mint settlement keys, the oracle circuit
+breaker, and batch keeper operations for settlement releases and whitelist
+maintenance. They assume the mint and whitelist steps from [01](01-tokenized-fund-nav.md)
 rather than repeating them.
 
 Read [01](01-tokenized-fund-nav.md) first. It is the reference walkthrough: the

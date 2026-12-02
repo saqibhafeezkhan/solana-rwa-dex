@@ -21,7 +21,7 @@ Real-world assets do not settle at the swap: an institution that buys a tokenize
 | Caller | Instruction | Path |
 | :--- | :--- | :--- |
 | `hooks` | `initiate_settlement` | The only CPI into this program: the AMM/book routes output into the hook's custody ATA, and the hook escrows it here with the hook authority PDA signing. For an order-book fill the recorded `taker` (the release beneficiary) is the maker, so the Transfer Agent's signature binds to the party that placed the resting order |
-| anyone | `settle` | Permissionless; the Transfer Agent's recovered signature is the authorization |
+| anyone | `settle`, `settle_batch` | Permissionless; the Transfer Agent's recovered signature is the authorization (one per vault in a batch) |
 | anyone | `refund_expired` | Permissionless crank after the 216 000-slot deadline; the destination is pinned to `refund_source`, or to the recorded `taker` on a settlement-routed trade (S-1) |
 | config authority | `cancel_settlement`, `cancel_settlement_batch`, `close_settlement`, `set_transfer_agent`, `set_mint_agent` / `clear_mint_agent`, `set_authority` | Compliance exit (single or in bulk), rent reclamation, agent-key and authority rotation |
 
@@ -292,6 +292,48 @@ A compliance exit in bulk: cancels and refunds up to **8** pending trades of one
 * **Semantics**: a vault that is not `Pending` is **skipped**, not refused, so a retried sweep is idempotent; a duplicate id is refused before anything runs (`DuplicateInBatch`), as is an empty list (`EmptyBatch`); more than 8 ids is refused (`BatchTooLarge`); a missing per-trade account is refused (`BatchAccountsMismatch`). The pool path has no batch: this is authority-only.
 * **Effect**: each refunded vault is marked `Cancelled` and emits its own `SettlementCancelled`.
 * **Compute**: two PDA derivations, one transfer and one event per item — which is why the ceiling is 8, not the ~16 the account limit would allow.
+
+### 5c. `settle_batch`
+
+```rust
+pub fn settle_batch<'info>(
+    ctx: Context<'info, SettleBatch<'info>>,
+    items: Vec<SettleBatchItem>,
+) -> Result<()>
+```
+
+Releases up to **8** vaults in one permissionless transaction. Unlike the cancel
+batch, one batch may mix mints and payouts — every per-vault gate still runs per
+item.
+
+* **Parameters**: `items: Vec<SettleBatchItem>` — 1 to `MAX_SETTLEMENT_BATCH` (8)
+  legs. Each leg is `{ signature: [u8; 64], recovery_id: u8,
+  hook_account_count: u8 }`; the vault id itself is read from the vault account,
+  so a signature cannot be replayed against another trade.
+* **Accounts**: `settlement_config`, `escrow_authority`, `token_program`, then
+  **five fixed remaining accounts per leg, in item order** — `settlement_vault`
+  (mut), `vault_token_account` (mut), `token_mint`, `taker_token_account` (mut)
+  and `mint_agent` (the settlement program ID is the `None` sentinel) — followed
+  by that leg's `hook_account_count` transfer-hook accounts.
+* **Checks, per item**: the vault is the canonical `[b"settlement", trade_id]`
+  PDA derived from its own stored id (`InvalidBatchAccount`); a duplicate id in
+  one call is refused (`DuplicateInBatch`); the escrow is the trade's canonical
+  `[b"escrow", trade_id]` owned by the escrow authority (`InvalidVaultTokenAccount`);
+  the mint and both token accounts agree, and the payout is owned by the vault's
+  recorded `taker` (`MintMismatch` / `InvalidTakerTokenAccount`); a required
+  per-mint agent is present (`MintAgentRequired`) and any supplied override is
+  the canonical `[b"agent", mint]` PDA (`InvalidMintAgent`); the release window
+  is open (`SettlementPeriodNotOver` / `SettlementExpired`); the signature is
+  low-s (`HighSignatureS`) and recovers the expected agent key
+  (`UnauthorizedTransferAgent`).
+* **Semantics**: a non-`Pending` vault is **skipped**, so a retried batch is
+  idempotent, but a batch that skips **every** item fails with
+  `NothingToSettle` — a release that moved nothing should not report success.
+  Empty, oversized, duplicate, under-supplied or non-writable account lists fail
+  before any transfer (`EmptyBatch`, `BatchTooLarge`, `DuplicateInBatch`,
+  `BatchAccountsMismatch`, `BatchAccountNotWritable`).
+* **Effect**: each released vault is marked `Settled` and emits its own
+  `TradeSettled`; the closing log line reports released and skipped counts.
 
 ### 6. `refund_expired`
 
@@ -712,7 +754,8 @@ and to `hooks::SwapRouted`.
 | `DuplicateInBatch` (6030) | `The same trade id appears twice in one batch` | A duplicated id — a caller bug, refused before any transfer. |
 | `InvalidBatchAccount` (6031) | `A batch account is not the canonical PDA for its trade id` | A vault passed against the wrong id, or a non-canonical vault account. |
 | `BatchAccountsMismatch` (6032) | `A settlement batch needs three remaining accounts per trade, then its hook accounts` | Fewer than `3 × trade_ids.len()` remaining accounts. |
-| `BatchAccountNotWritable` (6033) | `A batch account must be writable` | A vault, escrow or refund account passed read-only. |
+| `BatchAccountNotWritable` (6033) | `A batch account must be writable` | A vault, escrow, refund or release account passed read-only. |
+| `NothingToSettle` (6034) | `No vault in this batch is pending; nothing was released` | `settle_batch` skipped every item because each vault is already terminal. |
 
 ---
 
@@ -727,7 +770,7 @@ The TS integration tests in `tests/ts/rwa-dex.ts` (run by `anchor test` against 
 
 All four pass. Both sides of every transfer have to be whitelisted members for this to work, so the suite publishes a whitelist that contains the institutions **and** the fixed `[b"escrow_authority"]` PDA, then registers an entry for each — the same `update_root` + one `set_whitelist_entry` per member sequence an operator would run. Because the escrow owner is fixed, one entry covers every trade.
 
-The settlement crate's unit tests cover the low-s predicate (boundary, high twin, maximum), the account-size constants and the expiry arithmetic. The TS suite exercises `initiate_settlement`, `settle` and `cancel_settlement`; `refund_expired` has no TS test because that suite cannot warp 216 000 slots — its end-to-end coverage lives in `tests/e2e/tests/order_book.rs` instead, which writes `Clock.slot` directly to the vault's `expiry_slot` and asserts both the refusal of the custody account and the refund to the recorded taker. `cancel_settlement` and `close_settlement` are covered end to end there too (`cancel_settlement_of_a_routed_trade_pays_the_maker_not_the_custody_account`, `close_settlement_refuses_pending_sweeps_a_donation_and_returns_the_rent`) and, on the standalone flow, in the dedicated `tests/e2e/tests/settlement.rs` suite, which also pins the fee-bearing close (T-1), the per-mint Transfer Agent override (`set_mint_agent` / `clear_mint_agent`) and the batch sweep (`a_batch_cancels_pending_trades_and_is_idempotent`: two pending trades refunded in one transaction, one event each, a re-run that skips both and a duplicate id that is refused). Between the two suites **every instruction this program exposes** now has an executed end-to-end case: `initialize`, `initiate_settlement`, `settle`, `cancel_settlement`, `cancel_settlement_batch`, `close_settlement`, `set_transfer_agent`, `set_mint_agent` and `clear_mint_agent` in `settlement.rs`; `refund_expired` and `set_hooks_authority` in `order_book.rs` (the latter as part of wiring the routed rail).
+The settlement crate's unit tests cover the low-s predicate (boundary, high twin, maximum), the account-size constants and the expiry arithmetic. The TS suite exercises `initiate_settlement`, `settle` and `cancel_settlement`; `refund_expired` has no TS test because that suite cannot warp 216 000 slots — its end-to-end coverage lives in `tests/e2e/tests/order_book.rs` instead, which writes `Clock.slot` directly to the vault's `expiry_slot` and asserts both the refusal of the custody account and the refund to the recorded taker. `cancel_settlement` and `close_settlement` are covered end to end there too (`cancel_settlement_of_a_routed_trade_pays_the_maker_not_the_custody_account`, `close_settlement_refuses_pending_sweeps_a_donation_and_returns_the_rent`) and, on the standalone flow, in the dedicated `tests/e2e/tests/settlement.rs` suite, which also pins the fee-bearing close (T-1), the per-mint Transfer Agent override (`set_mint_agent` / `clear_mint_agent`), the cancel batch (`a_batch_cancels_pending_trades_and_is_idempotent`: two pending trades refunded in one transaction, one event each, a re-run that skips both and a duplicate id that is refused) and the release batch (`settle_batch_releases_each_trade_with_its_own_signature`: two vaults released with distinct signatures, one `TradeSettled` each, and an all-skipped re-run refused with `NothingToSettle`). Between the two suites **every instruction this program exposes** now has an executed end-to-end case: `initialize`, `initiate_settlement`, `settle`, `settle_batch`, `cancel_settlement`, `cancel_settlement_batch`, `close_settlement`, `set_transfer_agent`, `set_mint_agent` and `clear_mint_agent` in `settlement.rs`; `refund_expired` and `set_hooks_authority` in `order_book.rs` (the latter as part of wiring the routed rail).
 
 Before the fix these cases failed at the first transfer: `initiate_settlement` and `settle` moved tokens with the legacy `Transfer` CPI, which Token-2022 refuses for any account of a hook-bearing mint (`MintRequiredForTransfer`, 0x1f). Moving an RWA mint requires `transfer_checked`, the `token_mint` account (added to `settle` / `cancel_settlement` — an ABI change) and the mint's hook accounts appended to the transfer. The seeder (`bun run bootstrap:localnet`) covers the same three instructions through the web client against a plain SPL mint.
 

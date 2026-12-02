@@ -52,6 +52,7 @@ import {
   settlementSetMintAgent,
   settlementSetTransferAgent,
   settlementSettle,
+  settlementSettleBatch,
 } from '@rwa-dex/sdk'
 import { ensureAtaInstruction } from '@rwa-dex/sdk'
 
@@ -72,6 +73,43 @@ function pk(value: string): PublicKey | null {
   } catch {
     return null
   }
+}
+
+interface BatchReleaseDraft {
+  tradeId: bigint
+  signature: Uint8Array
+  recoveryId: number
+}
+
+/**
+ * One release per line: `tradeId, signatureR‖S(128 hex), recoveryId`.
+ * All-or-nothing on purpose — a typo in one line must not silently release a
+ * different subset of the agent's authorizations.
+ */
+function parseBatchReleaseLines(text: string): BatchReleaseDraft[] | null {
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+  if (lines.length === 0 || lines.length > 8) return null
+
+  const drafts: BatchReleaseDraft[] = []
+  const seen = new Set<string>()
+  for (const line of lines) {
+    const parts = line.split(/[,\s]+/).filter(Boolean)
+    if (parts.length !== 3) return null
+    const [id, signatureHex, recoveryText] = parts
+    if (!/^\d+$/.test(id) || seen.has(id)) return null
+    seen.add(id)
+    const clean = signatureHex.replace(/^0x/, '').replace(/[^0-9a-fA-F]/g, '')
+    if (clean.length !== 128) return null
+    const recoveryId = Number(recoveryText)
+    if (!Number.isInteger(recoveryId) || recoveryId < 0 || recoveryId > 3) return null
+    const signature = new Uint8Array(64)
+    for (let i = 0; i < 64; i++) signature[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16)
+    drafts.push({ tradeId: BigInt(id), signature, recoveryId })
+  }
+  return drafts
 }
 
 export function SettlementPage() {
@@ -107,6 +145,10 @@ export function SettlementPage() {
   const [batchTokenProgram, setBatchTokenProgram] = useState<'spl' | 't22'>('spl')
   const [batchIds, setBatchIds] = useState('')
   const [batchRefundAccounts, setBatchRefundAccounts] = useState('')
+
+  // Batch release: one `tradeId, signature, recoveryId` line per vault. The
+  // signatures are the agent's per-trade authorizations; nothing is shared.
+  const [batchReleaseLines, setBatchReleaseLines] = useState('')
 
   // `settlementInitialize` is restricted on chain to the program's upgrade
   // authority; read it so the button is only offered to the key that can use
@@ -387,6 +429,7 @@ export function SettlementPage() {
     batchIdList.every((id) => /^\d+$/.test(id)) &&
     (batchRefundList.length === 0 || batchRefundList.length === batchIdList.length)
   const canCancelBatch = canManageConfig && batchMintKey !== null && batchIdsValid
+  const batchReleaseDrafts = parseBatchReleaseLines(batchReleaseLines)
 
   return (
     <>
@@ -1106,6 +1149,98 @@ export function SettlementPage() {
         <p className="viz-note">
           The program re-checks the mint, trade id and refund destination of every item against its vault, so a
           destination the vault did not record is refused rather than diverted.
+        </p>
+      </Panel>
+
+      <Panel
+        title="Batch release"
+        subtitle="Release up to eight pending escrows in one transaction. Each line is that vault's own Transfer Agent signature; non-pending ids are skipped, but a batch where every id was skipped fails rather than succeeding as a no-op."
+      >
+        <FormRow>
+          <Field
+            label="Releases (one per line: trade id, signature r‖s, recovery id)"
+            hint="Example: 42, 0xabc…(128 hex), 0. One line per trade; max 8."
+          >
+            <textarea
+              className="text-input"
+              rows={5}
+              value={batchReleaseLines}
+              onChange={(e) => setBatchReleaseLines(e.target.value)}
+              placeholder={'42, 0x…, 0\n43, 0x…, 1'}
+            />
+          </Field>
+        </FormRow>
+        <ActionButton
+          label={`Release batch${batchReleaseDrafts ? ` (${batchReleaseDrafts.length})` : ''}`}
+          onClick={() => {
+            if (!publicKey || !batchReleaseDrafts) return
+            void (async () => {
+              type BatchLeg = {
+                tradeId: bigint
+                tokenMint: PublicKey
+                takerTokenAccount: PublicKey
+                signature: Uint8Array
+                recoveryId: number
+                mintAgent: PublicKey | null
+                hookAccounts: ReturnType<typeof hookTransferAccounts>
+              }
+              const groups = new Map<string, { programId: PublicKey; legs: BatchLeg[]; pre: Awaited<ReturnType<typeof ensureAtaInstruction>>[] }>()
+
+              for (const draft of batchReleaseDrafts) {
+                const key = await loadSettlementVault(connection, settlementVault(draft.tradeId))
+                const mintInfo = await connection.getAccountInfo(key.tokenMint)
+                const programId =
+                  mintInfo && mintInfo.owner.equals(TOKEN_2022_PROGRAM_ID)
+                    ? TOKEN_2022_PROGRAM_ID
+                    : TOKEN_PROGRAM_ID
+                const groupKey = programId.toBase58()
+                const group = groups.get(groupKey) ?? { programId, legs: [], pre: [] }
+
+                const takerAta = ata(key.taker, key.tokenMint, programId)
+                group.pre.push(
+                  await ensureAtaInstruction(connection, key.taker, key.tokenMint, publicKey, programId),
+                )
+
+                let mintAgent: PublicKey | null = null
+                try {
+                  const agentAddress = settlementMintAgent(key.tokenMint)
+                  const agent = await loadMintAgent(connection, agentAddress)
+                  if (agent) mintAgent = agentAddress
+                } catch {
+                  // No override installed; the config's global key is used.
+                }
+
+                group.legs.push({
+                  tradeId: draft.tradeId,
+                  tokenMint: key.tokenMint,
+                  takerTokenAccount: takerAta,
+                  signature: draft.signature,
+                  recoveryId: draft.recoveryId,
+                  mintAgent,
+                  hookAccounts: programId.equals(TOKEN_2022_PROGRAM_ID)
+                    ? hookTransferAccounts(key.tokenMint, settlementEscrowAuthority(), key.taker)
+                    : [],
+                })
+                groups.set(groupKey, group)
+              }
+
+              for (const group of groups.values()) {
+                const sent = await send('Settlement settle batch', [
+                  ...group.pre.filter((ix): ix is NonNullable<typeof ix> => !!ix),
+                  settlementSettleBatch({ legs: group.legs, tokenProgramId: group.programId }),
+                ])
+                if (!sent) return
+              }
+              void vault.refresh()
+              void queue.refresh()
+            })()
+          }}
+          disabled={!publicKey || !batchReleaseDrafts}
+        />
+        <p className="viz-note">
+          The signature is bound to the vault's recorded trade id, taker, mint and amount, so one leg's signature
+          cannot be replayed for another. Per-mint agent accounts are resolved from the mint; if the config requires
+          them, every leg must have one.
         </p>
       </Panel>
     </>

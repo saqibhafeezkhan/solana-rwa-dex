@@ -221,6 +221,72 @@ export async function settlementSettle(
   })
 }
 
+export interface SettlementSettleBatchLeg {
+  tradeId: bigint
+  tokenMint: PublicKey
+  /** The recorded taker's token account for `tokenMint`. */
+  takerTokenAccount: PublicKey
+  /** 64 bytes, `r || s`, over this vault's own preimage. */
+  signature: Uint8Array
+  recoveryId: number
+  /** The mint's `[b"agent", mint]` override, or null for the config key. */
+  mintAgent?: PublicKey | null
+  /** This leg's transfer-hook accounts, when its mint is hook-gated. */
+  hookAccounts?: AccountKey[]
+}
+
+export interface SettlementSettleBatchArgs {
+  /** Up to 8 vaults, all released in one transaction. */
+  legs: SettlementSettleBatchLeg[]
+  /** One token program for the whole batch (all legs share it on chain). */
+  tokenProgramId: PublicKey
+}
+
+/**
+ * Releases up to eight pending escrows in one transaction. Each leg keeps its
+ * own signature, mint, taker account and optional per-mint agent; non-pending
+ * vaults are skipped on chain, and a batch where every leg was skipped fails
+ * instead of succeeding as a no-op.
+ */
+export async function settlementSettleBatch(args: SettlementSettleBatchArgs) {
+  if (args.legs.length === 0) throw new Error('a settlement batch needs at least one vault')
+  if (args.legs.length > 8) throw new Error('a settlement batch carries at most 8 vaults')
+  for (const leg of args.legs) {
+    if (leg.signature.length !== 64) {
+      throw new Error('each settlement signature is 64 bytes (r || s)')
+    }
+  }
+
+  const keys: AccountKey[] = [
+    { pubkey: settlementConfig(), isSigner: false, isWritable: false },
+    { pubkey: settlementEscrowAuthority(), isSigner: false, isWritable: false },
+    { pubkey: args.tokenProgramId, isSigner: false, isWritable: false },
+  ]
+  for (const leg of args.legs) {
+    keys.push(
+      { pubkey: settlementVault(leg.tradeId), isSigner: false, isWritable: true },
+      { pubkey: settlementEscrowToken(leg.tradeId), isSigner: false, isWritable: true },
+      { pubkey: leg.tokenMint, isSigner: false, isWritable: false },
+      { pubkey: leg.takerTokenAccount, isSigner: false, isWritable: true },
+      {
+        pubkey: leg.mintAgent ?? SETTLEMENT_PROGRAM_ID,
+        isSigner: false,
+        isWritable: false,
+      },
+      ...(leg.hookAccounts ?? []),
+    )
+  }
+
+  return instruction(SETTLEMENT_PROGRAM_ID, 'settle_batch', keys, (w) => {
+    w.u32(args.legs.length)
+    for (const leg of args.legs) {
+      w.raw(leg.signature)
+      w.u8(leg.recoveryId)
+      w.u8(leg.hookAccounts?.length ?? 0)
+    }
+  })
+}
+
 export interface SettlementCancelArgs {
   tradeId: bigint
   tokenMint: PublicKey
@@ -730,6 +796,63 @@ export async function transferHookSetWhitelistEntry(
   return instruction(TRANSFER_HOOK_PROGRAM_ID, 'set_whitelist_entry', keys, (w) =>
     w.proofArray(proof),
   )
+}
+
+export interface TransferHookWhitelistEntryInput {
+  owner: PublicKey
+  /** Merkle path for the live root; empty for a single-member tree. */
+  proof: Uint8Array[]
+}
+
+/**
+ * Registers or refreshes up to eight institutions in one transaction. The
+ * program checks every proof against the live root before writing any entry, so
+ * a stale path rejects the whole batch.
+ */
+export async function transferHookSetWhitelistEntriesBatch(
+  authority: PublicKey,
+  entries: TransferHookWhitelistEntryInput[],
+) {
+  if (entries.length === 0) throw new Error('a whitelist batch needs at least one entry')
+  if (entries.length > 8) throw new Error('a whitelist batch carries at most 8 entries')
+
+  const keys: AccountKey[] = [
+    { pubkey: transferHookConfig(), isSigner: false, isWritable: false },
+    { pubkey: authority, isSigner: true, isWritable: true },
+    { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+  ]
+  for (const entry of entries) {
+    keys.push(
+      { pubkey: entry.owner, isSigner: false, isWritable: false },
+      { pubkey: transferHookWhitelistEntry(entry.owner), isSigner: false, isWritable: true },
+    )
+  }
+
+  return instruction(TRANSFER_HOOK_PROGRAM_ID, 'set_whitelist_entries_batch', keys, (w) => {
+    w.u32(entries.length)
+    for (const entry of entries) {
+      w.raw(entry.owner.toBytes())
+      w.proofArray(entry.proof)
+    }
+  })
+}
+
+/** Closes up to eight entries in one transaction, refunding all their rent. */
+export async function transferHookCloseWhitelistEntriesBatch(
+  authority: PublicKey,
+  owners: PublicKey[],
+) {
+  if (owners.length === 0) throw new Error('a whitelist batch needs at least one entry')
+  if (owners.length > 8) throw new Error('a whitelist batch carries at most 8 entries')
+
+  const keys: AccountKey[] = [
+    { pubkey: transferHookConfig(), isSigner: false, isWritable: false },
+    { pubkey: authority, isSigner: true, isWritable: true },
+  ]
+  for (const owner of owners) {
+    keys.push({ pubkey: transferHookWhitelistEntry(owner), isSigner: false, isWritable: true })
+  }
+  return instruction(TRANSFER_HOOK_PROGRAM_ID, 'close_whitelist_entries_batch', keys, () => {})
 }
 
 /** Delists an institution: closes its entry and refunds the rent to the authority. */

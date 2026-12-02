@@ -230,7 +230,9 @@ that this closed).
 | `set_authority` | `(new_authority: Pubkey)` | Authority only; default pubkey rejected. |
 | `initialize_extra_account_meta_list` | `()` | Registers the two `WhitelistEntry` PDAs (derived from the token accounts' owners) and the `Config` PDA as extra accounts for a mint; requires the mint to point at this hook. |
 | `set_whitelist_entry` | `(proof: Vec<[u8; 32]>)` | Authority only; creates or refreshes one institution's entry (`init_if_needed`). The path must fold to the live root (`ProofNotInWhitelist`), at most 20 nodes (`ProofTooLong`). |
+| `set_whitelist_entries_batch` | `(entries: Vec<{ owner, proof }>)` | Authority only; registers/refreshes up to 8 entries in one call. Every path is checked against the live root before any entry is written. |
 | `close_whitelist_entry` | `()` | Authority only; delists an institution and refunds the entry's rent. |
+| `close_whitelist_entries_batch` | `()` | Authority only; closes up to 8 entries named in `remaining_accounts`, refunding all their rent. |
 | `execute` | `(_amount)` | The SPL hook entrypoint, invoked by Token-2022. Data is the amount and nothing else. |
 
 **Mechanisms & guards**
@@ -266,8 +268,12 @@ that this closed).
 - **Rotation semantics.** A new root leaves every entry in place and revokes every
   one whose path no longer folds to it: revocation is immediate and cannot be
   forgotten, and re-granting is `update_root` followed by one
-  `set_whitelist_entry` per member. `set_whitelist_entry` is an upsert for exactly
-  this reason.
+  `set_whitelist_entry` per member (or one `set_whitelist_entries_batch` for up
+  to eight). Both set instructions are upserts for exactly this reason.
+- **Batch guards.** A batch is all-or-nothing on the proof gate: one stale path
+  rejects the instruction before any entry is written. Duplicate owners are
+  refused, missing entry accounts are created and paid for by the authority, and
+  the account/write set is capped at `MAX_WHITELIST_BATCH = 8`.
 - **Zero-root rule.** `update_root` refuses the all-zero root because it doubles
   as "no whitelist yet"; use `set_paused` to take transfers out of service.
 
@@ -287,7 +293,7 @@ resolving to each side's entry PDA and the config, dual-approval,
 source-only failure, destination-only failure, entry bound to the wrong wallet,
 uninitialized root, paused, un-prefixed proof rejection, duplicate-node tree, tag
 dispatch, zero root, pause, rotation, the write-time gate on
-`set_whitelist_entry`, and the mint check).
+`set_whitelist_entry`, and the mint check), plus the LiteSVM batch test (`tests/e2e/tests/transfer_hook.rs`) for batch create/refresh, duplicate refusal and batch close.
 
 **Closed gap — the proofs could not reach `execute`.** Token-2022 builds the
 hook's instruction data itself in
@@ -429,6 +435,7 @@ signature.
 | `set_transfer_agent` | `(agent_secp256k1_pubkey: [u8; 64])` | Authority only; uncompressed key; zero key rejected. |
 | `initiate_settlement` | `(trade_id, settlement_slot, amount)` | Creates the vault and moves `amount` into escrow. |
 | `settle` | `(signature: [u8; 64], recovery_id: u8)` | Permissionless; no signer required. |
+| `settle_batch` | `(items: Vec<{ signature, recovery_id, hook_account_count }>)` | Releases up to 8 vaults in one transaction, each with its own agent signature. Non-pending vaults are skipped; an all-skipped batch fails with `NothingToSettle`. |
 | `cancel_settlement` | `()` | Config authority or initiating pool; refunds only to `refund_source`. |
 | `cancel_settlement_batch` | `(trade_ids: Vec<u64>)` | Config authority only; cancels up to 8 pending trades of one mint; non-pending trades skipped. |
 | `refund_expired` | `()` | Permissionless after `expiry_slot`; refunds only to `refund_source`, marks `Expired`. |
@@ -440,6 +447,13 @@ signature.
 | `set_agent_policy` | `(per_mint_required: bool)` | Authority only; when on, `settle` must be handed the mint's `[b"agent", mint]` override or it fails closed (`MintAgentRequired`). |
 
 `initiate_settlement`, `settle`, `cancel_settlement` and `refund_expired` take the mint's **transfer-hook accounts** in `remaining_accounts`, and `settle` / `cancel_settlement` take a `token_mint` account (the vault's own mint) — see the Token-2022 note below. `settle` additionally takes the optional `[b"agent", mint]` account (the program ID is the `None` sentinel).
+
+`settle_batch` lays its `remaining_accounts` out as **five fixed accounts per
+item, in the same order as `items`** — vault, escrow token account, mint, taker
+token account, and the optional `[b"agent", mint]` override (the program ID is
+the `None` sentinel) — followed by that item's `hook_account_count` transfer-hook
+accounts. Unlike the cancel batch, one release batch may mix mints and payouts;
+every per-vault gate still runs per item.
 
 `cancel_settlement_batch` lays its `remaining_accounts` out as **three accounts
 per trade id, in the same order** — vault, escrow token account, refund token
@@ -1172,7 +1186,7 @@ It encodes Anchor instructions directly (**no generated IDL client**).
 | **Maverick** | Bin kinds, permissionless `move_bins` keeper, swap, remove along the derived move chain, migration mode simulator. |
 | **TWAMM** | LP shares, long-term orders (create / crank / cancel / withdraw), derived order walks, execution analytics, pool-wired escrows. |
 | **Orders** | Resting limit orders: place ask/bid with a scaled price and expiry, list a book's orders, fill partially or fully (with a slippage bound and a caller-chosen settlement `trade_id`), cancel for a refund, pause/resume or rotate the book authority, and permissionlessly close expired orders. |
-| **Settlement** | Clearinghouse config (authority rotation, expiry window, per-mint agent policy), global agent key and per-mint overrides, escrow inspector and cluster-wide escrow list, initiate / settle (secp256k1) / cancel / `cancel_settlement_batch` (up to 8) / `refund_expired` / `close_settlement`. |
+| **Settlement** | Clearinghouse config (authority rotation, expiry window, per-mint agent policy), global agent key and per-mint overrides, escrow inspector and cluster-wide escrow list, initiate / settle (secp256k1) / settle batch (up to 8 per-vault signatures) / cancel / `cancel_settlement_batch` (up to 8) / `refund_expired` / `close_settlement`. |
 | **RWA** | Create Token-2022 RWA mints, mint inspector, mint, transfer with both whitelist entries registered, fee updates, hook-meta registration. |
 | **KYC & Whitelist** | Soulbound issue / revoke (single or batch, up to 20) / verify / rotate, Merkle root governance, proof builder that fills the entry form with a derived path, hook pause/rotation, hook-authority funding. |
 | **Enterprise** | Role-based access, direct vs multisig execution, the persisted proposal queue, counterparty address book and imported whitelist. |
@@ -1306,7 +1320,7 @@ and L-1…L-8, plus positive findings; findings are fixed or explicitly accepted
 | Tooling | Shared TS package | ⏳ placeholder |
 | Testing | E2E for all 11 programs | ✅ |
 | Observability | Typed Anchor events across all 11 programs | ✅ |
-| Ops | Batch compliance: `cancel_settlement_batch`, `issue_kyc_batch` / `revoke_kyc_batch` | ✅ |
+| Ops | Batches: `cancel_settlement_batch`, `settle_batch`, `issue_kyc_batch` / `revoke_kyc_batch`, whitelist set/close batches | ✅ |
 
 ---
 
@@ -1407,10 +1421,10 @@ a feature:
 - Production monitoring, observability, and multi-asset risk limits.
 
 For a concrete, costed set of on-chain additions that address what remains
-(`settle_batch`, exact-output swaps, transferable LP positions, a protocol fee
-switch, governance hardening), see
+(exact-output swaps, transferable LP positions, a protocol fee switch, per-mint
+whitelist config, order-book matching, governance hardening), see
 [`proposed-features.md`](proposed-features.md) — it carries only open proposals.
 The additions that have since shipped (deadline + `refund_expired`, per-mint agent
 keys, rent reclamation, the fixed escrow authority, typed events, the order book
-and the `cancel_settlement_batch` / `issue_kyc_batch` / `revoke_kyc_batch`
-compliance batches) are documented above and in the per-program READMEs.
+and the `cancel_settlement_batch` / `settle_batch` / `issue_kyc_batch` /
+`revoke_kyc_batch` / whitelist set/close batches) are documented above and in the per-program READMEs.
