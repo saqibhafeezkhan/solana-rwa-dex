@@ -44,7 +44,7 @@ Like the CLMM/DLMM/Maverick pools, a TWAMM pool fixes its **wiring policy** at `
 | **Oracle** | `oracle_state` | Every instruction that settles virtual flow (`create_long_term_order`, `execute_virtual_orders`, `cancel_order`) CPIs `oracle::check_deviation` on the marginal price before the walk, then `oracle::record_observation` after it, so the 30-minute TWAP stays current. Both are signed by the pool PDA — the oracle answers only the pool it belongs to. `withdraw_proceeds` moves no price and runs no oracle. |
 | **Settlement** | `hooks_authority` + `settlement_slots` | On `withdraw_proceeds` and `cancel_order`, the **proceeds** (the sold output) are routed into the hook authority's custody ATA and swept into the T+N settlement escrow (`hooks::after_swap` → `settlement::initiate_settlement`); the order owner withdraws after `settlement_slots` with a Transfer Agent signature. The **untraded refund** is exempt — it goes straight back to the owner, because it was never sold, so it was never a trade. The custody account is **pinned by derivation**: it must be the hook authority's ATA for the output mint, under the mint's token program, or the instruction fails with `InvalidCustodyAccount`. |
 
-**Rail account requirements per instruction:** `create_long_term_order` carries the KYC + oracle accounts; `execute_virtual_orders` carries only the oracle account (it is permissionless — no KYC, no settlement); `withdraw_proceeds` and `cancel_order` carry the settlement + oracle accounts. Each instruction also carries the *programs* for the rails it runs — `kyc_program`, `oracle_program`, `hooks_program` — the real program id for an enabled rail and this program's own id otherwise. Every rail is reached by CPI, and a CPI target has to appear in the instruction's account list for the runtime to resolve it: leaving a rail on but its program out fails with `Unknown program`, not a skipped check.
+**Rail account requirements per instruction:** `create_long_term_order` carries the KYC + oracle accounts; `execute_virtual_orders` / `execute_virtual_orders_batch` carry only the oracle accounts (they are permissionless — no KYC, no settlement); `withdraw_proceeds` and `cancel_order` carry the settlement + oracle accounts. Each instruction also carries the *programs* for the rails it runs — `kyc_program`, `oracle_program`, `hooks_program` — the real program id for an enabled rail and this program's own id otherwise. Every rail is reached by CPI, and a CPI target has to appear in the instruction's account list for the runtime to resolve it: leaving a rail on but its program out fails with `Unknown program`, not a skipped check.
 
 **Sentinel convention.** The rail accounts are mandatory either way. An enabled rail's accounts are validated against the pool's recorded policy (config equality, or PDA re-derivation for the oracle and hook authority). A disabled rail's accounts must all be **this program's own ID** — Solana has no null account, so the program ID is the "unused here" sentinel; passing anything else reverts with `RailAccountUnexpected`. `hooks_authority` is the one rail account passed **writable** when it is on: the settlement program charges the trade's vault and escrow to that PDA, and a CPI can only pass on privileges the caller's instruction already holds.
 
@@ -314,7 +314,26 @@ Settles every virtual trade between the pool's last execution and `now`, settles
 
 If nothing has expired, pass no remaining accounts. If orders have expired, pass them from the head in list order — the walk demands them, which is what makes it impossible to skip one. Any account after the order list that this program does not own is treated as a Token-2022 transfer-hook extra and forwarded into the transfers (and, on the settlement rail, into `hooks::after_swap`).
 
-### 6. `cancel_order`
+### 6. `execute_virtual_orders_batch`
+
+```rust
+pub fn execute_virtual_orders_batch(
+    ctx: Context<ExecuteVirtualOrdersBatch>,
+    order_counts: Vec<u16>,
+) -> Result<()>
+```
+
+Cranks several pools in one permissionless transaction. `order_counts[i]` is how many expired orders pool `i` has, and the remaining accounts are laid out **per pool, in the same order**:
+
+1. the pool PDA (writable),
+2. the pool's oracle state PDA — or this program's own ID when that pool's oracle rail is off,
+3. that pool's expired orders, from its head in list order.
+
+The instruction's one named account is `oracle_program`: the oracle program when any pool in the batch has its oracle rail on, and this program's own ID when none does. Every pool runs the same walk and oracle guards as the single-pool crank, and each emits `VirtualOrdersExecuted`. A pool may appear once per batch (`DuplicatePoolInBatch`), the batch is capped at **8 pools**, and the account count must match the counts exactly (`BatchAccountsMismatch`).
+
+The pool is re-derived from its own stored mints, so a caller cannot substitute a different program-owned account for the one it claims to crank.
+
+### 7. `cancel_order`
 
 ```rust
 pub fn cancel_order(ctx: Context<CancelOrder>, order_id: u64) -> Result<()>
@@ -335,7 +354,7 @@ Stops a live order early. It keeps the output it earned for the time it was actu
 | `A` sits in front of it, `B` in front of `A` | `[B, A]` |
 | An expired `E` sits at the head | `[E, ...]` — the walk settles it on the way |
 
-### 7. `withdraw_proceeds`
+### 8. `withdraw_proceeds`
 
 ```rust
 pub fn withdraw_proceeds(ctx: Context<WithdrawProceeds>, order_id: u64) -> Result<()>
@@ -345,7 +364,7 @@ Pays the settled order's `proceeds_out` in the output token, refunds the unsold 
 
 An order becomes `settled` only when a walk meets its expiry, so call `execute_virtual_orders` first; until then the error is `OrderNotSettled`. The order's address is derived from the caller's own key, so there is no way to reach somebody else's order here.
 
-### 8. `set_paused`
+### 9. `set_paused`
 
 ```rust
 pub fn set_paused(ctx: Context<Admin>, paused: bool) -> Result<()>
@@ -353,7 +372,7 @@ pub fn set_paused(ctx: Context<Admin>, paused: bool) -> Result<()>
 
 Admin-only. While paused, `create_long_term_order` and `add_liquidity` are refused. `execute_virtual_orders`, `withdraw_proceeds`, `cancel_order` and `remove_liquidity` keep working.
 
-### 9. `set_authority`
+### 10. `set_authority`
 
 ```rust
 pub fn set_authority(ctx: Context<Admin>, new_authority: Pubkey) -> Result<()>
@@ -361,7 +380,7 @@ pub fn set_authority(ctx: Context<Admin>, new_authority: Pubkey) -> Result<()>
 
 Admin-only. Rotates the pause key, so a pool does not have to be redeployed to move the role onto a new multisig. Rejects `Pubkey::default()` (`InvalidAuthority`): the zero key is not a wallet, so accepting it would burn the pause key and leave the pool permanently unpausable. A pool with an oracle rail must pass `oracle_state` and `oracle_program` as remaining accounts; the handler CPIs `oracle::set_owner` with the pool PDA signing, so the breaker's unpause owner follows the new authority instead of staying on the old key.
 
-### 10. `trip_breaker`
+### 11. `trip_breaker`
 
 ```rust
 pub fn trip_breaker(ctx: Context<TripOracle>) -> Result<()>
@@ -837,3 +856,15 @@ anchor test
 5. **Hook accounts go after the order list.** Every transfer is `transfer_checked`, and a hook-bearing Token-2022 mint's extras (hook program, `ExtraAccountMetaList`, both sides' `WhitelistEntry` PDAs, hook config) are appended to the instruction's remaining accounts after the orders. The walk stops at the first account this program does not own, so the order list is unaffected. Transfer-fee mints are also supported: deposits are measured after the transfer.
 6. **The walk costs accounts.** Inserting and executing scales with the number of orders that must come before, so trading a pool with hundreds of live orders needs a helper that discovers the chain (the `fetchOrderChain` snippet) and, eventually, a batched crank.
 7. **Admin powers are limited to pause and rotation.** There is no mint authority, no reserve extraction and no upgrade path inside the program — the admin cannot move user funds.
+
+## Protocol fees and position transfers
+
+- **`set_protocol_fee(protocol_fee_bps, recipient)`** — pool authority only; the
+  cut is a share of the embedded AMM's 0.30% fee and is off at pool creation.
+  The cut is diverted before the input is credited to the reserve, so it is not
+  counted as LP liquidity; it accrues in `protocol_fees_owed_a/b`.
+- **`collect_protocol_fees`** — permissionless claim to the recipient's token
+  accounts.
+- **`transfer_position`** — sender and recipient sign; LP shares move to the
+  recipient's `LpPosition` PDA, created or merged. A KYC-gated pool verifies
+  the recipient. Owner transfer, not a Token-2022 receipt.

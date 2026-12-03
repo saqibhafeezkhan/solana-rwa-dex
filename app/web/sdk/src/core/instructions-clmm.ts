@@ -364,3 +364,105 @@ export async function clmmSetAuthority(pool: PublicKey, authority: PublicKey, ne
   ]
   return ix('set_authority', keys, (w) => w.raw(newAuthority.toBytes()))
 }
+
+
+// -----------------------------------------------------------------------
+// P10 / P11 / P9: exact output, protocol fees, transferable positions
+// -----------------------------------------------------------------------
+
+export interface ClmmSwapExactOutArgs
+  extends Omit<ClmmSwapArgs, 'amountIn' | 'minAmountOut'> {
+  amountOut: bigint
+  maxAmountIn: bigint
+}
+
+/** Buys exactly `amountOut`, reverting if it costs more than `maxAmountIn`. */
+export async function clmmSwapExactOut(args: ClmmSwapExactOutArgs) {
+  const ix = await clmmSwap({ ...args, amountIn: 0n, minAmountOut: 0n })
+  const data = await encodeInstruction('swap_exact_out', (w) => {
+    w.u64(args.amountOut)
+    w.u64(args.maxAmountIn)
+    w.bool(args.isAToB)
+    w.u64(args.tradeId)
+  })
+  return new TransactionInstruction({ programId: CLMM_PROGRAM_ID, keys: ix.keys, data: Buffer.from(data) })
+}
+
+export async function clmmSetProtocolFee(
+  authority: PublicKey,
+  mintA: PublicKey,
+  mintB: PublicKey,
+  protocolFeePips: number,
+  recipient: PublicKey,
+) {
+  return ix(
+    'set_protocol_fee',
+    [
+      { pubkey: clmmPool(mintA, mintB), isSigner: false, isWritable: true },
+      { pubkey: authority, isSigner: true, isWritable: false },
+    ],
+    (w) => {
+      w.u32(protocolFeePips)
+      w.raw(recipient.toBytes())
+    },
+  )
+}
+
+export async function clmmCollectProtocolFees(
+  mintA: PublicKey,
+  mintB: PublicKey,
+  recipient: PublicKey,
+  tokenProgramId: PublicKey = TOKEN_PROGRAM_ID,
+) {
+  const pool = clmmPool(mintA, mintB)
+  return ix(
+    'collect_protocol_fees',
+    [
+      { pubkey: pool, isSigner: false, isWritable: true },
+      { pubkey: mintA, isSigner: false, isWritable: false },
+      { pubkey: mintB, isSigner: false, isWritable: false },
+      { pubkey: clmmVaultA(pool, mintA), isSigner: false, isWritable: true },
+      { pubkey: clmmVaultB(pool, mintB), isSigner: false, isWritable: true },
+      { pubkey: ata(recipient, mintA, tokenProgramId), isSigner: false, isWritable: true },
+      { pubkey: ata(recipient, mintB, tokenProgramId), isSigner: false, isWritable: true },
+      { pubkey: tokenProgramId, isSigner: false, isWritable: false },
+    ],
+    () => {},
+  )
+}
+
+export interface ClmmTransferPositionArgs {
+  from: PublicKey
+  to: PublicKey
+  mintA: PublicKey
+  mintB: PublicKey
+  lowerTick: number
+  upperTick: number
+  /** Set when the pool is KYC-gated; the recipient must sign and be verified. */
+  kyc?: { config: PublicKey; recipientAttestation: PublicKey }
+}
+
+/** Moves a position to another wallet, merging at the recipient's PDA. */
+export async function clmmTransferPosition(args: ClmmTransferPositionArgs) {
+  const pool = clmmPool(args.mintA, args.mintB)
+  return ix(
+    'transfer_position',
+    [
+      { pubkey: pool, isSigner: false, isWritable: false },
+      { pubkey: clmmPosition(pool, args.from, args.lowerTick, args.upperTick), isSigner: false, isWritable: true },
+      { pubkey: clmmPosition(pool, args.to, args.lowerTick, args.upperTick), isSigner: false, isWritable: true },
+      { pubkey: clmmTick(pool, args.lowerTick), isSigner: false, isWritable: false },
+      { pubkey: clmmTick(pool, args.upperTick), isSigner: false, isWritable: false },
+      { pubkey: args.from, isSigner: true, isWritable: true },
+      { pubkey: args.to, isSigner: true, isWritable: false },
+      { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: args.kyc?.config ?? CLMM_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: args.kyc?.recipientAttestation ?? CLMM_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: args.kyc ? KYC_PROGRAM_ID : CLMM_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+    (w) => {
+      w.i32(args.lowerTick)
+      w.i32(args.upperTick)
+    },
+  )
+}

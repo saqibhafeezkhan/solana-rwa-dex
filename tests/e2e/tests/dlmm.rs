@@ -44,6 +44,10 @@ const IX_INITIALIZE_BIN_ARRAY: [u8; 8] = [35, 86, 19, 185, 78, 212, 75, 211];
 const IX_ADD_LIQUIDITY: [u8; 8] = [181, 157, 89, 67, 143, 182, 52, 72];
 const IX_REMOVE_LIQUIDITY: [u8; 8] = [80, 85, 209, 72, 24, 206, 177, 108];
 const IX_SWAP: [u8; 8] = [248, 198, 158, 145, 225, 117, 135, 200];
+const IX_SWAP_EXACT_OUT: [u8; 8] = [250, 73, 101, 33, 38, 207, 75, 184];
+const IX_SET_PROTOCOL_FEE: [u8; 8] = [173, 239, 83, 242, 136, 43, 144, 217];
+const IX_COLLECT_PROTOCOL_FEES: [u8; 8] = [22, 67, 23, 98, 150, 178, 70, 220];
+const IX_TRANSFER_POSITION: [u8; 8] = [139, 130, 102, 147, 135, 77, 113, 222];
 const IX_SET_PAUSED: [u8; 8] = [91, 60, 125, 192, 176, 225, 166, 218];
 const IX_SET_AUTHORITY: [u8; 8] = [133, 250, 37, 21, 110, 163, 26, 121];
 
@@ -388,6 +392,104 @@ impl Instructions {
         Instruction {
             program_id: PROGRAM_ID,
             accounts,
+            data,
+        }
+    }
+
+    /// Exact-output mirror of `swap`: same accounts, different arguments.
+    fn swap_exact_out(
+        user: Address,
+        pool: Address,
+        mint_a: Address,
+        mint_b: Address,
+        user_token_a: Address,
+        user_token_b: Address,
+        amount_out: u64,
+        max_amount_in: u64,
+        is_a_to_b: bool,
+        wiring: Wiring,
+        walk: &[i64],
+    ) -> Instruction {
+        let mut ix = Self::swap(
+            user,
+            pool,
+            mint_a,
+            mint_b,
+            user_token_a,
+            user_token_b,
+            0,
+            0,
+            is_a_to_b,
+            wiring,
+            walk,
+        );
+        let mut data = IX_SWAP_EXACT_OUT.to_vec();
+        data.extend_from_slice(&amount_out.to_le_bytes());
+        data.extend_from_slice(&max_amount_in.to_le_bytes());
+        data.push(u8::from(is_a_to_b));
+        data.extend_from_slice(&0u64.to_le_bytes());
+        ix.data = data;
+        ix
+    }
+
+    fn set_protocol_fee(pool: Address, authority: Address, bps: u16, recipient: Address) -> Instruction {
+        let mut data = IX_SET_PROTOCOL_FEE.to_vec();
+        data.extend_from_slice(&bps.to_le_bytes());
+        data.extend_from_slice(recipient.as_ref());
+        Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![
+                AccountMeta::new(pool, false),
+                AccountMeta::new_readonly(authority, true),
+            ],
+            data,
+        }
+    }
+
+    fn collect_protocol_fees(
+        pool: Address,
+        mint_a: Address,
+        mint_b: Address,
+        recipient_token_a: Address,
+        recipient_token_b: Address,
+    ) -> Instruction {
+        Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![
+                AccountMeta::new(pool, false),
+                AccountMeta::new_readonly(mint_a, false),
+                AccountMeta::new_readonly(mint_b, false),
+                AccountMeta::new(vault_pda(b"vault_a", pool, mint_a), false),
+                AccountMeta::new(vault_pda(b"vault_b", pool, mint_b), false),
+                AccountMeta::new(recipient_token_a, false),
+                AccountMeta::new(recipient_token_b, false),
+                AccountMeta::new_readonly(TOKEN_PROGRAM_ID, false),
+            ],
+            data: IX_COLLECT_PROTOCOL_FEES.to_vec(),
+        }
+    }
+
+    fn transfer_position(
+        pool: Address,
+        from: Address,
+        to: Address,
+        bin_id: i32,
+    ) -> Instruction {
+        let mut data = IX_TRANSFER_POSITION.to_vec();
+        data.extend_from_slice(&bin_id.to_le_bytes());
+        Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![
+                AccountMeta::new_readonly(pool, false),
+                AccountMeta::new(position_pda(pool, from, bin_id), false),
+                AccountMeta::new(position_pda(pool, to, bin_id), false),
+                AccountMeta::new(from, true),
+                AccountMeta::new(to, true),
+                AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+                AccountMeta::new_readonly(PROGRAM_ID, false),
+                AccountMeta::new_readonly(PROGRAM_ID, false),
+                AccountMeta::new_readonly(PROGRAM_ID, false),
+            ],
             data,
         }
     }
@@ -1061,4 +1163,123 @@ fn rotating_a_wired_pools_authority_moves_the_oracle_unpause_owner() {
         new_authority.pubkey(),
         "the oracle unpause owner follows the rotated pool authority"
     );
+}
+
+// -----------------------------------------------------------------------
+// P10 / P11 / P9: exact output, protocol fees, transferable positions
+// -----------------------------------------------------------------------
+
+#[test]
+fn an_exact_output_swap_pays_the_requested_amount() {
+    let mut f = setup(BIN_STEP, Wiring::default());
+    f.deposit(0, 1_000_000_000, 1_000_000_000);
+    let before_b = f.balance_b();
+
+    let out = 1_000u64;
+    send(
+        &mut f.svm,
+        &f.payer,
+        &[Instructions::swap_exact_out(
+            f.payer.pubkey(),
+            f.pool,
+            f.mint_a,
+            f.mint_b,
+            f.user_token_a,
+            f.user_token_b,
+            out,
+            10_000,
+            true,
+            Wiring::default(),
+            &[ARRAY],
+        )],
+    );
+
+    assert_eq!(f.balance_b(), before_b + out);
+}
+
+#[test]
+fn an_exact_output_swap_refuses_a_cap_below_the_required_input() {
+    let mut f = setup(BIN_STEP, Wiring::default());
+    f.deposit(0, 1_000_000_000, 1_000_000_000);
+
+    let code = send_error(
+        &mut f.svm,
+        &f.payer,
+        &[Instructions::swap_exact_out(
+            f.payer.pubkey(),
+            f.pool,
+            f.mint_a,
+            f.mint_b,
+            f.user_token_a,
+            f.user_token_b,
+            1_000,
+            1,
+            true,
+            Wiring::default(),
+            &[ARRAY],
+        )],
+    );
+    assert_eq!(code, 6029, "MaxAmountInExceeded");
+}
+
+#[test]
+fn a_protocol_fee_cut_accrues_and_is_collected() {
+    let mut f = setup(BIN_STEP, Wiring::default());
+    f.deposit(0, 1_000_000_000, 1_000_000_000);
+    let payer = f.payer.pubkey();
+
+    send(
+        &mut f.svm,
+        &f.payer,
+        &[Instructions::set_protocol_fee(f.pool, payer, 2_000, payer)],
+    );
+    f.swap(1_000_000, 0, true, &[ARRAY]);
+
+    let before_a = f.balance_a();
+    let before_b = f.balance_b();
+    send(
+        &mut f.svm,
+        &f.payer,
+        &[Instructions::collect_protocol_fees(
+            f.pool,
+            f.mint_a,
+            f.mint_b,
+            f.user_token_a,
+            f.user_token_b,
+        )],
+    );
+
+    assert!(
+        f.balance_a() > before_a || f.balance_b() > before_b,
+        "the treasury received its cut"
+    );
+}
+
+#[test]
+fn a_position_can_be_transferred_to_another_wallet() {
+    let mut f = setup(BIN_STEP, Wiring::default());
+    f.deposit(0, 1_000_000_000, 1_000_000_000);
+    let payer = f.payer.pubkey();
+    let recipient = Keypair::new();
+    f.svm.airdrop(&recipient.pubkey(), LAMPORTS).unwrap();
+
+    let old_position = position_pda(f.pool, payer, 0);
+    let new_position = position_pda(f.pool, recipient.pubkey(), 0);
+
+    send_with(
+        &mut f.svm,
+        &f.payer,
+        &[&f.payer, &recipient],
+        &[Instructions::transfer_position(
+            f.pool,
+            payer,
+            recipient.pubkey(),
+            0,
+        )],
+    );
+
+    assert!(f.svm.get_account(&old_position).is_none());
+    let moved = data_of(&f.svm, new_position);
+    assert_eq!(address_at(&moved, 40), recipient.pubkey());
+    assert!(u128_at(&moved, 76) > 0);
 }

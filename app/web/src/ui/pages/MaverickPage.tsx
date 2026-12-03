@@ -20,7 +20,9 @@ import {
   ata,
   hookAuthority,
   kycConfig,
+  kycMint,
   settlementEscrowAuthority,
+  TOKEN_2022_PROGRAM_ID,
   maverickBinArray,
   maverickBinArrayIndex,
   maverickPool,
@@ -34,13 +36,17 @@ import {
 } from '@rwa-dex/sdk'
 import {
   maverickAddLiquidity,
+  maverickCollectProtocolFees,
   maverickInitializeBinArray,
   maverickInitializePool,
   maverickMoveBins,
   maverickRemoveLiquidity,
   maverickSetAuthority,
   maverickSetPaused,
+  maverickSetProtocolFee,
   maverickSwap,
+  maverickSwapExactOut,
+  maverickTransferPosition,
   maverickTripBreaker,
   type MaverickBinKind,
 } from '@rwa-dex/sdk'
@@ -51,6 +57,7 @@ import { useTokenProgram } from '../useTokenProgram'
 import { hookAccountsForTransfers } from '@rwa-dex/sdk'
 import { BinHistogram, type BinDatum } from '../charts'
 import { OracleRiskPanel, PausedBanner } from '../OracleRiskPanel'
+import { ProtocolFeePanel, TransferPositionPanel } from '../AmmAdminPanels'
 import { binPrice, q64ToPrice } from '../pricing'
 
 const MODE_LABELS: Record<MaverickBinKind, string> = {
@@ -161,6 +168,8 @@ export function MaverickPage() {
   // swap
   const [amountIn, setAmountIn] = useState('100000')
   const [minOut, setMinOut] = useState('0')
+  const [exactOut, setExactOut] = useState(false)
+  const [maxIn, setMaxIn] = useState('200000')
   const [isAToB, setIsAToB] = useState(true)
   const [tradeId, setTradeId] = useState('0')
   const [walkSpan, setWalkSpan] = useState('1')
@@ -478,12 +487,24 @@ export function MaverickPage() {
             <Panel title="Swap" subtitle={`Walks ${walkIndexes().length} bin array(s) from the active bin.`}>
               <div className="form">
                 <FormRow>
-                  <Field label="Amount in">
+                  <Field label="Mode">
+                    <select className="text-input" value={exactOut ? 'out' : 'in'} onChange={(e) => setExactOut(e.target.value === 'out')}>
+                      <option value="in">Exact input</option>
+                      <option value="out">Exact output</option>
+                    </select>
+                  </Field>
+                  <Field label={exactOut ? 'Amount out' : 'Amount in'}>
                     <NumberInput value={amountIn} onChange={(e) => setAmountIn(e.target.value)} />
                   </Field>
-                  <Field label="Min out">
-                    <NumberInput value={minOut} onChange={(e) => setMinOut(e.target.value)} />
-                  </Field>
+                  {exactOut ? (
+                    <Field label="Max amount in">
+                      <NumberInput value={maxIn} onChange={(e) => setMaxIn(e.target.value)} />
+                    </Field>
+                  ) : (
+                    <Field label="Min out">
+                      <NumberInput value={minOut} onChange={(e) => setMinOut(e.target.value)} />
+                    </Field>
+                  )}
                   <Field label="Direction">
                     <select className="text-input" value={isAToB ? 'a2b' : 'b2a'} onChange={(e) => setIsAToB(e.target.value === 'a2b')}>
                       <option value="a2b">Sell A (bins up)</option>
@@ -498,24 +519,33 @@ export function MaverickPage() {
                   </Field>
                 </FormRow>
                 <ActionButton
-                  label="Send swap"
-                  onClick={() =>
-                    void send('Maverick swap', [
-                      maverickSwap({
-                        user: publicKey!,
-                        mintA: pool.state!.mintA,
-                        mintB: pool.state!.mintB,
-                        amountIn: BigInt(amountIn || '0'),
-                        minAmountOut: BigInt(minOut || '0'),
-                        isAToB,
-                        tradeId: BigInt(tradeId || '0'),
-                        binArrayIndexes: walkIndexes(),
-                        wiring,
-                        tokenProgramId,
-                        hookAccounts: hookAccounts.state ?? undefined,
-                      }),
+                  label={exactOut ? 'Buy exact amount' : 'Send swap'}
+                  onClick={() => {
+                    const common = {
+                      user: publicKey!,
+                      mintA: pool.state!.mintA,
+                      mintB: pool.state!.mintB,
+                      isAToB,
+                      tradeId: BigInt(tradeId || '0'),
+                      binArrayIndexes: walkIndexes(),
+                      wiring,
+                      tokenProgramId,
+                      hookAccounts: hookAccounts.state ?? undefined,
+                    }
+                    void send(exactOut ? 'Maverick exact-out swap' : 'Maverick swap', [
+                      exactOut
+                        ? maverickSwapExactOut({
+                            ...common,
+                            amountOut: BigInt(amountIn || '0'),
+                            maxAmountIn: BigInt(maxIn || '0'),
+                          })
+                        : maverickSwap({
+                            ...common,
+                            amountIn: BigInt(amountIn || '0'),
+                            minAmountOut: BigInt(minOut || '0'),
+                          }),
                     ])
-                  }
+                  }}
                   disabled={!publicKey}
                 />
               </div>
@@ -733,13 +763,62 @@ export function MaverickPage() {
                 onClick={() => void send('Maverick set authority', [maverickSetAuthority(pool.state!.address, publicKey!, new PublicKey(newAuthority))])}
                 disabled={!publicKey || !newAuthority}
               />
-              <ActionButton
-                label="Trip circuit breaker"
-                variant="danger"
-                onClick={() => void send('Maverick trip breaker', [maverickTripBreaker(pool.state!.address)])}
-              />
-            </FormRow>
+                              <ActionButton
+                  label="Trip circuit breaker"
+                  variant="danger"
+                  onClick={() => void send('Maverick trip breaker', [maverickTripBreaker(pool.state!.address)])}
+                />
+              </FormRow>
           </Panel>
+
+          <ProtocolFeePanel
+            key={pool.state.address.toBase58()}
+            feeLabel="Fee (bps)"
+            feeValue={pool.state.protocolFeeBps}
+            recipient={pool.state.protocolFeeRecipient}
+            owedA={pool.state.protocolFeesOwedA}
+            owedB={pool.state.protocolFeesOwedB}
+            disabled={!publicKey}
+            onSetFee={(fee, to) =>
+              void send('Maverick set protocol fee', [
+                maverickSetProtocolFee(publicKey!, pool.state!.mintA, pool.state!.mintB, fee, to),
+              ])
+            }
+            onCollect={() =>
+              void send('Maverick collect protocol fees', [
+                maverickCollectProtocolFees(
+                  pool.state!.mintA,
+                  pool.state!.mintB,
+                  pool.state!.protocolFeeRecipient,
+                  tokenProgramId,
+                ),
+              ])
+            }
+          />
+
+          <TransferPositionPanel
+            title="Transfer position"
+            description="Moves this wallet's shares in the selected bin to another owner, merging into their position if one exists."
+            key={`maverick:${pool.state.address.toBase58()}:${binId}`}
+            storageKey={`maverick:${pool.state.address.toBase58()}:${binId}`}
+            disabled={!publicKey || !myPosition.state}
+            buildTransfer={(recipient) => {
+              const wired = wiring.kycConfig
+                ? {
+                    config: kycConfig(),
+                    recipientAttestation: ata(recipient, kycMint(), TOKEN_2022_PROGRAM_ID),
+                  }
+                : undefined
+              return maverickTransferPosition({
+                from: publicKey!,
+                to: recipient,
+                mintA: pool.state!.mintA,
+                mintB: pool.state!.mintB,
+                binId: Number(binId),
+                kyc: wired,
+              })
+            }}
+          />
         </>
       ) : null}
 

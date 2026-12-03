@@ -29,8 +29,12 @@ const IX_ADD_LIQUIDITY: [u8; 8] = [181, 157, 89, 67, 143, 182, 52, 72];
 const IX_REMOVE_LIQUIDITY: [u8; 8] = [80, 85, 209, 72, 24, 206, 177, 108];
 const IX_CREATE_LONG_TERM_ORDER: [u8; 8] = [55, 100, 62, 109, 101, 99, 74, 132];
 const IX_EXECUTE_VIRTUAL_ORDERS: [u8; 8] = [250, 182, 236, 171, 48, 20, 207, 217];
+const IX_EXECUTE_VIRTUAL_ORDERS_BATCH: [u8; 8] = [31, 36, 41, 162, 189, 230, 59, 183];
 const IX_WITHDRAW_PROCEEDS: [u8; 8] = [124, 68, 215, 12, 201, 136, 54, 72];
 const IX_CANCEL_ORDER: [u8; 8] = [95, 129, 237, 240, 8, 49, 223, 132];
+const IX_SET_PROTOCOL_FEE: [u8; 8] = [173, 239, 83, 242, 136, 43, 144, 217];
+const IX_COLLECT_PROTOCOL_FEES: [u8; 8] = [22, 67, 23, 98, 150, 178, 70, 220];
+const IX_TRANSFER_POSITION: [u8; 8] = [139, 130, 102, 147, 135, 77, 113, 222];
 
 /// `Pool` layout (borsh, tightly packed after the discriminator).
 const POOL_MINT_A: usize = 8;
@@ -269,6 +273,89 @@ impl Instructions {
             program_id: PROGRAM_ID,
             accounts,
             data: IX_EXECUTE_VIRTUAL_ORDERS.to_vec(),
+        }
+    }
+
+    /// One batch over several pools. Each entry is `(mint_a, mint_b, expired
+    /// orders)`; the batch's single optional account is the oracle program,
+    /// passed as this program's own ID because the rails are off.
+    fn execute_virtual_orders_batch(pools: &[(Address, Address, Vec<Address>)]) -> Instruction {
+        let mut data = IX_EXECUTE_VIRTUAL_ORDERS_BATCH.to_vec();
+        data.extend_from_slice(&(pools.len() as u32).to_le_bytes());
+        for (_, _, expired) in pools {
+            data.extend_from_slice(&(expired.len() as u16).to_le_bytes());
+        }
+
+        let mut accounts = vec![AccountMeta::new_readonly(PROGRAM_ID, false)];
+        for (mint_a, mint_b, expired) in pools {
+            accounts.push(AccountMeta::new(pool_pda(*mint_a, *mint_b), false));
+            // Oracle slot: program-ID sentinel (rail off).
+            accounts.push(AccountMeta::new_readonly(PROGRAM_ID, false));
+            for order in expired {
+                accounts.push(AccountMeta::new(*order, false));
+            }
+        }
+
+        Instruction {
+            program_id: PROGRAM_ID,
+            accounts,
+            data,
+        }
+    }
+
+    fn set_protocol_fee(pool: Address, authority: Address, bps: u16, recipient: Address) -> Instruction {
+        let mut data = IX_SET_PROTOCOL_FEE.to_vec();
+        data.extend_from_slice(&bps.to_le_bytes());
+        data.extend_from_slice(recipient.as_ref());
+        Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![
+                AccountMeta::new(pool, false),
+                AccountMeta::new_readonly(authority, true),
+            ],
+            data,
+        }
+    }
+
+    fn collect_protocol_fees(
+        mint_a: Address,
+        mint_b: Address,
+        recipient_token_a: Address,
+        recipient_token_b: Address,
+    ) -> Instruction {
+        let pool = pool_pda(mint_a, mint_b);
+        Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![
+                AccountMeta::new(pool, false),
+                AccountMeta::new_readonly(mint_a, false),
+                AccountMeta::new_readonly(mint_b, false),
+                AccountMeta::new(vault_a_pda(pool, mint_a), false),
+                AccountMeta::new(vault_b_pda(pool, mint_b), false),
+                AccountMeta::new(recipient_token_a, false),
+                AccountMeta::new(recipient_token_b, false),
+                AccountMeta::new_readonly(TOKEN_PROGRAM_ID, false),
+            ],
+            data: IX_COLLECT_PROTOCOL_FEES.to_vec(),
+        }
+    }
+
+    fn transfer_position(mint_a: Address, mint_b: Address, from: Address, to: Address) -> Instruction {
+        let pool = pool_pda(mint_a, mint_b);
+        Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![
+                AccountMeta::new_readonly(pool, false),
+                AccountMeta::new(lp_pda(pool, from), false),
+                AccountMeta::new(lp_pda(pool, to), false),
+                AccountMeta::new(from, true),
+                AccountMeta::new(to, true),
+                AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+                AccountMeta::new_readonly(PROGRAM_ID, false),
+                AccountMeta::new_readonly(PROGRAM_ID, false),
+                AccountMeta::new_readonly(PROGRAM_ID, false),
+            ],
+            data: IX_TRANSFER_POSITION.to_vec(),
         }
     }
 
@@ -559,6 +646,117 @@ fn an_order_runs_to_expiry_and_withdraws_its_proceeds() {
 }
 
 #[test]
+fn one_batch_cranks_several_pools() {
+    let mut f = setup();
+
+    // A second, independent pool over fresh mints, funded by the same payer.
+    let mint_c = Keypair::new().pubkey();
+    let mint_d = Keypair::new().pubkey();
+    create_mint(&mut f.svm, f.payer.pubkey(), mint_c, 6);
+    create_mint(&mut f.svm, f.payer.pubkey(), mint_d, 6);
+    create_token_account(
+        &mut f.svm,
+        associated_token_address(f.payer.pubkey(), mint_c),
+        mint_c,
+        f.payer.pubkey(),
+        FUNDS,
+    );
+    create_token_account(
+        &mut f.svm,
+        associated_token_address(f.payer.pubkey(), mint_d),
+        mint_d,
+        f.payer.pubkey(),
+        FUNDS,
+    );
+    let init = Instructions::initialize_pool(
+        f.payer.pubkey(),
+        mint_c,
+        mint_d,
+        GENESIS_A,
+        GENESIS_B,
+        f.payer.pubkey(),
+    );
+    send(&mut f.svm, &f.payer, &[init]);
+    let pool_2 = pool_pda(mint_c, mint_d);
+
+    // One order on each pool, both created now and expiring together.
+    let created = now(&f.svm);
+    let order_1 = f.order(11);
+    let order_2 = order_pda(pool_2, f.payer.pubkey(), 12);
+    let create_1 = Instructions::create_order(
+        f.payer.pubkey(),
+        f.mint_a,
+        f.mint_b,
+        11,
+        ORDER_AMOUNT,
+        ORDER_DURATION,
+        true,
+    );
+    let create_2 = Instructions::create_order(
+        f.payer.pubkey(),
+        mint_c,
+        mint_d,
+        12,
+        ORDER_AMOUNT,
+        ORDER_DURATION,
+        true,
+    );
+    send(&mut f.svm, &f.payer, &[create_1, create_2]);
+
+    // One crank settles both pools in a single transaction.
+    set_time(&mut f.svm, created + ORDER_DURATION + 1);
+    let batch = Instructions::execute_virtual_orders_batch(&[
+        (f.mint_a, f.mint_b, vec![order_1]),
+        (mint_c, mint_d, vec![order_2]),
+    ]);
+    send(&mut f.svm, &f.payer, &[batch]);
+
+    for order_key in [order_1, order_2] {
+        let order = data_of(&f.svm, order_key);
+        assert_eq!(order[ORDER_SETTLED], 1, "both orders settled in one call");
+        assert_eq!(u64_at(&order, ORDER_SOLD), ORDER_AMOUNT);
+        assert!(u64_at(&order, ORDER_PROCEEDS) > 0);
+    }
+
+    // Both order-list heads are now empty.
+    assert_eq!(
+        address_at(&data_of(&f.svm, f.pool), POOL_ORDER_HEAD),
+        Address::default()
+    );
+    assert_eq!(
+        address_at(&data_of(&f.svm, pool_2), POOL_ORDER_HEAD),
+        Address::default()
+    );
+}
+
+#[test]
+fn a_batch_rejects_a_malformed_account_list_and_a_duplicate_pool() {
+    let mut f = setup();
+
+    // Two pools declared, but only one pool's remaining accounts supplied.
+    let mut malformed = Instructions::execute_virtual_orders_batch(&[
+        (f.mint_a, f.mint_b, vec![]),
+        (f.mint_a, f.mint_b, vec![]),
+    ]);
+    // Keep the optional-account slot plus the first pool's two accounts only.
+    malformed.accounts.truncate(1 + 2);
+    assert_eq!(
+        send_error(&mut f.svm, &f.payer, &[malformed]),
+        6032, // BatchAccountsMismatch
+    );
+
+    // The same pool twice in one batch.
+    let duplicate = Instructions::execute_virtual_orders_batch(&[
+        (f.mint_a, f.mint_b, vec![]),
+        (f.mint_a, f.mint_b, vec![]),
+    ]);
+    assert_eq!(
+        send_error(&mut f.svm, &f.payer, &[duplicate]),
+        6034, // DuplicatePoolInBatch
+    );
+}
+
+#[test]
 fn cancelling_before_expiry_refunds_the_unsold_input_and_closes_the_order() {
     let mut f = setup();
     let order_id = 2;
@@ -591,4 +789,89 @@ fn cancelling_before_expiry_refunds_the_unsold_input_and_closes_the_order() {
         Address::default(),
         "the cancelled order leaves the list head empty"
     );
+}
+
+// -----------------------------------------------------------------------
+// P11 / P9: protocol fees and transferable LP positions
+// -----------------------------------------------------------------------
+
+#[test]
+fn a_protocol_fee_cut_accrues_and_is_collected() {
+    let mut f = setup();
+    let payer = f.payer.pubkey();
+    let created = now(&f.svm);
+
+    send(
+        &mut f.svm,
+        &f.payer,
+        &[Instructions::set_protocol_fee(f.pool, payer, 2_000, payer)],
+    );
+    send(
+        &mut f.svm,
+        &f.payer,
+        &[Instructions::create_order(
+            payer,
+            f.mint_a,
+            f.mint_b,
+            1,
+            ORDER_AMOUNT,
+            ORDER_DURATION,
+            true,
+        )],
+    );
+
+    set_time(&mut f.svm, created + ORDER_DURATION + 1);
+    let (mint_a, mint_b) = (f.mint_a, f.mint_b);
+    let order = f.order(1);
+    send(
+        &mut f.svm,
+        &f.payer,
+        &[Instructions::execute_virtual_orders(mint_a, mint_b, &[order])],
+    );
+
+    let (token_a, token_b) = (f.token_a(), f.token_b());
+    let before_a = token_balance(&f.svm, token_a);
+    let before_b = token_balance(&f.svm, token_b);
+    send(
+        &mut f.svm,
+        &f.payer,
+        &[Instructions::collect_protocol_fees(
+            mint_a, mint_b, token_a, token_b,
+        )],
+    );
+
+    assert!(
+        token_balance(&f.svm, token_a) > before_a
+            || token_balance(&f.svm, token_b) > before_b,
+        "the treasury received its cut"
+    );
+}
+
+#[test]
+fn an_lp_position_can_be_transferred_to_another_wallet() {
+    let mut f = setup();
+    let payer = f.payer.pubkey();
+    let recipient = Keypair::new();
+    f.svm.airdrop(&recipient.pubkey(), LAMPORTS).unwrap();
+
+    let old_position = lp_pda(f.pool, payer);
+    let new_position = lp_pda(f.pool, recipient.pubkey());
+    let shares = u128_at(&data_of(&f.svm, old_position), LP_SHARES);
+
+    send_with(
+        &mut f.svm,
+        &f.payer,
+        &[&f.payer, &recipient],
+        &[Instructions::transfer_position(
+            f.mint_a,
+            f.mint_b,
+            payer,
+            recipient.pubkey(),
+        )],
+    );
+
+    assert!(f.svm.get_account(&old_position).is_none());
+    let moved = data_of(&f.svm, new_position);
+    assert_eq!(address_at(&moved, 40), recipient.pubkey());
+    assert_eq!(u128_at(&moved, LP_SHARES), shares);
 }

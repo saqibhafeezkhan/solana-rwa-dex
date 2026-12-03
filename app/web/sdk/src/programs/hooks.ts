@@ -13,8 +13,10 @@ import {
   transferHookCloseWhitelistEntriesBatch,
   transferHookCloseWhitelistEntry,
   transferHookInitExtraAccountMetaList,
+  transferHookAcceptAuthority,
+  transferHookCancelAuthorityProposal,
   transferHookInitialize,
-  transferHookSetAuthority,
+  transferHookProposeAuthority,
   transferHookSetPaused,
   transferHookSetWhitelistEntriesBatch,
   transferHookSetWhitelistEntry,
@@ -81,8 +83,26 @@ export function createHooksModule(ctx: SdkContext) {
     setPaused: (authority: PublicKey, paused: boolean, tx?: TxOptions) =>
       sendBuilt(ctx, transferHookSetPaused(authority, paused), tx),
 
-    setAuthority: (currentAuthority: PublicKey, newAuthority: PublicKey, tx?: TxOptions) =>
-      sendBuilt(ctx, transferHookSetAuthority(currentAuthority, newAuthority), tx),
+    /** Starts a two-step rotation of the whitelist authority. */
+    proposeAuthority: (
+      currentAuthority: PublicKey,
+      newAuthority: PublicKey,
+      delaySlots: bigint,
+      tx?: TxOptions,
+    ) =>
+      sendBuilt(
+        ctx,
+        transferHookProposeAuthority(currentAuthority, newAuthority, delaySlots),
+        tx,
+      ),
+
+    /** Completes the pending rotation; the successor signs. */
+    acceptAuthority: (successor: PublicKey, tx?: TxOptions) =>
+      sendBuilt(ctx, transferHookAcceptAuthority(successor), tx),
+
+    /** Undoes a pending rotation before it is accepted. */
+    cancelAuthorityProposal: (currentAuthority: PublicKey, tx?: TxOptions) =>
+      sendBuilt(ctx, transferHookCancelAuthorityProposal(currentAuthority), tx),
 
     /** Registers a mint's extra-account-metas so Token-2022 resolves its hook. */
     initExtraAccountMetaList: (payer: PublicKey, rwaMint: PublicKey, tx?: TxOptions) =>
@@ -98,7 +118,9 @@ export function createHooksModule(ctx: SdkContext) {
       closeWhitelistEntry: transferHookCloseWhitelistEntry,
       closeWhitelistEntriesBatch: transferHookCloseWhitelistEntriesBatch,
       setPaused: transferHookSetPaused,
-      setAuthority: transferHookSetAuthority,
+      proposeAuthority: transferHookProposeAuthority,
+      acceptAuthority: transferHookAcceptAuthority,
+      cancelAuthorityProposal: transferHookCancelAuthorityProposal,
       initExtraAccountMetaList: transferHookInitExtraAccountMetaList,
     },
 

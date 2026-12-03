@@ -123,6 +123,11 @@ export interface ClmmPoolState {
   oracleState: PublicKey
   hooksAuthority: PublicKey
   settlementSlots: bigint
+  /** P11 protocol fee share, millionths of each LP fee. */
+  protocolFeePips: number
+  protocolFeeRecipient: PublicKey
+  protocolFeesOwedA: bigint
+  protocolFeesOwedB: bigint
   bitmapCells: number
 }
 
@@ -151,6 +156,10 @@ export function decodeClmmPool(row: AccountRow): ClmmPoolState {
   const oracleState = wiring.pubkey()
   const hooksAuthority = wiring.pubkey()
   const settlementSlots = wiring.u64()
+  const protocolFeePips = wiring.u32()
+  const protocolFeeRecipient = wiring.pubkey()
+  const protocolFeesOwedA = wiring.u64()
+  const protocolFeesOwedB = wiring.u64()
   return {
     address: row.pubkey,
     mintA,
@@ -168,6 +177,10 @@ export function decodeClmmPool(row: AccountRow): ClmmPoolState {
     oracleState,
     hooksAuthority,
     settlementSlots,
+    protocolFeePips,
+    protocolFeeRecipient,
+    protocolFeesOwedA,
+    protocolFeesOwedB,
     bitmapCells,
   }
 }
@@ -221,6 +234,10 @@ export interface BinPoolState {
   oracleState: PublicKey
   hooksAuthority: PublicKey
   settlementSlots: bigint
+  protocolFeeBps: number
+  protocolFeeRecipient: PublicKey
+  protocolFeesOwedA: bigint
+  protocolFeesOwedB: bigint
 }
 
 function decodeBinPool(row: AccountRow, maverickExtra: boolean): BinPoolState {
@@ -239,6 +256,10 @@ function decodeBinPool(row: AccountRow, maverickExtra: boolean): BinPoolState {
   const oracleState = r.pubkey()
   const hooksAuthority = r.pubkey()
   const settlementSlots = r.u64()
+  const protocolFeeBps = r.u16()
+  const protocolFeeRecipient = r.pubkey()
+  const protocolFeesOwedA = r.u64()
+  const protocolFeesOwedB = r.u64()
   return {
     address: row.pubkey,
     mintA,
@@ -254,6 +275,10 @@ function decodeBinPool(row: AccountRow, maverickExtra: boolean): BinPoolState {
     oracleState,
     hooksAuthority,
     settlementSlots,
+    protocolFeeBps,
+    protocolFeeRecipient,
+    protocolFeesOwedA,
+    protocolFeesOwedB,
   }
 }
 
@@ -387,6 +412,10 @@ export interface TwammPoolState {
   oracleState: PublicKey
   hooksAuthority: PublicKey
   settlementSlots: bigint
+  protocolFeeBps: number
+  protocolFeeRecipient: PublicKey
+  protocolFeesOwedA: bigint
+  protocolFeesOwedB: bigint
 }
 
 export function decodeTwammPool(row: AccountRow): TwammPoolState {
@@ -409,6 +438,10 @@ export function decodeTwammPool(row: AccountRow): TwammPoolState {
   const oracleState = r.pubkey()
   const hooksAuthority = r.pubkey()
   const settlementSlots = r.u64()
+  const protocolFeeBps = r.u16()
+  const protocolFeeRecipient = r.pubkey()
+  const protocolFeesOwedA = r.u64()
+  const protocolFeesOwedB = r.u64()
   return {
     address: row.pubkey,
     mintA,
@@ -429,6 +462,10 @@ export function decodeTwammPool(row: AccountRow): TwammPoolState {
     oracleState,
     hooksAuthority,
     settlementSlots,
+    protocolFeeBps,
+    protocolFeeRecipient,
+    protocolFeesOwedA,
+    protocolFeesOwedB,
   }
 }
 

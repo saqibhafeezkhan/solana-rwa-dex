@@ -270,6 +270,47 @@ export async function twammExecuteVirtualOrders(args: TwammExecuteArgs) {
   return ix('execute_virtual_orders', keys, () => {})
 }
 
+export interface TwammExecuteBatchPool {
+  mintA: PublicKey
+  mintB: PublicKey
+  /** Expired orders at this pool's head, in list order. */
+  expiredOrders: PublicKey[]
+  wiring: { oracle: boolean }
+}
+
+/**
+ * Cranks up to eight pools in one permissionless transaction. Remaining
+ * accounts are grouped per pool: the pool PDA, its oracle slot (the sentinel
+ * when its rail is off), then its expired orders. A single `oracle_program`
+ * account covers the batch and is required when any pool has the rail on.
+ */
+export async function twammExecuteVirtualOrdersBatch(pools: TwammExecuteBatchPool[]) {
+  if (pools.length === 0) throw new Error('a crank batch needs at least one pool')
+  if (pools.length > 8) throw new Error('a crank batch carries at most 8 pools')
+
+  const anyOracle = pools.some((pool) => pool.wiring.oracle)
+  const keys: AccountKey[] = [
+    { pubkey: anyOracle ? ORACLE_PROGRAM_ID : TWAMM_PROGRAM_ID, isSigner: false, isWritable: false },
+  ]
+  for (const pool of pools) {
+    const poolPda = twammPool(pool.mintA, pool.mintB)
+    keys.push({ pubkey: poolPda, isSigner: false, isWritable: true })
+    keys.push({
+      pubkey: pool.wiring.oracle ? oracleState(poolPda) : TWAMM_PROGRAM_ID,
+      isSigner: false,
+      isWritable: pool.wiring.oracle,
+    })
+    for (const order of pool.expiredOrders) {
+      keys.push({ pubkey: order, isSigner: false, isWritable: true })
+    }
+  }
+
+  return ix('execute_virtual_orders_batch', keys, (w) => {
+    w.u32(pools.length)
+    for (const pool of pools) w.u16(pool.expiredOrders.length)
+  })
+}
+
 // -----------------------------------------------------------------------
 // cancel_order
 // -----------------------------------------------------------------------
@@ -412,4 +453,79 @@ export async function twammSetAuthority(pool: PublicKey, authority: PublicKey, n
     { pubkey: ORACLE_PROGRAM_ID, isSigner: false, isWritable: false },
   ]
   return ix('set_authority', keys, (w) => w.raw(newAuthority.toBytes()))
+}
+
+
+// -----------------------------------------------------------------------
+// P11 / P9: protocol fees and transferable LP positions
+// -----------------------------------------------------------------------
+
+export async function twammSetProtocolFee(
+  authority: PublicKey,
+  mintA: PublicKey,
+  mintB: PublicKey,
+  protocolFeeBps: number,
+  recipient: PublicKey,
+) {
+  return ix(
+    'set_protocol_fee',
+    [
+      { pubkey: twammPool(mintA, mintB), isSigner: false, isWritable: true },
+      { pubkey: authority, isSigner: true, isWritable: false },
+    ],
+    (w) => {
+      w.u16(protocolFeeBps)
+      w.raw(recipient.toBytes())
+    },
+  )
+}
+
+export async function twammCollectProtocolFees(
+  mintA: PublicKey,
+  mintB: PublicKey,
+  recipient: PublicKey,
+  tokenProgramId: PublicKey = TOKEN_PROGRAM_ID,
+) {
+  const pool = twammPool(mintA, mintB)
+  return ix(
+    'collect_protocol_fees',
+    [
+      { pubkey: pool, isSigner: false, isWritable: true },
+      { pubkey: mintA, isSigner: false, isWritable: false },
+      { pubkey: mintB, isSigner: false, isWritable: false },
+      { pubkey: twammVaultA(pool, mintA), isSigner: false, isWritable: true },
+      { pubkey: twammVaultB(pool, mintB), isSigner: false, isWritable: true },
+      { pubkey: ata(recipient, mintA, tokenProgramId), isSigner: false, isWritable: true },
+      { pubkey: ata(recipient, mintB, tokenProgramId), isSigner: false, isWritable: true },
+      { pubkey: tokenProgramId, isSigner: false, isWritable: false },
+    ],
+    () => {},
+  )
+}
+
+export interface TwammTransferPositionArgs {
+  from: PublicKey
+  to: PublicKey
+  mintA: PublicKey
+  mintB: PublicKey
+  kyc?: { config: PublicKey; recipientAttestation: PublicKey }
+}
+
+export async function twammTransferPosition(args: TwammTransferPositionArgs) {
+  const pool = twammPool(args.mintA, args.mintB)
+  return ix(
+    'transfer_position',
+    [
+      { pubkey: pool, isSigner: false, isWritable: false },
+      { pubkey: twammLpPosition(pool, args.from), isSigner: false, isWritable: true },
+      { pubkey: twammLpPosition(pool, args.to), isSigner: false, isWritable: true },
+      { pubkey: args.from, isSigner: true, isWritable: true },
+      { pubkey: args.to, isSigner: true, isWritable: false },
+      { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: args.kyc?.config ?? TWAMM_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: args.kyc?.recipientAttestation ?? TWAMM_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: args.kyc ? KYC_PROGRAM_ID : TWAMM_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+    () => {},
+  )
 }

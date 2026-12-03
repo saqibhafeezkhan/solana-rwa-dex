@@ -460,28 +460,82 @@ pub mod settlement {
         Ok(())
     }
 
-    /// Rotates the clearinghouse config authority.
+    /// Starts a two-step rotation of the clearinghouse config authority.
     ///
-    /// Only the current config authority may call this, and the default pubkey
-    /// is rejected: `has_one = authority` could never be satisfied again, which
-    /// would permanently freeze cancellation, rent reclamation and Transfer
-    /// Agent rotation. Single-step by design, like every other `set_authority`
-    /// in the protocol, so the successor may be a multisig vault PDA.
-    pub fn set_authority(ctx: Context<SetAuthority>, new_authority: Pubkey) -> Result<()> {
-        require_keys_neq!(
-            new_authority,
-            Pubkey::default(),
-            ErrorCode::InvalidAuthority
-        );
+    /// Only the current config authority may call this; the default pubkey is
+    /// rejected, because `has_one = authority` could never be satisfied again,
+    /// which would permanently freeze cancellation, rent reclamation and
+    /// Transfer Agent rotation. The successor is a plain key so it may be a
+    /// multisig vault PDA, and it must sign `accept_authority` (through its own
+    /// governance flow) after `delay_slots` have elapsed. Until it does, a typo
+    /// in the address is recoverable with `cancel_authority_proposal`.
+    pub fn propose_authority(
+        ctx: Context<ProposeAuthority>,
+        new_authority: Pubkey,
+        delay_slots: u64,
+    ) -> Result<()> {
+        let config = &ctx.accounts.settlement_config;
+        let caller = ctx.accounts.authority.key();
+        let now = Clock::get()?.slot;
 
-        let previous = ctx.accounts.settlement_config.authority;
-        ctx.accounts.settlement_config.authority = new_authority;
-        emit!(AuthorityUpdated {
-            previous,
-            current: new_authority,
+        let mut pending =
+            stage_authority_proposal(config, &caller, &new_authority, delay_slots, now)?;
+        pending.bump = ctx.bumps.pending_authority;
+        ctx.accounts.pending_authority.set_inner(pending);
+
+        emit!(AuthorityProposed {
+            current: config.authority,
+            pending: new_authority,
+            effective_slot: ctx.accounts.pending_authority.effective_slot,
         });
 
-        msg!("Settlement authority rotated to {}", new_authority);
+        msg!(
+            "Settlement authority rotation proposed to {} (effective at slot {})",
+            new_authority,
+            ctx.accounts.pending_authority.effective_slot
+        );
+        Ok(())
+    }
+
+    /// Completes a pending rotation. Only the incoming authority may accept,
+    /// and only at or after the proposal's `effective_slot`.
+    pub fn accept_authority(ctx: Context<AcceptAuthority>) -> Result<()> {
+        let now = Clock::get()?.slot;
+        let signer = ctx.accounts.authority.key();
+        let config = &mut ctx.accounts.settlement_config;
+        let pending = &ctx.accounts.pending_authority;
+        let previous = config.authority;
+
+        apply_authority_proposal(config, pending, &signer, now)?;
+
+        emit!(AuthorityUpdated {
+            previous,
+            current: config.authority,
+        });
+
+        msg!("Settlement authority rotated to {}", config.authority);
+        Ok(())
+    }
+
+    /// Cancels a pending rotation before it is accepted. Only the current
+    /// config authority can call this.
+    pub fn cancel_authority_proposal(ctx: Context<CancelAuthorityProposal>) -> Result<()> {
+        let config = &ctx.accounts.settlement_config;
+
+        require_keys_eq!(
+            config.authority,
+            ctx.accounts.authority.key(),
+            ErrorCode::Unauthorized
+        );
+
+        emit!(AuthorityProposalCancelled {
+            pending: ctx.accounts.pending_authority.new_authority,
+        });
+
+        msg!(
+            "Settlement authority proposal for {} cancelled",
+            ctx.accounts.pending_authority.new_authority
+        );
         Ok(())
     }
 
@@ -1556,6 +1610,64 @@ impl SettlementConfig {
     pub const LEN: usize = 8 + 32 + 64 + 1 + 32 + 8 + 1 + 1;
 }
 
+/// The one in-flight authority rotation, at `[b"pending-authority"]`.
+#[account]
+#[derive(Debug)]
+pub struct PendingAuthority {
+    pub new_authority: Pubkey,
+    pub effective_slot: u64,
+    pub bump: u8,
+}
+
+impl PendingAuthority {
+    pub const LEN: usize = 8 + program_governance::PENDING_AUTHORITY_BODY_LEN;
+}
+
+/// Validates a `propose_authority` call and returns the pending account to
+/// store. Pure so the rotation policy can be unit-tested without a validator.
+fn stage_authority_proposal(
+    config: &SettlementConfig,
+    caller: &Pubkey,
+    new_authority: &Pubkey,
+    delay_slots: u64,
+    now_slot: u64,
+) -> Result<PendingAuthority> {
+    require_keys_eq!(config.authority, *caller, ErrorCode::Unauthorized);
+    require_keys_neq!(
+        *new_authority,
+        Pubkey::default(),
+        ErrorCode::InvalidAuthority
+    );
+    require!(
+        delay_slots <= program_governance::MAX_DELAY_SLOTS,
+        ErrorCode::DelayTooLong
+    );
+
+    Ok(PendingAuthority {
+        new_authority: *new_authority,
+        effective_slot: program_governance::effective_slot(now_slot, delay_slots)
+            .ok_or_else(|| error!(ErrorCode::DelayTooLong))?,
+        bump: 0,
+    })
+}
+
+/// Applies an accepted proposal: only the successor, only after the timelock.
+fn apply_authority_proposal(
+    config: &mut SettlementConfig,
+    pending: &PendingAuthority,
+    signer: &Pubkey,
+    now_slot: u64,
+) -> Result<()> {
+    require_keys_eq!(pending.new_authority, *signer, ErrorCode::Unauthorized);
+    require!(
+        now_slot >= pending.effective_slot,
+        ErrorCode::ProposalNotReady
+    );
+
+    config.authority = pending.new_authority;
+    Ok(())
+}
+
 /// Per-mint Transfer Agent override. The config's `transfer_agent_secp256k1` is
 /// the fallback; a `[b"agent", mint]` PDA set by the config authority replaces
 /// it for that one mint, so different asset classes can be cleared by different
@@ -1641,6 +1753,20 @@ pub struct SettlementInitiated {
     pub pool: Pubkey,
     /// The account that funded the escrow and is the only refund destination.
     pub refund_source: Pubkey,
+}
+
+/// A two-step authority rotation was started; the role has not moved yet.
+#[event]
+pub struct AuthorityProposed {
+    pub current: Pubkey,
+    pub pending: Pubkey,
+    pub effective_slot: u64,
+}
+
+/// A pending authority rotation was cancelled by the current authority.
+#[event]
+pub struct AuthorityProposalCancelled {
+    pub pending: Pubkey,
 }
 
 /// A trade was released against a Transfer Agent signature.
@@ -1756,16 +1882,69 @@ pub struct SetTransferAgent<'info> {
 }
 
 #[derive(Accounts)]
-pub struct SetAuthority<'info> {
+pub struct ProposeAuthority<'info> {
     #[account(
-        mut,
         seeds = [b"config"],
         bump = settlement_config.bump,
         has_one = authority @ ErrorCode::Unauthorized
     )]
     pub settlement_config: Account<'info, SettlementConfig>,
 
+    /// The current config authority; it pays the pending PDA's rent.
+    #[account(mut)]
     pub authority: Signer<'info>,
+
+    #[account(
+        init,
+        payer = authority,
+        space = PendingAuthority::LEN,
+        seeds = [program_governance::PENDING_AUTHORITY_SEED],
+        bump
+    )]
+    pub pending_authority: Account<'info, PendingAuthority>,
+
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct AcceptAuthority<'info> {
+    #[account(mut, seeds = [b"config"], bump = settlement_config.bump)]
+    pub settlement_config: Account<'info, SettlementConfig>,
+
+    /// Closed on acceptance; the successor receives the rent.
+    #[account(
+        mut,
+        close = authority,
+        seeds = [program_governance::PENDING_AUTHORITY_SEED],
+        bump = pending_authority.bump
+    )]
+    pub pending_authority: Account<'info, PendingAuthority>,
+
+    /// Must be the pending successor.
+    #[account(mut)]
+    pub authority: Signer<'info>,
+}
+
+#[derive(Accounts)]
+pub struct CancelAuthorityProposal<'info> {
+    #[account(
+        seeds = [b"config"],
+        bump = settlement_config.bump,
+        has_one = authority @ ErrorCode::Unauthorized
+    )]
+    pub settlement_config: Account<'info, SettlementConfig>,
+
+    /// Receives the closed proposal's rent.
+    #[account(mut)]
+    pub authority: Signer<'info>,
+
+    #[account(
+        mut,
+        close = authority,
+        seeds = [program_governance::PENDING_AUTHORITY_SEED],
+        bump = pending_authority.bump
+    )]
+    pub pending_authority: Account<'info, PendingAuthority>,
 }
 
 #[derive(Accounts)]
@@ -2267,6 +2446,10 @@ pub enum ErrorCode {
     BatchAccountNotWritable,
     #[msg("Nothing to settle: every item in the batch was already terminal")]
     NothingToSettle,
+    #[msg("The authority rotation delay is longer than the program allows")]
+    DelayTooLong,
+    #[msg("The authority proposal's timelock has not elapsed yet")]
+    ProposalNotReady,
 }
 
 #[cfg(test)]

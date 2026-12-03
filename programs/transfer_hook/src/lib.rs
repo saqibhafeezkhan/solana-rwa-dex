@@ -143,6 +143,41 @@ pub mod transfer_hook {
         Ok(())
     }
 
+    /// Publishes a new Merkle root and sets the pause flag **in one write**.
+    /// Only the authority (multisig) can call this.
+    ///
+    /// The documented safe rotation is "clear off-chain → pause → publish →
+    /// resume". Doing it with `update_root` + `set_paused` is two transactions,
+    /// so a failure between them leaves the whitelist either paused against the
+    /// old root or live against the new one with the pause not yet applied.
+    /// This instruction applies both effects atomically: `paused: true` is the
+    /// pause-and-publish step, `paused: false` the publish-and-resume one.
+    ///
+    /// The zero root is refused for the same reason as `update_root`.
+    pub fn publish_root(ctx: Context<UpdateRoot>, new_root: [u8; 32], paused: bool) -> Result<()> {
+        let config = &mut ctx.accounts.config;
+
+        require_keys_eq!(
+            config.authority,
+            ctx.accounts.authority.key(),
+            ErrorCode::Unauthorized
+        );
+
+        require!(new_root != ZERO_ROOT, ErrorCode::InvalidRoot);
+
+        config.merkle_root = new_root;
+        config.paused = paused;
+
+        emit!(RootPublished {
+            root: new_root,
+            paused,
+            authority: ctx.accounts.authority.key(),
+        });
+
+        msg!("Merkle root published: {:?} (paused: {})", new_root, paused);
+        Ok(())
+    }
+
     /// Halts (`true`) or resumes (`false`) every transfer.
     /// Only the authority (multisig) can call this.
     ///
@@ -169,14 +204,81 @@ pub mod transfer_hook {
         Ok(())
     }
 
-    /// Rotates the whitelist authority, for when the institutional multisig
-    /// (or its vault) changes. Only the current authority can call this.
+    /// Starts a two-step rotation of the whitelist authority.
     ///
-    /// The new authority is taken as a plain key rather than a signer so that
-    /// it can be a multisig vault PDA, which cannot sign a transaction
-    /// directly - check the address off-chain before sending.
-    pub fn set_authority(ctx: Context<SetAuthority>, new_authority: Pubkey) -> Result<()> {
+    /// The current authority signs the proposal; the incoming key is stored at
+    /// `[b"pending-authority"]` with the slot it may accept from, and nothing
+    /// changes until that key calls `accept_authority`. A wrong-but-valid
+    /// address is therefore recoverable: `cancel_authority_proposal` clears it
+    /// before the successor has accepted.
+    ///
+    /// The successor is taken as a plain key rather than a signer so that a
+    /// multisig vault PDA (which cannot sign a transaction) can be named; it
+    /// only has to sign the `accept_authority` call, which such a vault makes
+    /// through its own governance flow.
+    ///
+    /// `delay_slots` is the timelock between the proposal and the earliest
+    /// acceptance, bounded by `program_governance::MAX_DELAY_SLOTS`. Zero is a
+    /// handshake without a delay.
+    ///
+    /// A program can have one pending proposal at a time: a second
+    /// `propose_authority` fails while one exists, so the current authority has
+    /// to cancel first. That is deliberate - an overwrite would silently reset
+    /// someone else's agreed delay.
+    pub fn propose_authority(
+        ctx: Context<ProposeAuthority>,
+        new_authority: Pubkey,
+        delay_slots: u64,
+    ) -> Result<()> {
+        let config = &ctx.accounts.config;
+        let caller = ctx.accounts.authority.key();
+        let now = Clock::get()?.slot;
+
+        let mut pending =
+            stage_authority_proposal(config, &caller, &new_authority, delay_slots, now)?;
+        pending.bump = ctx.bumps.pending_authority;
+        ctx.accounts.pending_authority.set_inner(pending);
+
+        emit!(AuthorityProposed {
+            current: config.authority,
+            pending: new_authority,
+            effective_slot: ctx.accounts.pending_authority.effective_slot,
+        });
+
+        msg!(
+            "Authority rotation proposed to {} (effective at slot {})",
+            new_authority,
+            ctx.accounts.pending_authority.effective_slot
+        );
+        Ok(())
+    }
+
+    /// Completes a pending rotation. Only the incoming authority may accept,
+    /// and only at or after the proposal's `effective_slot`. The pending account
+    /// is closed and its rent goes to the successor.
+    pub fn accept_authority(ctx: Context<AcceptAuthority>) -> Result<()> {
+        let now = Clock::get()?.slot;
+        let signer = ctx.accounts.authority.key();
         let config = &mut ctx.accounts.config;
+        let pending = &ctx.accounts.pending_authority;
+        let previous = config.authority;
+
+        apply_authority_proposal(config, pending, &signer, now)?;
+
+        emit!(AuthorityUpdated {
+            previous,
+            current: config.authority,
+        });
+
+        msg!("Whitelist authority updated to: {}", config.authority);
+        Ok(())
+    }
+
+    /// Cancels a pending rotation before it is accepted. Only the current
+    /// authority can call this; the pending account is closed and its rent
+    /// returns to the current authority.
+    pub fn cancel_authority_proposal(ctx: Context<CancelAuthorityProposal>) -> Result<()> {
+        let config = &ctx.accounts.config;
 
         require_keys_eq!(
             config.authority,
@@ -184,21 +286,14 @@ pub mod transfer_hook {
             ErrorCode::Unauthorized
         );
 
-        require_keys_neq!(
-            new_authority,
-            Pubkey::default(),
-            ErrorCode::InvalidAuthority
-        );
-
-        let previous = config.authority;
-        config.authority = new_authority;
-
-        emit!(AuthorityUpdated {
-            previous,
-            current: new_authority,
+        emit!(AuthorityProposalCancelled {
+            pending: ctx.accounts.pending_authority.new_authority,
         });
 
-        msg!("Whitelist authority updated to: {}", new_authority);
+        msg!(
+            "Authority proposal for {} cancelled",
+            ctx.accounts.pending_authority.new_authority
+        );
         Ok(())
     }
 
@@ -724,6 +819,51 @@ fn close_entry_to(entry: &AccountInfo, destination: &AccountInfo) -> Result<()> 
     Ok(())
 }
 
+/// Validates a `propose_authority` call and returns the pending account to
+/// store. Pure so the rotation policy can be unit-tested without a validator.
+fn stage_authority_proposal(
+    config: &Config,
+    caller: &Pubkey,
+    new_authority: &Pubkey,
+    delay_slots: u64,
+    now_slot: u64,
+) -> Result<PendingAuthority> {
+    require_keys_eq!(config.authority, *caller, ErrorCode::Unauthorized);
+    require_keys_neq!(
+        *new_authority,
+        Pubkey::default(),
+        ErrorCode::InvalidAuthority
+    );
+    require!(
+        delay_slots <= program_governance::MAX_DELAY_SLOTS,
+        ErrorCode::DelayTooLong
+    );
+
+    Ok(PendingAuthority {
+        new_authority: *new_authority,
+        effective_slot: program_governance::effective_slot(now_slot, delay_slots)
+            .ok_or_else(|| error!(ErrorCode::DelayTooLong))?,
+        bump: 0,
+    })
+}
+
+/// Applies an accepted proposal: only the successor, only after the timelock.
+fn apply_authority_proposal(
+    config: &mut Config,
+    pending: &PendingAuthority,
+    signer: &Pubkey,
+    now_slot: u64,
+) -> Result<()> {
+    require_keys_eq!(pending.new_authority, *signer, ErrorCode::Unauthorized);
+    require!(
+        now_slot >= pending.effective_slot,
+        ErrorCode::ProposalNotReady
+    );
+
+    config.authority = pending.new_authority;
+    Ok(())
+}
+
 /// Writes `owner`'s path into its entry, clearing the unused tail so a shorter
 /// path cannot leave a longer one's bytes behind: `depth` governs the fold, but a
 /// reviewer should never have to wonder what is in the slots past it.
@@ -758,11 +898,33 @@ pub struct RootUpdated {
     pub authority: Pubkey,
 }
 
+/// A new whitelist root and the pause flag were published atomically.
+#[event]
+pub struct RootPublished {
+    pub root: [u8; 32],
+    pub paused: bool,
+    pub authority: Pubkey,
+}
+
 /// Transfers were halted or resumed.
 #[event]
 pub struct PausedSet {
     pub paused: bool,
     pub authority: Pubkey,
+}
+
+/// A two-step authority rotation was started; it is not in effect yet.
+#[event]
+pub struct AuthorityProposed {
+    pub current: Pubkey,
+    pub pending: Pubkey,
+    pub effective_slot: u64,
+}
+
+/// A pending rotation was cancelled by the current authority.
+#[event]
+pub struct AuthorityProposalCancelled {
+    pub pending: Pubkey,
 }
 
 /// The whitelist authority rotated.
@@ -806,6 +968,23 @@ pub struct TransferApproved {
 // -----------------------------------------------------------------------
 // ACCOUNT STRUCTURES
 // -----------------------------------------------------------------------
+
+/// The one in-flight authority rotation. It exists only between
+/// `propose_authority` and either `accept_authority` or
+/// `cancel_authority_proposal`; its presence is the "a proposal is pending"
+/// state, so a second proposal has to wait for one of those.
+#[account]
+#[derive(Debug)]
+pub struct PendingAuthority {
+    pub new_authority: Pubkey,
+    /// Earliest slot `accept_authority` may succeed.
+    pub effective_slot: u64,
+    pub bump: u8,
+}
+
+impl PendingAuthority {
+    pub const LEN: usize = 8 + program_governance::PENDING_AUTHORITY_BODY_LEN;
+}
 
 #[account]
 pub struct Config {
@@ -907,15 +1086,61 @@ pub struct SetPaused<'info> {
 }
 
 #[derive(Accounts)]
-pub struct SetAuthority<'info> {
-    #[account(
-        mut,
-        seeds = [b"config"],
-        bump = config.bump
-    )]
+pub struct ProposeAuthority<'info> {
+    #[account(seeds = [b"config"], bump = config.bump)]
     pub config: Account<'info, Config>,
 
+    /// Pays the rent for the pending-authority PDA.
+    #[account(mut)]
     pub authority: Signer<'info>,
+
+    #[account(
+        init,
+        payer = authority,
+        space = PendingAuthority::LEN,
+        seeds = [program_governance::PENDING_AUTHORITY_SEED],
+        bump
+    )]
+    pub pending_authority: Account<'info, PendingAuthority>,
+
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct AcceptAuthority<'info> {
+    #[account(mut, seeds = [b"config"], bump = config.bump)]
+    pub config: Account<'info, Config>,
+
+    /// Closed on acceptance; the successor receives the rent.
+    #[account(
+        mut,
+        close = authority,
+        seeds = [program_governance::PENDING_AUTHORITY_SEED],
+        bump = pending_authority.bump
+    )]
+    pub pending_authority: Account<'info, PendingAuthority>,
+
+    /// Must be the pending successor.
+    #[account(mut)]
+    pub authority: Signer<'info>,
+}
+
+#[derive(Accounts)]
+pub struct CancelAuthorityProposal<'info> {
+    #[account(seeds = [b"config"], bump = config.bump)]
+    pub config: Account<'info, Config>,
+
+    /// Receives the closed proposal's rent.
+    #[account(mut)]
+    pub authority: Signer<'info>,
+
+    #[account(
+        mut,
+        close = authority,
+        seeds = [program_governance::PENDING_AUTHORITY_SEED],
+        bump = pending_authority.bump
+    )]
+    pub pending_authority: Account<'info, PendingAuthority>,
 }
 
 #[derive(Accounts)]
@@ -1089,6 +1314,10 @@ pub enum ErrorCode {
     InvalidBatchAccount,
     #[msg("A batch account must be writable.")]
     BatchAccountNotWritable,
+    #[msg("The authority rotation delay is longer than the program allows.")]
+    DelayTooLong,
+    #[msg("The authority proposal's timelock has not elapsed yet.")]
+    ProposalNotReady,
 }
 
 // -----------------------------------------------------------------------
@@ -1782,6 +2011,81 @@ mod tests {
     }
 
     #[test]
+    fn publish_root_sets_root_and_pause_together() {
+        let authority = Pubkey::new_unique();
+        let new_root = [11u8; 32];
+
+        let (result, config) = call_admin(
+            crate::instruction::PublishRoot {
+                new_root,
+                paused: true,
+            }
+            .data(),
+            authority,
+            true,
+        );
+
+        assert!(result.is_ok());
+        assert_eq!(config.merkle_root, new_root);
+        assert!(config.paused);
+
+        // The same instruction is the publish-and-resume step.
+        let resumed_root = [12u8; 32];
+        let (result, config) = call_admin(
+            crate::instruction::PublishRoot {
+                new_root: resumed_root,
+                paused: false,
+            }
+            .data(),
+            authority,
+            true,
+        );
+        assert!(result.is_ok());
+        assert_eq!(config.merkle_root, resumed_root);
+        assert!(!config.paused);
+    }
+
+    #[test]
+    fn publish_root_guards_authority_and_zero_root() {
+        let authority = Pubkey::new_unique();
+
+        // A stranger cannot publish anything, and neither field changes.
+        let (result, config) = call_admin(
+            crate::instruction::PublishRoot {
+                new_root: [7u8; 32],
+                paused: true,
+            }
+            .data(),
+            authority,
+            false,
+        );
+        assert_eq!(
+            error_code(result.unwrap_err()),
+            u32::from(ErrorCode::Unauthorized)
+        );
+        assert_eq!(config.merkle_root, [3u8; 32]);
+        assert!(!config.paused);
+
+        // A zero root is refused atomically: the pause flag is not applied
+        // either, so a rejected publish leaves the config exactly as it was.
+        let (result, config) = call_admin(
+            crate::instruction::PublishRoot {
+                new_root: ZERO_ROOT,
+                paused: true,
+            }
+            .data(),
+            authority,
+            true,
+        );
+        assert_eq!(
+            error_code(result.unwrap_err()),
+            u32::from(ErrorCode::InvalidRoot)
+        );
+        assert_eq!(config.merkle_root, [3u8; 32]);
+        assert!(!config.paused);
+    }
+
+    #[test]
     fn set_paused_flips_the_flag() {
         let authority = Pubkey::new_unique();
 
@@ -1813,44 +2117,44 @@ mod tests {
     }
 
     #[test]
-    fn set_authority_rotates_and_guards() {
+    fn authority_handshake_stages_and_applies() {
         let authority = Pubkey::new_unique();
         let new_authority = Pubkey::new_unique();
+        let stranger = Pubkey::new_unique();
+        let mut config = config_with([3u8; 32], authority);
 
-        // A stranger cannot rotate it.
-        let (result, config) = call_admin(
-            crate::instruction::SetAuthority { new_authority }.data(),
-            authority,
-            false,
-        );
-        assert_eq!(
-            error_code(result.unwrap_err()),
-            u32::from(ErrorCode::Unauthorized)
-        );
-        assert_eq!(config.authority, authority);
+        // Only the current authority may propose.
+        let err = stage_authority_proposal(&config, &stranger, &new_authority, 0, 10).unwrap_err();
+        assert_eq!(error_code(err), u32::from(ErrorCode::Unauthorized));
 
         // The default pubkey is refused: it would freeze the whitelist.
-        let (result, config) = call_admin(
-            crate::instruction::SetAuthority {
-                new_authority: Pubkey::default(),
-            }
-            .data(),
-            authority,
-            true,
-        );
-        assert_eq!(
-            error_code(result.unwrap_err()),
-            u32::from(ErrorCode::InvalidAuthority)
-        );
+        let err =
+            stage_authority_proposal(&config, &authority, &Pubkey::default(), 0, 10).unwrap_err();
+        assert_eq!(error_code(err), u32::from(ErrorCode::InvalidAuthority));
+
+        // A delay past the bound is refused.
+        let err = stage_authority_proposal(
+            &config,
+            &authority,
+            &new_authority,
+            program_governance::MAX_DELAY_SLOTS + 1,
+            10,
+        )
+        .unwrap_err();
+        assert_eq!(error_code(err), u32::from(ErrorCode::DelayTooLong));
+
+        // Staging changes nothing on the config; the delay sets the first
+        // acceptable slot.
+        let pending = stage_authority_proposal(&config, &authority, &new_authority, 5, 10).unwrap();
+        assert_eq!(pending.effective_slot, 15);
         assert_eq!(config.authority, authority);
 
-        // The authority rotates.
-        let (result, config) = call_admin(
-            crate::instruction::SetAuthority { new_authority }.data(),
-            authority,
-            true,
-        );
-        assert!(result.is_ok());
+        // Only the successor accepts, and only once the timelock has elapsed.
+        let err = apply_authority_proposal(&mut config, &pending, &authority, 15).unwrap_err();
+        assert_eq!(error_code(err), u32::from(ErrorCode::Unauthorized));
+        let err = apply_authority_proposal(&mut config, &pending, &new_authority, 14).unwrap_err();
+        assert_eq!(error_code(err), u32::from(ErrorCode::ProposalNotReady));
+        apply_authority_proposal(&mut config, &pending, &new_authority, 15).unwrap();
         assert_eq!(config.authority, new_authority);
     }
 

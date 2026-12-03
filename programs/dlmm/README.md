@@ -633,3 +633,19 @@ cargo test-sbf
 # or
 cargo test --lib
 ```
+
+## Protocol fees, exact output and position transfers
+
+- **`set_protocol_fee(protocol_fee_bps, recipient)`** — pool authority only; the
+  cut is a share of the LP fee (0 at pool creation). Only the LP share is
+  credited to the bin that charged the fee; the protocol's share accumulates in
+  `protocol_fees_owed_a/b`.
+- **`collect_protocol_fees`** — permissionless, pays the accrual from the vaults
+  to the recipient's token accounts.
+- **`swap_exact_out(amount_out, max_amount_in, is_a_to_b, trade_id)`** — the
+  exact-output mirror of `swap`, using `fill_bins_exact_out`; it reverts rather
+  than partially filling and credits the grossed-up fee to the starting bin.
+- **`transfer_position(bin_id)`** — sender and recipient sign; the sender's
+  shares move to the recipient's position PDA for the same bin, created or
+  merged. A KYC-gated pool verifies the recipient. Owner transfer, not a
+  Token-2022 receipt.

@@ -15,9 +15,12 @@ import {
 } from '../components'
 import { useAccountState } from '../useAccountState'
 import {
+  ata,
   hookAuthority,
   kycConfig,
+  kycMint,
   settlementEscrowAuthority,
+  TOKEN_2022_PROGRAM_ID,
   twammLpPosition,
   twammOrder,
   twammPool,
@@ -31,12 +34,15 @@ import { formatDuration, useNow } from '../useNow'
 import {
   twammAddLiquidity,
   twammCancelOrder,
+  twammCollectProtocolFees,
   twammCreateLongTermOrder,
   twammExecuteVirtualOrders,
   twammInitializePool,
   twammRemoveLiquidity,
   twammSetAuthority,
   twammSetPaused,
+  twammSetProtocolFee,
+  twammTransferPosition,
   twammWithdrawProceeds,
 } from '@rwa-dex/sdk'
 import {
@@ -48,6 +54,7 @@ import { SAMPLE_TWAMM_POOL } from '../sampleData'
 import { useSampleMints } from '../useSampleMints'
 import { useTokenProgram } from '../useTokenProgram'
 import { hookAccountsForTransfers } from '@rwa-dex/sdk'
+import { ProtocolFeePanel, TransferPositionPanel } from '../AmmAdminPanels'
 
 export function TwammPage() {
   const { connection, publicKey, send, sampleMode } = useApp()
@@ -552,6 +559,54 @@ export function TwammPage() {
               </div>
             </Panel>
           </div>
+
+          <ProtocolFeePanel
+            key={pool.state.address.toBase58()}
+            feeLabel="Fee (bps)"
+            feeValue={pool.state.protocolFeeBps}
+            recipient={pool.state.protocolFeeRecipient}
+            owedA={pool.state.protocolFeesOwedA}
+            owedB={pool.state.protocolFeesOwedB}
+            disabled={!publicKey}
+            onSetFee={(fee, to) =>
+              void send('TWAMM set protocol fee', [
+                twammSetProtocolFee(publicKey!, pool.state!.mintA, pool.state!.mintB, fee, to),
+              ])
+            }
+            onCollect={() =>
+              void send('TWAMM collect protocol fees', [
+                twammCollectProtocolFees(
+                  pool.state!.mintA,
+                  pool.state!.mintB,
+                  pool.state!.protocolFeeRecipient,
+                  tokenProgramId,
+                ),
+              ])
+            }
+          />
+
+          <TransferPositionPanel
+            title="Transfer LP position"
+            description="Moves this wallet's LP shares to another owner, merging into their position if one exists. Future withdrawals and fee accrual follow the recipient."
+            key={`twamm:${pool.state.address.toBase58()}`}
+            storageKey={`twamm:${pool.state.address.toBase58()}`}
+            disabled={!publicKey || !lp.state}
+            buildTransfer={(recipient) => {
+              const wired = wiring.kycConfig
+                ? {
+                    config: kycConfig(),
+                    recipientAttestation: ata(recipient, kycMint(), TOKEN_2022_PROGRAM_ID),
+                  }
+                : undefined
+              return twammTransferPosition({
+                from: publicKey!,
+                to: recipient,
+                mintA: pool.state!.mintA,
+                mintB: pool.state!.mintB,
+                kyc: wired,
+              })
+            }}
+          />
         </>
       ) : null}
 

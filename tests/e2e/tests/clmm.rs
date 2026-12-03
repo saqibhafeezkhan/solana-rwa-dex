@@ -112,6 +112,10 @@ const IX_REMOVE_LIQUIDITY: [u8; 8] = [80, 85, 209, 72, 24, 206, 177, 108];
 const IX_COLLECT_FEES: [u8; 8] = [164, 152, 207, 99, 30, 186, 19, 182];
 const IX_SWAP: [u8; 8] = [248, 198, 158, 145, 225, 117, 135, 200];
 const IX_TRIP_BREAKER: [u8; 8] = [141, 130, 124, 235, 77, 100, 183, 10];
+const IX_SWAP_EXACT_OUT: [u8; 8] = [250, 73, 101, 33, 38, 207, 75, 184];
+const IX_SET_PROTOCOL_FEE: [u8; 8] = [173, 239, 83, 242, 136, 43, 144, 217];
+const IX_COLLECT_PROTOCOL_FEES: [u8; 8] = [22, 67, 23, 98, 150, 178, 70, 220];
+const IX_TRANSFER_POSITION: [u8; 8] = [139, 130, 102, 147, 135, 77, 113, 222];
 
 /// SPL mint layout (82 bytes): authority, supply, decimals, initialized flag.
 const MINT_DECIMALS: usize = 44;
@@ -190,7 +194,8 @@ const POOL_BITMAP_LEN: usize = 186;
 const POOL_BITMAP: usize = 190;
 /// The wiring tail after the bitmap bytes: `kyc_config`, `oracle_state` and
 /// `hooks_authority` (32 bytes each) then `settlement_slots` (8).
-const POOL_WIRING_TAIL: usize = 104;
+// kyc(32) + oracle(32) + hooks(32) + settlement_slots(8) + P11 fields(52).
+const POOL_WIRING_TAIL: usize = 156;
 /// Position layout: discriminator, pool, owner, lower, upper, liquidity, two fee
 /// snapshots, then the two banked fee amounts.
 const POSITION_OWNER: usize = 40;
@@ -1064,6 +1069,108 @@ impl Instructions {
         Instruction {
             program_id: PROGRAM_ID,
             accounts,
+            data,
+        }
+    }
+
+    /// The exact-output mirror of `swap`: same accounts, different arguments.
+    fn swap_exact_out(
+        payer: Address,
+        pool: Address,
+        mint_a: Address,
+        mint_b: Address,
+        user_token_a: Address,
+        user_token_b: Address,
+        amount_out: u64,
+        max_amount_in: u64,
+        is_a_to_b: bool,
+        walk: &[i32],
+    ) -> Instruction {
+        let mut ix = Self::swap(
+            payer,
+            pool,
+            mint_a,
+            mint_b,
+            user_token_a,
+            user_token_b,
+            0,
+            is_a_to_b,
+            walk,
+        );
+        let mut data = IX_SWAP_EXACT_OUT.to_vec();
+        data.extend_from_slice(&amount_out.to_le_bytes());
+        data.extend_from_slice(&max_amount_in.to_le_bytes());
+        data.push(u8::from(is_a_to_b));
+        data.extend_from_slice(&0u64.to_le_bytes());
+        ix.data = data;
+        ix
+    }
+
+    fn set_protocol_fee(pool: Address, authority: Address, pips: u32, recipient: Address) -> Instruction {
+        let mut data = IX_SET_PROTOCOL_FEE.to_vec();
+        data.extend_from_slice(&pips.to_le_bytes());
+        data.extend_from_slice(recipient.as_ref());
+        Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![
+                AccountMeta::new(pool, false),
+                AccountMeta::new_readonly(authority, true),
+            ],
+            data,
+        }
+    }
+
+    fn collect_protocol_fees(
+        pool: Address,
+        mint_a: Address,
+        mint_b: Address,
+        recipient_token_a: Address,
+        recipient_token_b: Address,
+    ) -> Instruction {
+        Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![
+                AccountMeta::new(pool, false),
+                AccountMeta::new_readonly(mint_a, false),
+                AccountMeta::new_readonly(mint_b, false),
+                AccountMeta::new(vault_pda(b"clmm-vault-a", pool, mint_a), false),
+                AccountMeta::new(vault_pda(b"clmm-vault-b", pool, mint_b), false),
+                AccountMeta::new(recipient_token_a, false),
+                AccountMeta::new(recipient_token_b, false),
+                AccountMeta::new_readonly(TOKEN_PROGRAM_ID, false),
+            ],
+            data: IX_COLLECT_PROTOCOL_FEES.to_vec(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transfer_position(
+        pool: Address,
+        mint_a: Address,
+        mint_b: Address,
+        from: Address,
+        to: Address,
+        lower: i32,
+        upper: i32,
+    ) -> Instruction {
+        let mut data = IX_TRANSFER_POSITION.to_vec();
+        data.extend_from_slice(&lower.to_le_bytes());
+        data.extend_from_slice(&upper.to_le_bytes());
+        Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![
+                AccountMeta::new_readonly(pool, false),
+                AccountMeta::new(position_pda(pool, from, lower, upper), false),
+                AccountMeta::new(position_pda(pool, to, lower, upper), false),
+                AccountMeta::new_readonly(tick_pda(pool, lower), false),
+                AccountMeta::new_readonly(tick_pda(pool, upper), false),
+                AccountMeta::new(from, true),
+                AccountMeta::new(to, true),
+                AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+                AccountMeta::new_readonly(PROGRAM_ID, false),
+                AccountMeta::new_readonly(PROGRAM_ID, false),
+                AccountMeta::new_readonly(PROGRAM_ID, false),
+            ],
             data,
         }
     }
@@ -2870,3 +2977,157 @@ fn a_wired_pool_circuit_breaks_itself_and_records_every_settlement() {
     assert_eq!(last_price, second_price);
 }
 
+
+// -----------------------------------------------------------------------
+// P10 / P11 / P9: exact output, protocol fees, transferable positions
+// -----------------------------------------------------------------------
+
+#[test]
+fn an_exact_output_swap_pays_the_requested_amount() {
+    let mut fixture = setup();
+    let payer = fixture.payer.pubkey();
+    let before_a = token_balance(&fixture.svm, fixture.user_token_a);
+    let before_b = token_balance(&fixture.svm, fixture.user_token_b);
+
+    let out = 1_000_000u64;
+    send(
+        &mut fixture.svm,
+        &fixture.payer,
+        &[Instructions::swap_exact_out(
+            payer,
+            fixture.pool,
+            fixture.mint_a,
+            fixture.mint_b,
+            fixture.user_token_a,
+            fixture.user_token_b,
+            out,
+            10_000_000,
+            true,
+            &[LOWER],
+        )],
+    );
+
+    assert_eq!(
+        token_balance(&fixture.svm, fixture.user_token_b),
+        before_b + out,
+        "the buyer receives exactly the requested output"
+    );
+    assert!(
+        token_balance(&fixture.svm, fixture.user_token_a) < before_a,
+        "and pays for it in the input token"
+    );
+}
+
+#[test]
+fn an_exact_output_swap_refuses_a_cap_below_the_required_input() {
+    let mut fixture = setup();
+    let payer = fixture.payer.pubkey();
+    let code = send_error(
+        &mut fixture.svm,
+        &fixture.payer,
+        &[Instructions::swap_exact_out(
+            payer,
+            fixture.pool,
+            fixture.mint_a,
+            fixture.mint_b,
+            fixture.user_token_a,
+            fixture.user_token_b,
+            1_000_000,
+            1, // far too little input
+            true,
+            &[LOWER],
+        )],
+    );
+    assert_eq!(code, 6032, "MaxAmountInExceeded");
+}
+
+#[test]
+fn a_protocol_fee_cut_accrues_and_is_collected() {
+    let mut fixture = setup();
+    let payer = fixture.payer.pubkey();
+
+    send(
+        &mut fixture.svm,
+        &fixture.payer,
+        &[Instructions::set_protocol_fee(
+            fixture.pool,
+            payer,
+            2_000, // 20% of the LP fee
+            payer,
+        )],
+    );
+
+    send(
+        &mut fixture.svm,
+        &fixture.payer,
+        &[Instructions::swap(
+            payer,
+            fixture.pool,
+            fixture.mint_a,
+            fixture.mint_b,
+            fixture.user_token_a,
+            fixture.user_token_b,
+            10_000_000,
+            true,
+            &[LOWER],
+        )],
+    );
+
+    let before_a = token_balance(&fixture.svm, fixture.user_token_a);
+    let before_b = token_balance(&fixture.svm, fixture.user_token_b);
+    send(
+        &mut fixture.svm,
+        &fixture.payer,
+        &[Instructions::collect_protocol_fees(
+            fixture.pool,
+            fixture.mint_a,
+            fixture.mint_b,
+            fixture.user_token_a,
+            fixture.user_token_b,
+        )],
+    );
+
+    let paid_a = token_balance(&fixture.svm, fixture.user_token_a) - before_a;
+    let paid_b = token_balance(&fixture.svm, fixture.user_token_b) - before_b;
+    assert!(
+        paid_a > 0 || paid_b > 0,
+        "the treasury received its cut ({paid_a} A, {paid_b} B)"
+    );
+}
+
+#[test]
+fn a_position_can_be_transferred_to_another_wallet() {
+    let mut fixture = setup();
+    let payer = fixture.payer.pubkey();
+    let recipient = Keypair::new();
+    fixture
+        .svm
+        .airdrop(&recipient.pubkey(), LAMPORTS)
+        .unwrap();
+
+    let old_position = position_pda(fixture.pool, payer, LOWER, UPPER);
+    let new_position = position_pda(fixture.pool, recipient.pubkey(), LOWER, UPPER);
+
+    send_with(
+        &mut fixture.svm,
+        &fixture.payer,
+        &[&fixture.payer, &recipient],
+        &[Instructions::transfer_position(
+            fixture.pool,
+            fixture.mint_a,
+            fixture.mint_b,
+            payer,
+            recipient.pubkey(),
+            LOWER,
+            UPPER,
+        )],
+    );
+
+    assert!(
+        fixture.svm.get_account(&old_position).is_none(),
+        "the sender's position is closed"
+    );
+    let moved = data_of(&fixture.svm, new_position);
+    assert_eq!(address_at(&moved, POSITION_OWNER), recipient.pubkey());
+    assert_eq!(u128_at(&moved, POSITION_LIQUIDITY), LIQUIDITY);
+}

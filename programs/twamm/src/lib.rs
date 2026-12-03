@@ -98,12 +98,28 @@ const LP_SEED: &[u8] = b"twamm-lp";
 /// Fee the embedded AMM charges on the flow it trades, in basis points. Flow
 /// that two opposing orders net out pays nothing: it never reaches the AMM.
 const FEE_BPS: u128 = 30;
+/// Split a collected fee into the LP share and the protocol's cut (P11).
+fn split_protocol_fee(fee: u64, protocol_fee_bps: u16) -> Result<(u64, u64)> {
+    let cut = u128::from(fee)
+        .checked_mul(u128::from(protocol_fee_bps))
+        .ok_or(ErrorCode::MathOverflow)?
+        / BPS_DENOMINATOR;
+    let cut = u64::try_from(cut).map_err(|_| error!(ErrorCode::MathOverflow))?;
+    Ok((fee.checked_sub(cut).ok_or(ErrorCode::MathOverflow)?, cut))
+}
+
 /// Denominator for [`FEE_BPS`].
 const BPS_DENOMINATOR: u128 = 10_000;
 
 /// Longest duration an order may state, in seconds. A year is far past any
 /// institutional execution window and keeps the rate arithmetic in range.
 const MAX_DURATION_SECONDS: i64 = 365 * 24 * 60 * 60;
+
+/// The most pools one `execute_virtual_orders_batch` call may crank. Each pool
+/// costs a pool account, an oracle slot and its expired orders, so eight keeps
+/// the account list inside the transaction budget - the same ceiling the other
+/// protocol batches use.
+const MAX_POOLS_PER_CRANK: usize = 8;
 
 #[program]
 pub mod twamm {
@@ -254,6 +270,10 @@ pub mod twamm {
         pool.bump = ctx.bumps.pool;
         pool.vault_a_bump = ctx.bumps.vault_a;
         pool.vault_b_bump = ctx.bumps.vault_b;
+        pool.protocol_fee_bps = 0;
+        pool.protocol_fee_recipient = authority;
+        pool.protocol_fees_owed_a = 0;
+        pool.protocol_fees_owed_b = 0;
 
         let position = &mut ctx.accounts.lp_position;
         position.pool = pool.key();
@@ -787,6 +807,146 @@ pub mod twamm {
         Ok(())
     }
 
+    /// Cranks several pools in one permissionless transaction.
+    ///
+    /// `execute_virtual_orders` only advances one pool; a keeper watching N
+    /// pools otherwise needs N transactions (and N chances to be front-run by
+    /// the next block). This instruction settles the elapsed virtual flow for
+    /// each pool in `order_counts`, in the same order, so one cranker can keep
+    /// a whole deployment current per slot. Every pool keeps the same
+    /// guarantees as the single-pool crank: the walk starts at the pool's own
+    /// head and refuses to leave an expired order behind.
+    ///
+    /// `order_counts[i]` is how many expired orders of pool `i` follow in
+    /// `remaining_accounts`. The layout, per pool, in instruction order, is:
+    ///
+    /// * the `Pool` PDA (writable),
+    /// * the oracle state PDA, or this program's own ID when that pool's
+    ///   oracle rail is off,
+    /// * that pool's expired orders, from its head in list order.
+    ///
+    /// The optional `oracle_program` account is the oracle program when any
+    /// pool in the batch has its oracle rail on, and this program's own ID when
+    /// none does. A pool may only appear once per batch (`DuplicatePoolInBatch`)
+    /// and a batch may crank at most `MAX_POOLS_PER_CRANK` pools.
+    pub fn execute_virtual_orders_batch<'info>(
+        ctx: Context<'info, ExecuteVirtualOrdersBatch<'info>>,
+        order_counts: Vec<u16>,
+    ) -> Result<()> {
+        require!(!order_counts.is_empty(), ErrorCode::EmptyBatch);
+        require!(
+            order_counts.len() <= MAX_POOLS_PER_CRANK,
+            ErrorCode::BatchTooLarge
+        );
+
+        // Each pool costs two fixed accounts (itself and its oracle slot) plus
+        // `order_counts[i]` order accounts. Checking the total up front keeps
+        // the slicing below panic-free.
+        let mut expected_accounts = order_counts.len() * 2;
+        for count in &order_counts {
+            expected_accounts = expected_accounts
+                .checked_add(*count as usize)
+                .ok_or(ErrorCode::MathOverflow)?;
+        }
+        require!(
+            ctx.remaining_accounts.len() == expected_accounts,
+            ErrorCode::BatchAccountsMismatch
+        );
+
+        let now = Clock::get()?.unix_timestamp;
+        let program_id = ctx.program_id;
+        let mut cursor = 0usize;
+        let mut seen = [Pubkey::default(); MAX_POOLS_PER_CRANK];
+
+        for (index, order_count) in order_counts.iter().enumerate() {
+            let pool_info = &ctx.remaining_accounts[cursor];
+            let oracle_info = &ctx.remaining_accounts[cursor + 1];
+            cursor += 2;
+            let orders = &ctx.remaining_accounts[cursor..cursor + *order_count as usize];
+            cursor += *order_count as usize;
+
+            require!(pool_info.is_writable, ErrorCode::PoolAccountNotWritable);
+
+            // Load the pool in place and re-derive its PDA from its own mints,
+            // so a caller cannot substitute a different program-owned account
+            // for the one it claims to crank.
+            let mut pool = Account::<Pool>::try_from(pool_info)?;
+            let (expected_pool, _) = Pubkey::find_program_address(
+                &[POOL_SEED, pool.mint_a.as_ref(), pool.mint_b.as_ref()],
+                program_id,
+            );
+            require_keys_eq!(
+                pool_info.key(),
+                expected_pool,
+                ErrorCode::InvalidPoolAccount
+            );
+            require!(
+                !seen[..index].contains(&pool_info.key()),
+                ErrorCode::DuplicatePoolInBatch
+            );
+            seen[index] = pool_info.key();
+
+            let pool_key = pool_info.key();
+
+            // Oracle rail, pre-trade: this pool is about to net and trade
+            // virtual flow at its marginal price.
+            if pool.oracle_state != Pubkey::default() {
+                require!(
+                    ctx.accounts.oracle_program.is_some(),
+                    ErrorCode::RailAccountUnexpected
+                );
+                let (expected_oracle, _) =
+                    Pubkey::find_program_address(&[b"oracle", pool_key.as_ref()], &oracle::ID);
+                require_keys_eq!(
+                    oracle_info.key(),
+                    expected_oracle,
+                    ErrorCode::WrongOracleState
+                );
+                let oracle_account = UncheckedAccount::try_from(oracle_info);
+                oracle_check_pre_trade(&pool, &oracle_account)?;
+            } else {
+                require_keys_eq!(
+                    oracle_info.key(),
+                    crate::ID,
+                    ErrorCode::RailAccountUnexpected
+                );
+            }
+
+            let (_, walk_cursor, _) = walk_order_list(
+                &mut pool,
+                &pool_key,
+                program_id,
+                now,
+                orders,
+                WalkMode::SettleExpired,
+            )?;
+            finish_walk(&mut pool, walk_cursor, now)?;
+
+            // Oracle rail, post-trade.
+            if pool.oracle_state != Pubkey::default() {
+                let oracle_account = UncheckedAccount::try_from(oracle_info);
+                oracle_record_post_trade(&pool, &oracle_account)?;
+            }
+
+            // Write the advanced pool back; `Account::try_from` works on a
+            // copy, so nothing is persisted until this point.
+            pool.exit(program_id)?;
+
+            emit!(VirtualOrdersExecuted {
+                pool: pool_key,
+                executed_until: now,
+                reserve_a: pool.reserve_a,
+                reserve_b: pool.reserve_b,
+                sell_rate_a: pool.sell_rate_a,
+                sell_rate_b: pool.sell_rate_b,
+            });
+
+            msg!("Virtual orders executed to {} for pool {}", now, pool_key);
+        }
+
+        Ok(())
+    }
+
     /// Pays out a settled order: the output token it earned, plus a refund of
     /// any input the rate's integer division left in escrow. The order account
     /// is closed and its rent returns to the owner.
@@ -1280,6 +1440,166 @@ pub mod twamm {
 
     /// Hands the pool's admin role to `new_authority`, so the pause key can be
     /// rotated onto a new multisig without redeploying the pool.
+    /// Sets the protocol fee switch (P11).
+    pub fn set_protocol_fee(
+        ctx: Context<Admin>,
+        protocol_fee_bps: u16,
+        recipient: Pubkey,
+    ) -> Result<()> {
+        require!(
+            u128::from(protocol_fee_bps) <= BPS_DENOMINATOR,
+            ErrorCode::ProtocolFeeTooHigh
+        );
+        require_keys_neq!(recipient, Pubkey::default(), ErrorCode::InvalidAuthority);
+
+        let pool = &mut ctx.accounts.pool;
+        pool.protocol_fee_bps = protocol_fee_bps;
+        pool.protocol_fee_recipient = recipient;
+        emit!(ProtocolFeeUpdated {
+            pool: pool.key(),
+            protocol_fee_bps,
+            recipient,
+        });
+        msg!("Protocol fee: {} bps to {}", protocol_fee_bps, recipient);
+        Ok(())
+    }
+
+    /// Pays accrued protocol fees to the recipient's token accounts.
+    pub fn collect_protocol_fees<'info>(
+        ctx: Context<'info, CollectProtocolFees<'info>>,
+    ) -> Result<()> {
+        let pool = &mut ctx.accounts.pool;
+        let (owed_a, owed_b) = (pool.protocol_fees_owed_a, pool.protocol_fees_owed_b);
+        if owed_a == 0 && owed_b == 0 {
+            msg!("No protocol fees to collect");
+            return Ok(());
+        }
+        pool.protocol_fees_owed_a = 0;
+        pool.protocol_fees_owed_b = 0;
+
+        let (pool_key, mint_a_key, mint_b_key, pool_bump) =
+            (pool.key(), pool.mint_a, pool.mint_b, pool.bump);
+        let recipient = pool.protocol_fee_recipient;
+        let pool_seeds: [&[u8]; 4] = [
+            POOL_SEED,
+            mint_a_key.as_ref(),
+            mint_b_key.as_ref(),
+            &[pool_bump],
+        ];
+        let pool_info = ctx.accounts.pool.to_account_info();
+        let hooks: Vec<AccountInfo<'info>> = ctx
+            .remaining_accounts
+            .iter()
+            .filter(|a| a.owner != ctx.program_id)
+            .cloned()
+            .collect();
+
+        if owed_a > 0 {
+            transfer_checked(
+                &ctx.accounts.token_program,
+                &ctx.accounts.vault_a,
+                &ctx.accounts.mint_a,
+                &ctx.accounts.recipient_token_a.to_account_info(),
+                &pool_info,
+                &hooks,
+                &[&pool_seeds],
+                owed_a,
+            )?;
+        }
+        if owed_b > 0 {
+            transfer_checked(
+                &ctx.accounts.token_program,
+                &ctx.accounts.vault_b,
+                &ctx.accounts.mint_b,
+                &ctx.accounts.recipient_token_b.to_account_info(),
+                &pool_info,
+                &hooks,
+                &[&pool_seeds],
+                owed_b,
+            )?;
+        }
+
+        emit!(ProtocolFeesCollected {
+            pool: pool_key,
+            recipient,
+            amount_a: owed_a,
+            amount_b: owed_b,
+        });
+        msg!("Collected {} A and {} B of protocol fees", owed_a, owed_b);
+        Ok(())
+    }
+
+    /// Transfers an LP position to another wallet (P9). The sender's position
+    /// is closed and its shares merged into the recipient's position, created
+    /// on first transfer. A KYC-gated pool verifies the recipient.
+    pub fn transfer_position(ctx: Context<TransferPosition>) -> Result<()> {
+        let from = ctx.accounts.from.key();
+        let to = ctx.accounts.to.key();
+        require_keys_neq!(from, to, ErrorCode::PositionTransferToSelf);
+
+        if ctx.accounts.pool.kyc_config != Pubkey::default() {
+            let kyc_config = ctx
+                .accounts
+                .kyc_config
+                .as_ref()
+                .ok_or(ErrorCode::RailAccountUnexpected)?;
+            require_keys_eq!(
+                kyc_config.key(),
+                ctx.accounts.pool.kyc_config,
+                ErrorCode::WrongKycConfig
+            );
+            require_keys_eq!(
+                ctx.accounts
+                    .kyc_program
+                    .as_ref()
+                    .ok_or(ErrorCode::RailAccountUnexpected)?
+                    .key(),
+                kyc_gate::ID,
+                ErrorCode::RailAccountUnexpected
+            );
+            let cpi_accounts = kyc_gate::cpi::accounts::VerifyKyc {
+                kyc_config: kyc_config.to_account_info(),
+                user: ctx.accounts.to.to_account_info(),
+                user_kyc_account: ctx
+                    .accounts
+                    .recipient_kyc_account
+                    .as_ref()
+                    .ok_or(ErrorCode::RailAccountUnexpected)?
+                    .to_account_info(),
+            };
+            kyc_gate::cpi::verify_kyc(CpiContext::new(kyc_gate::ID, cpi_accounts))?;
+        }
+
+        let position = &mut ctx.accounts.position;
+        let moved = position.shares;
+        position.shares = 0;
+
+        let new_position = &mut ctx.accounts.new_position;
+        if new_position.owner == Pubkey::default() {
+            new_position.pool = ctx.accounts.pool.key();
+            new_position.owner = to;
+            new_position.bump = ctx.bumps.new_position;
+        } else {
+            require!(
+                new_position.owner == to && new_position.pool == ctx.accounts.pool.key(),
+                ErrorCode::WrongLpPosition
+            );
+        }
+        new_position.shares = new_position
+            .shares
+            .checked_add(moved)
+            .ok_or(ErrorCode::MathOverflow)?;
+
+        emit!(PositionTransferred {
+            pool: ctx.accounts.pool.key(),
+            from,
+            to,
+            shares: moved,
+        });
+        msg!("Transferred {} shares from {} to {}", moved, from, to);
+        Ok(())
+    }
+
     pub fn set_authority<'info>(
         ctx: Context<'info, Admin<'info>>,
         new_authority: Pubkey,
@@ -1609,20 +1929,41 @@ fn execute_segment(pool: &mut Pool, dt: i64) -> Result<()> {
     let mut reserve_a = pool.reserve_a;
     let mut reserve_b = pool.reserve_b;
 
-    let out_b = amount_out(offered_a_u64 - cross_a, reserve_a, reserve_b)?;
+    let in_a = offered_a_u64 - cross_a;
+    let out_b = amount_out(in_a, reserve_a, reserve_b)?;
+    // P11: the fee the AMM keeps is implicit in `amount_out` (`in - net_in`).
+    // Divert the protocol's share before crediting the input to the reserve, so
+    // the cut is not also counted as LP liquidity.
+    let fee_a = in_a
+        - u64::try_from(u128::from(in_a) * (BPS_DENOMINATOR - FEE_BPS) / BPS_DENOMINATOR)
+            .map_err(|_| error!(ErrorCode::MathOverflow))?;
+    let (_, cut_a) = split_protocol_fee(fee_a, pool.protocol_fee_bps)?;
     reserve_a = reserve_a
-        .checked_add(offered_a_u64 - cross_a)
+        .checked_add(in_a - cut_a)
         .ok_or(ErrorCode::MathOverflow)?;
     reserve_b = reserve_b
         .checked_sub(out_b)
         .ok_or(ErrorCode::MathOverflow)?;
+    pool.protocol_fees_owed_a = pool
+        .protocol_fees_owed_a
+        .checked_add(cut_a)
+        .ok_or(ErrorCode::MathOverflow)?;
 
-    let out_a = amount_out(offered_b_u64 - cross_b, reserve_b, reserve_a)?;
+    let in_b = offered_b_u64 - cross_b;
+    let out_a = amount_out(in_b, reserve_b, reserve_a)?;
+    let fee_b = in_b
+        - u64::try_from(u128::from(in_b) * (BPS_DENOMINATOR - FEE_BPS) / BPS_DENOMINATOR)
+            .map_err(|_| error!(ErrorCode::MathOverflow))?;
+    let (_, cut_b) = split_protocol_fee(fee_b, pool.protocol_fee_bps)?;
     reserve_b = reserve_b
-        .checked_add(offered_b_u64 - cross_b)
+        .checked_add(in_b - cut_b)
         .ok_or(ErrorCode::MathOverflow)?;
     reserve_a = reserve_a
         .checked_sub(out_a)
+        .ok_or(ErrorCode::MathOverflow)?;
+    pool.protocol_fees_owed_b = pool
+        .protocol_fees_owed_b
+        .checked_add(cut_b)
         .ok_or(ErrorCode::MathOverflow)?;
 
     pool.reserve_a = reserve_a;
@@ -2218,6 +2559,32 @@ pub struct AuthorityUpdated {
     pub current: Pubkey,
 }
 
+/// The protocol fee switch changed.
+#[event]
+pub struct ProtocolFeeUpdated {
+    pub pool: Pubkey,
+    pub protocol_fee_bps: u16,
+    pub recipient: Pubkey,
+}
+
+/// Accrued protocol fees were paid to the recipient.
+#[event]
+pub struct ProtocolFeesCollected {
+    pub pool: Pubkey,
+    pub recipient: Pubkey,
+    pub amount_a: u64,
+    pub amount_b: u64,
+}
+
+/// An LP position moved to another wallet.
+#[event]
+pub struct PositionTransferred {
+    pub pool: Pubkey,
+    pub from: Pubkey,
+    pub to: Pubkey,
+    pub shares: u128,
+}
+
 // -----------------------------------------------------------------------
 // ACCOUNT STRUCTURES
 // -----------------------------------------------------------------------
@@ -2277,6 +2644,13 @@ pub struct Pool {
     pub bump: u8,
     pub vault_a_bump: u8,
     pub vault_b_bump: u8,
+    // P11 protocol fee switch. Off by default.
+    /// Share of the embedded AMM's fee diverted to the treasury, in basis
+    /// points of that fee.
+    pub protocol_fee_bps: u16,
+    pub protocol_fee_recipient: Pubkey,
+    pub protocol_fees_owed_a: u64,
+    pub protocol_fees_owed_b: u64,
 }
 
 impl Pool {
@@ -2301,7 +2675,11 @@ impl Pool {
         + 8
         + 1
         + 1
-        + 1;
+        + 1
+        + 2
+        + 32
+        + 8
+        + 8;
 }
 
 /// One long-term order: a rate, an expiry, and what the pool owes it.
@@ -2639,6 +3017,15 @@ pub struct CreateLongTermOrder<'info> {
 }
 
 #[derive(Accounts)]
+pub struct ExecuteVirtualOrdersBatch<'info> {
+    /// The oracle program, required whenever any pool in the batch has its
+    /// oracle rail on. Pass this program's own ID when none does.
+    pub oracle_program: Option<Program<'info, oracle::program::Oracle>>,
+    // Remaining accounts: per pool, the pool, its oracle slot, then its
+    // expired orders - see the handler for the exact layout.
+}
+
+#[derive(Accounts)]
 pub struct ExecuteVirtualOrders<'info> {
     #[account(
         mut,
@@ -2935,6 +3322,89 @@ pub struct Admin<'info> {
     pub authority: Signer<'info>,
 }
 
+#[derive(Accounts)]
+pub struct CollectProtocolFees<'info> {
+    #[account(
+        mut,
+        seeds = [POOL_SEED, mint_a.key().as_ref(), mint_b.key().as_ref()],
+        bump = pool.bump
+    )]
+    pub pool: Box<Account<'info, Pool>>,
+
+    pub mint_a: Box<InterfaceAccount<'info, Mint>>,
+    pub mint_b: Box<InterfaceAccount<'info, Mint>>,
+
+    #[account(
+        mut,
+        seeds = [VAULT_A_SEED, pool.key().as_ref(), pool.mint_a.as_ref()],
+        bump = pool.vault_a_bump,
+        token::mint = mint_a,
+        token::authority = pool,
+    )]
+    pub vault_a: Box<InterfaceAccount<'info, TokenAccount>>,
+
+    #[account(
+        mut,
+        seeds = [VAULT_B_SEED, pool.key().as_ref(), pool.mint_b.as_ref()],
+        bump = pool.vault_b_bump,
+        token::mint = mint_b,
+        token::authority = pool,
+    )]
+    pub vault_b: Box<InterfaceAccount<'info, TokenAccount>>,
+
+    #[account(
+        mut,
+        token::authority = pool.protocol_fee_recipient,
+        constraint = recipient_token_a.mint == pool.mint_a @ ErrorCode::WrongMint
+    )]
+    pub recipient_token_a: Box<InterfaceAccount<'info, TokenAccount>>,
+
+    #[account(
+        mut,
+        token::authority = pool.protocol_fee_recipient,
+        constraint = recipient_token_b.mint == pool.mint_b @ ErrorCode::WrongMint
+    )]
+    pub recipient_token_b: Box<InterfaceAccount<'info, TokenAccount>>,
+
+    pub token_program: Interface<'info, TokenInterface>,
+}
+
+#[derive(Accounts)]
+pub struct TransferPosition<'info> {
+    #[account(
+        seeds = [POOL_SEED, pool.mint_a.as_ref(), pool.mint_b.as_ref()],
+        bump = pool.bump
+    )]
+    pub pool: Box<Account<'info, Pool>>,
+
+    #[account(
+        mut,
+        close = from,
+        seeds = [LP_SEED, pool.key().as_ref(), from.key().as_ref()],
+        bump = position.bump,
+        constraint = position.owner == from.key() @ ErrorCode::WrongLpPosition,
+    )]
+    pub position: Box<Account<'info, LpPosition>>,
+
+    #[account(
+        init_if_needed,
+        payer = from,
+        space = LpPosition::LEN,
+        seeds = [LP_SEED, pool.key().as_ref(), to.key().as_ref()],
+        bump,
+    )]
+    pub new_position: Box<Account<'info, LpPosition>>,
+
+    #[account(mut)]
+    pub from: Signer<'info>,
+    pub to: Signer<'info>,
+    pub system_program: Program<'info, System>,
+
+    pub kyc_config: Option<UncheckedAccount<'info>>,
+    pub recipient_kyc_account: Option<UncheckedAccount<'info>>,
+    pub kyc_program: Option<UncheckedAccount<'info>>,
+}
+
 #[error_code]
 pub enum ErrorCode {
     #[msg("Math overflow")]
@@ -2997,6 +3467,27 @@ pub enum ErrorCode {
     InvalidAuthority,
     #[msg("Settlement custody account is not the hook authority's ATA for the output mint")]
     InvalidCustodyAccount,
+    #[msg("A batch must carry at least one pool")]
+    EmptyBatch,
+    #[msg("A batch may crank at most 8 pools")]
+    BatchTooLarge,
+    #[msg("A batch has the wrong number of remaining accounts for its order counts")]
+    BatchAccountsMismatch,
+    #[msg("A batch account is not the canonical pool PDA for its mints")]
+    InvalidPoolAccount,
+    #[msg("The same pool appears twice in one batch")]
+    DuplicatePoolInBatch,
+    #[msg("A pool account must be passed as writable")]
+    PoolAccountNotWritable,
+    // P11 / P9 additions (appended).
+    #[msg("Protocol fee exceeds the LP fee it is taken from")]
+    ProtocolFeeTooHigh,
+    #[msg("A position cannot be transferred to its current owner")]
+    PositionTransferToSelf,
+    #[msg("LP position does not match its owner or pool")]
+    WrongLpPosition,
+    #[msg("Token mint does not match the pool")]
+    WrongMint,
 }
 
 #[cfg(test)]
@@ -3032,6 +3523,10 @@ mod tests {
             oracle_state: Pubkey::default(),
             hooks_authority: Pubkey::default(),
             settlement_slots: 0,
+            protocol_fee_bps: 0,
+            protocol_fee_recipient: Pubkey::default(),
+            protocol_fees_owed_a: 0,
+            protocol_fees_owed_b: 0,
         }
     }
 

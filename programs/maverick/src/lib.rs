@@ -228,6 +228,10 @@ pub mod maverick {
         pool.oracle_state = oracle_state_key;
         pool.hooks_authority = hooks_authority;
         pool.settlement_slots = settlement_slots;
+        pool.protocol_fee_bps = 0;
+        pool.protocol_fee_recipient = authority;
+        pool.protocol_fees_owed_a = 0;
+        pool.protocol_fees_owed_b = 0;
         pool.bump = ctx.bumps.pool;
         pool.vault_a_bump = ctx.bumps.vault_a;
         pool.vault_b_bump = ctx.bumps.vault_b;
@@ -972,15 +976,29 @@ pub mod maverick {
                         .ok_or(ErrorCode::MathOverflow)?;
                     require!(remaining > 0, ErrorCode::ZeroAmount);
 
+                    let (lp_fee, protocol_cut) = split_protocol_fee(fee, pool.protocol_fee_bps)?;
+                    if protocol_cut > 0 {
+                        if is_a_to_b {
+                            pool.protocol_fees_owed_a = pool
+                                .protocol_fees_owed_a
+                                .checked_add(protocol_cut)
+                                .ok_or(ErrorCode::MathOverflow)?;
+                        } else {
+                            pool.protocol_fees_owed_b = pool
+                                .protocol_fees_owed_b
+                                .checked_add(protocol_cut)
+                                .ok_or(ErrorCode::MathOverflow)?;
+                        }
+                    }
                     if is_a_to_b {
                         bin.reserve_a = bin
                             .reserve_a
-                            .checked_add(fee)
+                            .checked_add(lp_fee)
                             .ok_or(ErrorCode::MathOverflow)?;
                     } else {
                         bin.reserve_b = bin
                             .reserve_b
-                            .checked_add(fee)
+                            .checked_add(lp_fee)
                             .ok_or(ErrorCode::MathOverflow)?;
                     }
                     started = true;
@@ -1230,6 +1248,638 @@ pub mod maverick {
 
     /// Hands the pool's admin role to `new_authority`, so the pause key can be
     /// rotated onto a new multisig without redeploying the pool.
+    /// Buys an exact amount of output, paying at most `max_amount_in`. The
+    /// mirror of [`swap`](Self::swap): the bin walk stops when the output is
+    /// filled and the whole trade reverts if the input requirement exceeds the
+    /// cap. The fee is grossed up on the net input the walk requires and
+    /// credited to the starting bin, exactly as an exact-input trade does.
+    pub fn swap_exact_out<'info>(
+        ctx: Context<'info, Swap<'info>>,
+        amount_out: u64,
+        max_amount_in: u64,
+        is_a_to_b: bool,
+        trade_id: u64,
+    ) -> Result<()> {
+        require!(amount_out > 0, ErrorCode::ZeroAmount);
+        require!(max_amount_in > 0, ErrorCode::ZeroAmount);
+        require!(!ctx.accounts.pool.paused, ErrorCode::PoolPaused);
+
+        // Same rail policy as `swap`.
+        let pool_key = ctx.accounts.pool.key();
+        let settlement_on = ctx.accounts.pool.hooks_authority != Pubkey::default();
+        if ctx.accounts.pool.kyc_config != Pubkey::default() {
+            let kyc_config = ctx
+                .accounts
+                .kyc_config
+                .as_ref()
+                .ok_or(ErrorCode::RailAccountUnexpected)?;
+            require_keys_eq!(
+                kyc_config.key(),
+                ctx.accounts.pool.kyc_config,
+                ErrorCode::WrongKycConfig
+            );
+        } else {
+            require!(
+                ctx.accounts.kyc_config.is_none(),
+                ErrorCode::RailAccountUnexpected
+            );
+            require_keys_eq!(
+                ctx.accounts.user_kyc_account.key(),
+                crate::ID,
+                ErrorCode::RailAccountUnexpected
+            );
+        }
+        if ctx.accounts.pool.oracle_state != Pubkey::default() {
+            let oracle_state = ctx
+                .accounts
+                .oracle_state
+                .as_ref()
+                .ok_or(ErrorCode::RailAccountUnexpected)?;
+            let (expected, _) =
+                Pubkey::find_program_address(&[b"oracle", pool_key.as_ref()], &oracle::ID);
+            require_keys_eq!(oracle_state.key(), expected, ErrorCode::WrongOracleState);
+        } else {
+            require!(
+                ctx.accounts.oracle_state.is_none(),
+                ErrorCode::RailAccountUnexpected
+            );
+        }
+        if settlement_on {
+            let (expected_hooks, _) =
+                Pubkey::find_program_address(&[b"hook_authority"], &hooks::ID);
+            require_keys_eq!(
+                ctx.accounts
+                    .hooks_authority
+                    .as_ref()
+                    .ok_or(ErrorCode::RailAccountUnexpected)?
+                    .key(),
+                expected_hooks,
+                ErrorCode::WrongHooksAuthority
+            );
+            require!(trade_id != 0, ErrorCode::InvalidTradeId);
+        } else {
+            require!(trade_id == 0, ErrorCode::InvalidTradeId);
+            require!(
+                ctx.accounts.hooks_authority.is_none(),
+                ErrorCode::RailAccountUnexpected
+            );
+            for rail in [
+                ctx.accounts.settlement_config.as_ref(),
+                ctx.accounts.settlement_program.as_ref(),
+                ctx.accounts.associated_token_program.as_ref(),
+            ] {
+                require_keys_eq!(rail.key(), crate::ID, ErrorCode::RailAccountUnexpected);
+            }
+            require!(
+                ctx.accounts.custody_token_account.is_none(),
+                ErrorCode::RailAccountUnexpected
+            );
+            require!(
+                ctx.accounts.settlement_vault.is_none(),
+                ErrorCode::RailAccountUnexpected
+            );
+            require!(
+                ctx.accounts.settlement_vault_token.is_none(),
+                ErrorCode::RailAccountUnexpected
+            );
+        }
+
+        if ctx.accounts.pool.kyc_config != Pubkey::default() {
+            let cpi_accounts = kyc_gate::cpi::accounts::VerifyKyc {
+                kyc_config: ctx
+                    .accounts
+                    .kyc_config
+                    .as_ref()
+                    .ok_or(ErrorCode::RailAccountUnexpected)?
+                    .to_account_info(),
+                user: ctx.accounts.user.to_account_info(),
+                user_kyc_account: ctx.accounts.user_kyc_account.to_account_info(),
+            };
+            kyc_gate::cpi::verify_kyc(CpiContext::new(kyc_gate::ID, cpi_accounts))?;
+        }
+
+        if ctx.accounts.pool.oracle_state != Pubkey::default() {
+            let start_price = bin_price_raw(
+                ctx.accounts.pool.active_bin_id,
+                ctx.accounts.pool.bin_step,
+                ctx.accounts.pool.decimals_a,
+                ctx.accounts.pool.decimals_b,
+            )?;
+            let (mint_a_key, mint_b_key, pool_bump) = (
+                ctx.accounts.pool.mint_a,
+                ctx.accounts.pool.mint_b,
+                ctx.accounts.pool.bump,
+            );
+            let bump = [pool_bump];
+            let pool_seeds: &[&[u8]] =
+                &[POOL_SEED, mint_a_key.as_ref(), mint_b_key.as_ref(), &bump];
+            let cpi_accounts = oracle::cpi::accounts::CheckDeviation {
+                oracle_state: ctx
+                    .accounts
+                    .oracle_state
+                    .as_ref()
+                    .ok_or(ErrorCode::RailAccountUnexpected)?
+                    .to_account_info(),
+                pool: ctx.accounts.pool.to_account_info(),
+            };
+            let signer_seeds: &[&[&[u8]]] = &[pool_seeds];
+            let cpi_ctx = CpiContext::new(oracle::ID, cpi_accounts).with_signer(signer_seeds);
+            oracle::cpi::check_deviation(cpi_ctx, start_price)?;
+        }
+
+        let program_id = ctx.program_id;
+        let remaining_accounts = ctx.remaining_accounts;
+        let hooks = hook_accounts(program_id, remaining_accounts);
+        require!(
+            remaining_accounts.iter().any(|a| a.owner == program_id),
+            ErrorCode::NoBinArrays
+        );
+
+        let pool_bump = ctx.accounts.pool.bump;
+        let mint_a_key = ctx.accounts.pool.mint_a;
+        let mint_b_key = ctx.accounts.pool.mint_b;
+        let dir: i32 = if is_a_to_b { 1 } else { -1 };
+        let start_bin_id = ctx.accounts.pool.active_bin_id;
+        let net_in: u64;
+        let fee: u64;
+
+        {
+            let pool = &mut ctx.accounts.pool;
+            let mut cursor = start_bin_id;
+            let mut active_bin_id = start_bin_id;
+            let mut remaining_out: u64 = amount_out;
+            let mut started = false;
+            let mut net: u128 = 0;
+            let mut fee_rate: u128 = 0;
+
+            for account in remaining_accounts.iter() {
+                if account.owner != program_id {
+                    continue;
+                }
+                if started && remaining_out == 0 {
+                    break;
+                }
+                require!(account.is_writable, ErrorCode::BinArrayNotWritable);
+
+                let mut array = Account::<BinArray>::try_from(account)?;
+                require_keys_eq!(array.pool, pool_key, ErrorCode::WrongBinArrayPool);
+                require!(array_is_sized(&array.bins), ErrorCode::InvalidBinArray);
+
+                let expected_index = bin_array_index(cursor);
+                require!(
+                    array.index == expected_index,
+                    ErrorCode::BinArrayIndexMismatch
+                );
+                let (expected_key, _) = bin_array_pda(&pool_key, expected_index, program_id);
+                require_keys_eq!(expected_key, account.key(), ErrorCode::InvalidBinArray);
+
+                if !started {
+                    let bin = &array.bins[bin_offset(cursor)];
+                    require!(bin.price_x64 > 0, ErrorCode::BinNotInitialized);
+                    fee_rate = compute_dynamic_fee(pool, bin)?;
+                    started = true;
+                }
+
+                let mut cursor_offset = bin_offset(cursor) as i32;
+                fill_bins_exact_out(
+                    &mut array.bins,
+                    &mut cursor_offset,
+                    &mut active_bin_id,
+                    dir,
+                    &mut remaining_out,
+                    &mut net,
+                )?;
+                array.exit(program_id)?;
+
+                if remaining_out == 0 {
+                    break;
+                }
+                cursor = array_first_bin_id(array.index)?
+                    .checked_add(cursor_offset)
+                    .ok_or(ErrorCode::MathOverflow)?;
+            }
+
+            require!(remaining_out == 0, ErrorCode::ExactOutIncomplete);
+            require!(fee_rate < BPS_DENOMINATOR, ErrorCode::MathOverflow);
+            net_in = u64::try_from(net).map_err(|_| error!(ErrorCode::MathOverflow))?;
+            fee = u64::try_from(
+                net.checked_mul(fee_rate)
+                    .ok_or(ErrorCode::MathOverflow)?
+                    .checked_add(
+                        BPS_DENOMINATOR
+                            .checked_sub(fee_rate)
+                            .ok_or(ErrorCode::MathOverflow)?
+                            - 1,
+                    )
+                    .ok_or(ErrorCode::MathOverflow)?
+                    / (BPS_DENOMINATOR - fee_rate),
+            )
+            .map_err(|_| error!(ErrorCode::MathOverflow))?;
+
+            let (_, protocol_cut) = split_protocol_fee(fee, pool.protocol_fee_bps)?;
+            if protocol_cut > 0 {
+                if is_a_to_b {
+                    pool.protocol_fees_owed_a = pool
+                        .protocol_fees_owed_a
+                        .checked_add(protocol_cut)
+                        .ok_or(ErrorCode::MathOverflow)?;
+                } else {
+                    pool.protocol_fees_owed_b = pool
+                        .protocol_fees_owed_b
+                        .checked_add(protocol_cut)
+                        .ok_or(ErrorCode::MathOverflow)?;
+                }
+            }
+            pool.active_bin_id = active_bin_id;
+        }
+        let gross = u64::try_from(u128::from(net_in) + u128::from(fee))
+            .map_err(|_| error!(ErrorCode::MathOverflow))?;
+        require!(gross <= max_amount_in, ErrorCode::MaxAmountInExceeded);
+
+        // Credit the LP share of the fee to the bin that charged it.
+        let (lp_fee, _) = split_protocol_fee(fee, ctx.accounts.pool.protocol_fee_bps)?;
+        for account in remaining_accounts.iter() {
+            if account.owner != program_id {
+                continue;
+            }
+            let mut array = Account::<BinArray>::try_from(account)?;
+            if array.index == bin_array_index(start_bin_id) {
+                let bin = &mut array.bins[bin_offset(start_bin_id)];
+                if is_a_to_b {
+                    bin.reserve_a = bin
+                        .reserve_a
+                        .checked_add(lp_fee)
+                        .ok_or(ErrorCode::MathOverflow)?;
+                } else {
+                    bin.reserve_b = bin
+                        .reserve_b
+                        .checked_add(lp_fee)
+                        .ok_or(ErrorCode::MathOverflow)?;
+                }
+                array.exit(program_id)?;
+                break;
+            }
+        }
+
+        // Take the gross input. A transfer-fee mint must still net us the
+        // amount the curve charged for, or the vault is short and the trade
+        // reverts.
+        let user = ctx.accounts.user.to_account_info();
+        let received = if is_a_to_b {
+            transfer_and_measure(
+                &ctx.accounts.token_program,
+                &ctx.accounts.user_token_a,
+                &ctx.accounts.mint_a,
+                &mut ctx.accounts.vault_a,
+                &user,
+                &hooks,
+                &[],
+                gross,
+            )?
+        } else {
+            transfer_and_measure(
+                &ctx.accounts.token_program,
+                &ctx.accounts.user_token_b,
+                &ctx.accounts.mint_b,
+                &mut ctx.accounts.vault_b,
+                &user,
+                &hooks,
+                &[],
+                gross,
+            )?
+        };
+        require!(received >= gross, ErrorCode::TransferAmountMismatch);
+
+        let bump = [pool_bump];
+        let pool_seeds: &[&[u8]] = &[POOL_SEED, mint_a_key.as_ref(), mint_b_key.as_ref(), &bump];
+        let pool_info = ctx.accounts.pool.to_account_info();
+        let (out_vault, out_mint) = if is_a_to_b {
+            (&ctx.accounts.vault_b, &ctx.accounts.mint_b)
+        } else {
+            (&ctx.accounts.vault_a, &ctx.accounts.mint_a)
+        };
+
+        let received_out = if settlement_on {
+            transfer_checked(
+                &ctx.accounts.token_program,
+                out_vault,
+                out_mint,
+                ctx.accounts
+                    .custody_token_account
+                    .as_ref()
+                    .ok_or(ErrorCode::RailAccountUnexpected)?,
+                &pool_info,
+                &hooks,
+                &[pool_seeds],
+                amount_out,
+            )?;
+            amount_out
+        } else if is_a_to_b {
+            transfer_and_measure(
+                &ctx.accounts.token_program,
+                out_vault,
+                out_mint,
+                &mut ctx.accounts.user_token_b,
+                &pool_info,
+                &hooks,
+                &[pool_seeds],
+                amount_out,
+            )?
+        } else {
+            transfer_and_measure(
+                &ctx.accounts.token_program,
+                out_vault,
+                out_mint,
+                &mut ctx.accounts.user_token_a,
+                &pool_info,
+                &hooks,
+                &[pool_seeds],
+                amount_out,
+            )?
+        };
+        require!(
+            received_out >= amount_out,
+            ErrorCode::TransferAmountMismatch
+        );
+
+        let oracle_on = ctx.accounts.pool.oracle_state != Pubkey::default();
+        if oracle_on {
+            let settled_price = bin_price_raw(
+                ctx.accounts.pool.active_bin_id,
+                ctx.accounts.pool.bin_step,
+                ctx.accounts.pool.decimals_a,
+                ctx.accounts.pool.decimals_b,
+            )?;
+            let cpi_accounts = oracle::cpi::accounts::RecordObservation {
+                oracle_state: ctx
+                    .accounts
+                    .oracle_state
+                    .as_ref()
+                    .ok_or(ErrorCode::RailAccountUnexpected)?
+                    .to_account_info(),
+                authority: ctx.accounts.pool.to_account_info(),
+            };
+            let signer_seeds: &[&[&[u8]]] =
+                &[&[POOL_SEED, mint_a_key.as_ref(), mint_b_key.as_ref(), &bump]];
+            let cpi_ctx = CpiContext::new(oracle::ID, cpi_accounts).with_signer(signer_seeds);
+            oracle::cpi::record_observation(cpi_ctx, settled_price)?;
+        }
+
+        if settlement_on {
+            let output_mint_account = if is_a_to_b {
+                ctx.accounts.mint_b.to_account_info()
+            } else {
+                ctx.accounts.mint_a.to_account_info()
+            };
+            require_keys_eq!(
+                ctx.accounts
+                    .custody_token_account
+                    .as_ref()
+                    .ok_or(ErrorCode::RailAccountUnexpected)?
+                    .key(),
+                get_associated_token_address_with_program_id(
+                    &ctx.accounts
+                        .hooks_authority
+                        .as_ref()
+                        .ok_or(ErrorCode::RailAccountUnexpected)?
+                        .key(),
+                    &output_mint_account.key(),
+                    &ctx.accounts.token_program.key(),
+                ),
+                ErrorCode::InvalidCustodyAccount
+            );
+
+            let cpi_accounts = hooks::cpi::accounts::AfterSwap {
+                hook_authority: ctx
+                    .accounts
+                    .hooks_authority
+                    .as_ref()
+                    .ok_or(ErrorCode::RailAccountUnexpected)?
+                    .to_account_info(),
+                taker: ctx.accounts.user.to_account_info(),
+                amm_vault: ctx
+                    .accounts
+                    .custody_token_account
+                    .as_ref()
+                    .ok_or(ErrorCode::RailAccountUnexpected)?
+                    .to_account_info(),
+                token_mint: output_mint_account,
+                settlement_vault: ctx
+                    .accounts
+                    .settlement_vault
+                    .as_ref()
+                    .ok_or(ErrorCode::RailAccountUnexpected)?
+                    .to_account_info(),
+                settlement_vault_token: ctx
+                    .accounts
+                    .settlement_vault_token
+                    .as_ref()
+                    .ok_or(ErrorCode::RailAccountUnexpected)?
+                    .to_account_info(),
+                settlement_config: ctx.accounts.settlement_config.to_account_info(),
+                settlement_program: ctx.accounts.settlement_program.to_account_info(),
+                token_program: ctx.accounts.token_program.to_account_info(),
+                system_program: ctx.accounts.system_program.to_account_info(),
+            };
+            let cpi_ctx =
+                CpiContext::new(hooks::ID, cpi_accounts).with_remaining_accounts(hooks.clone());
+            hooks::cpi::after_swap(
+                cpi_ctx,
+                trade_id,
+                ctx.accounts.pool.settlement_slots,
+                amount_out,
+            )?;
+        }
+
+        let active_bin_id_after = ctx.accounts.pool.active_bin_id;
+        emit!(SwapExecuted {
+            pool: ctx.accounts.pool.key(),
+            user: ctx.accounts.user.key(),
+            is_a_to_b,
+            amount_in: gross,
+            amount_out,
+            active_bin_id_after,
+            price_after_x64: bin_price_raw(
+                active_bin_id_after,
+                ctx.accounts.pool.bin_step,
+                ctx.accounts.pool.decimals_a,
+                ctx.accounts.pool.decimals_b,
+            )?,
+            trade_id: if settlement_on { trade_id } else { 0 },
+            settlement_routed: settlement_on,
+        });
+
+        msg!("Exact-out swap. In: {}, Out: {}", gross, amount_out);
+        Ok(())
+    }
+
+    /// Transfers a bin position to another wallet (P9). The sender's position
+    /// is closed and its shares are moved to the recipient's position for the
+    /// same bin, created on first transfer or merged if it already exists.
+    ///
+    /// A KYC-gated pool gates ownership too: the recipient signs and is
+    /// verified against the pool's KYC config before the shares move.
+    pub fn transfer_position(ctx: Context<TransferPosition>, bin_id: i32) -> Result<()> {
+        let from = ctx.accounts.from.key();
+        let to = ctx.accounts.to.key();
+        require_keys_neq!(from, to, ErrorCode::PositionTransferToSelf);
+        require!(
+            ctx.accounts.position.bin_id == bin_id,
+            ErrorCode::BinNotInArray
+        );
+
+        if ctx.accounts.pool.kyc_config != Pubkey::default() {
+            let kyc_config = ctx
+                .accounts
+                .kyc_config
+                .as_ref()
+                .ok_or(ErrorCode::RailAccountUnexpected)?;
+            require_keys_eq!(
+                kyc_config.key(),
+                ctx.accounts.pool.kyc_config,
+                ErrorCode::WrongKycConfig
+            );
+            require_keys_eq!(
+                ctx.accounts
+                    .kyc_program
+                    .as_ref()
+                    .ok_or(ErrorCode::RailAccountUnexpected)?
+                    .key(),
+                kyc_gate::ID,
+                ErrorCode::RailAccountUnexpected
+            );
+            let cpi_accounts = kyc_gate::cpi::accounts::VerifyKyc {
+                kyc_config: kyc_config.to_account_info(),
+                user: ctx.accounts.to.to_account_info(),
+                user_kyc_account: ctx
+                    .accounts
+                    .recipient_kyc_account
+                    .as_ref()
+                    .ok_or(ErrorCode::RailAccountUnexpected)?
+                    .to_account_info(),
+            };
+            kyc_gate::cpi::verify_kyc(CpiContext::new(kyc_gate::ID, cpi_accounts))?;
+        }
+
+        let position = &mut ctx.accounts.position;
+        let moved = position.liquidity_shares;
+        position.liquidity_shares = 0;
+
+        let new_position = &mut ctx.accounts.new_position;
+        if new_position.owner == Pubkey::default() {
+            new_position.pool = ctx.accounts.pool.key();
+            new_position.owner = to;
+            new_position.bin_id = bin_id;
+        } else {
+            require!(
+                new_position.owner == to
+                    && new_position.pool == ctx.accounts.pool.key()
+                    && new_position.bin_id == bin_id,
+                ErrorCode::BinNotInArray
+            );
+        }
+        new_position.liquidity_shares = new_position
+            .liquidity_shares
+            .checked_add(moved)
+            .ok_or(ErrorCode::MathOverflow)?;
+
+        emit!(PositionTransferred {
+            pool: ctx.accounts.pool.key(),
+            from,
+            to,
+            bin_id,
+            liquidity_shares: moved,
+        });
+        msg!("Transferred {} shares from {} to {}", moved, from, to);
+        Ok(())
+    }
+
+    /// Sets the protocol fee switch (P11): `protocol_fee_bps` is the share of
+    /// each LP fee diverted to `recipient`, in basis points of that fee.
+    pub fn set_protocol_fee(
+        ctx: Context<Admin>,
+        protocol_fee_bps: u16,
+        recipient: Pubkey,
+    ) -> Result<()> {
+        require!(
+            u128::from(protocol_fee_bps) <= BPS_DENOMINATOR,
+            ErrorCode::ProtocolFeeTooHigh
+        );
+        require_keys_neq!(recipient, Pubkey::default(), ErrorCode::InvalidAuthority);
+
+        let pool = &mut ctx.accounts.pool;
+        pool.protocol_fee_bps = protocol_fee_bps;
+        pool.protocol_fee_recipient = recipient;
+
+        emit!(ProtocolFeeUpdated {
+            pool: pool.key(),
+            protocol_fee_bps,
+            recipient,
+        });
+        msg!("Protocol fee: {} bps to {}", protocol_fee_bps, recipient);
+        Ok(())
+    }
+
+    /// Pays accrued protocol fees to the recipient's token accounts.
+    pub fn collect_protocol_fees<'info>(
+        ctx: Context<'info, CollectProtocolFees<'info>>,
+    ) -> Result<()> {
+        let pool = &mut ctx.accounts.pool;
+        let (owed_a, owed_b) = (pool.protocol_fees_owed_a, pool.protocol_fees_owed_b);
+        if owed_a == 0 && owed_b == 0 {
+            msg!("No protocol fees to collect");
+            return Ok(());
+        }
+        pool.protocol_fees_owed_a = 0;
+        pool.protocol_fees_owed_b = 0;
+
+        let (pool_key, mint_a_key, mint_b_key, pool_bump) =
+            (pool.key(), pool.mint_a, pool.mint_b, pool.bump);
+        let recipient = pool.protocol_fee_recipient;
+        let pool_seeds: &[&[u8]] = &[
+            POOL_SEED,
+            mint_a_key.as_ref(),
+            mint_b_key.as_ref(),
+            &[pool_bump],
+        ];
+        let pool_info = ctx.accounts.pool.to_account_info();
+        let hooks = hook_accounts(ctx.program_id, ctx.remaining_accounts);
+
+        if owed_a > 0 {
+            transfer_checked(
+                &ctx.accounts.token_program,
+                &ctx.accounts.vault_a,
+                &ctx.accounts.mint_a,
+                &ctx.accounts.recipient_token_a.to_account_info(),
+                &pool_info,
+                &hooks,
+                &[pool_seeds],
+                owed_a,
+            )?;
+        }
+        if owed_b > 0 {
+            transfer_checked(
+                &ctx.accounts.token_program,
+                &ctx.accounts.vault_b,
+                &ctx.accounts.mint_b,
+                &ctx.accounts.recipient_token_b.to_account_info(),
+                &pool_info,
+                &hooks,
+                &[pool_seeds],
+                owed_b,
+            )?;
+        }
+
+        emit!(ProtocolFeesCollected {
+            pool: pool_key,
+            recipient,
+            amount_a: owed_a,
+            amount_b: owed_b,
+        });
+        msg!("Collected {} A and {} B of protocol fees", owed_a, owed_b);
+        Ok(())
+    }
+
     pub fn set_authority<'info>(
         ctx: Context<'info, Admin<'info>>,
         new_authority: Pubkey,
@@ -1903,6 +2553,16 @@ fn load_bin<'info>(
 
 /// Dynamic fee in basis points: the pool's base fee plus a utilization penalty
 /// that grows while a bin is one-sided, which is when LPs are most exposed.
+/// Split a fee into the LP share and the protocol's cut (P11). Rounds down.
+fn split_protocol_fee(fee: u64, protocol_fee_bps: u16) -> Result<(u64, u64)> {
+    let cut = u128::from(fee)
+        .checked_mul(u128::from(protocol_fee_bps))
+        .ok_or(ErrorCode::MathOverflow)?
+        / BPS_DENOMINATOR;
+    let cut = u64::try_from(cut).map_err(|_| error!(ErrorCode::MathOverflow))?;
+    Ok((fee.checked_sub(cut).ok_or(ErrorCode::MathOverflow)?, cut))
+}
+
 fn compute_dynamic_fee(pool: &Pool, bin: &Bin) -> Result<u128> {
     let utilization = if bin.reserve_a > 0 && bin.reserve_b > 0 {
         50u128 // balanced bin
@@ -2080,6 +2740,69 @@ fn fill_bins(
         *remaining -= spend;
         *active = *cursor;
         *cursor += dir;
+    }
+    Ok(())
+}
+
+/// Exact-output mirror of [`fill_bins`].
+fn fill_bins_exact_out(
+    bins: &mut [Bin],
+    cursor: &mut i32,
+    active: &mut i32,
+    dir: i32,
+    remaining_out: &mut u64,
+    net_in: &mut u128,
+) -> Result<()> {
+    while *remaining_out > 0 {
+        if *cursor < 0 || *cursor as usize >= bins.len() {
+            return Ok(());
+        }
+
+        let bin = &mut bins[*cursor as usize];
+        require!(bin.price_x64 > 0, ErrorCode::BinNotInitialized);
+
+        let available = if dir > 0 {
+            bin.reserve_b
+        } else {
+            bin.reserve_a
+        };
+        if available == 0 {
+            *cursor += dir;
+            continue;
+        }
+
+        let take = (*remaining_out).min(available);
+        let spend = required_in_for_out(bin, take, dir > 0)?;
+
+        if dir > 0 {
+            bin.reserve_a = bin
+                .reserve_a
+                .checked_add(spend)
+                .ok_or(ErrorCode::MathOverflow)?;
+            bin.reserve_b = bin
+                .reserve_b
+                .checked_sub(take)
+                .ok_or(ErrorCode::MathOverflow)?;
+        } else {
+            bin.reserve_b = bin
+                .reserve_b
+                .checked_add(spend)
+                .ok_or(ErrorCode::MathOverflow)?;
+            bin.reserve_a = bin
+                .reserve_a
+                .checked_sub(take)
+                .ok_or(ErrorCode::MathOverflow)?;
+        }
+
+        *net_in = net_in
+            .checked_add(u128::from(spend))
+            .ok_or(ErrorCode::MathOverflow)?;
+        *remaining_out -= take;
+        *active = *cursor;
+
+        if *remaining_out > 0 {
+            *cursor += dir;
+        }
     }
     Ok(())
 }
@@ -2312,6 +3035,33 @@ pub struct AuthorityUpdated {
     pub current: Pubkey,
 }
 
+/// The protocol fee switch changed.
+#[event]
+pub struct ProtocolFeeUpdated {
+    pub pool: Pubkey,
+    pub protocol_fee_bps: u16,
+    pub recipient: Pubkey,
+}
+
+/// Accrued protocol fees were paid to the recipient.
+#[event]
+pub struct ProtocolFeesCollected {
+    pub pool: Pubkey,
+    pub recipient: Pubkey,
+    pub amount_a: u64,
+    pub amount_b: u64,
+}
+
+/// A position moved to another wallet.
+#[event]
+pub struct PositionTransferred {
+    pub pool: Pubkey,
+    pub from: Pubkey,
+    pub to: Pubkey,
+    pub bin_id: i32,
+    pub liquidity_shares: u128,
+}
+
 // -----------------------------------------------------------------------
 // ACCOUNT STRUCTURES
 // -----------------------------------------------------------------------
@@ -2396,11 +3146,39 @@ pub struct Pool {
     pub bump: u8,
     pub vault_a_bump: u8,
     pub vault_b_bump: u8,
+    // P11 protocol fee switch. Off by default.
+    /// Share of each LP fee diverted to the treasury, in basis points of that
+    /// fee (10_000 would divert all of it).
+    pub protocol_fee_bps: u16,
+    pub protocol_fee_recipient: Pubkey,
+    pub protocol_fees_owed_a: u64,
+    pub protocol_fees_owed_b: u64,
 }
 
 impl Pool {
-    pub const LEN: usize =
-        8 + 32 + 32 + 2 + 2 + 4 + 32 + 1 + 1 + 1 + 1 + 1 + 32 + 32 + 32 + 8 + 1 + 1 + 1;
+    pub const LEN: usize = 8
+        + 32
+        + 32
+        + 2
+        + 2
+        + 4
+        + 32
+        + 1
+        + 1
+        + 1
+        + 1
+        + 1
+        + 32
+        + 32
+        + 32
+        + 8
+        + 1
+        + 1
+        + 1
+        + 2
+        + 32
+        + 8
+        + 8;
 }
 
 /// One bin's state: a fixed price, the reserves backing it, and what happens to
@@ -2914,6 +3692,90 @@ pub struct Admin<'info> {
     pub authority: Signer<'info>,
 }
 
+#[derive(Accounts)]
+pub struct CollectProtocolFees<'info> {
+    #[account(
+        mut,
+        seeds = [POOL_SEED, mint_a.key().as_ref(), mint_b.key().as_ref()],
+        bump = pool.bump
+    )]
+    pub pool: Box<Account<'info, Pool>>,
+
+    pub mint_a: Box<InterfaceAccount<'info, Mint>>,
+    pub mint_b: Box<InterfaceAccount<'info, Mint>>,
+
+    #[account(
+        mut,
+        seeds = [VAULT_A_SEED, pool.key().as_ref(), pool.mint_a.as_ref()],
+        bump = pool.vault_a_bump,
+        token::mint = mint_a,
+        token::authority = pool,
+    )]
+    pub vault_a: Box<InterfaceAccount<'info, TokenAccount>>,
+
+    #[account(
+        mut,
+        seeds = [VAULT_B_SEED, pool.key().as_ref(), pool.mint_b.as_ref()],
+        bump = pool.vault_b_bump,
+        token::mint = mint_b,
+        token::authority = pool,
+    )]
+    pub vault_b: Box<InterfaceAccount<'info, TokenAccount>>,
+
+    #[account(
+        mut,
+        token::authority = pool.protocol_fee_recipient,
+        constraint = recipient_token_a.mint == pool.mint_a @ ErrorCode::WrongMint
+    )]
+    pub recipient_token_a: Box<InterfaceAccount<'info, TokenAccount>>,
+
+    #[account(
+        mut,
+        token::authority = pool.protocol_fee_recipient,
+        constraint = recipient_token_b.mint == pool.mint_b @ ErrorCode::WrongMint
+    )]
+    pub recipient_token_b: Box<InterfaceAccount<'info, TokenAccount>>,
+
+    pub token_program: Interface<'info, TokenInterface>,
+}
+
+#[derive(Accounts)]
+#[instruction(bin_id: i32)]
+pub struct TransferPosition<'info> {
+    #[account(
+        seeds = [POOL_SEED, pool.mint_a.as_ref(), pool.mint_b.as_ref()],
+        bump = pool.bump
+    )]
+    pub pool: Box<Account<'info, Pool>>,
+
+    #[account(
+        mut,
+        close = from,
+        seeds = [POSITION_SEED, pool.key().as_ref(), from.key().as_ref(), &bin_id.to_le_bytes()],
+        bump,
+        constraint = position.owner == from.key() @ ErrorCode::Unauthorized,
+    )]
+    pub position: Box<Account<'info, Position>>,
+
+    #[account(
+        init_if_needed,
+        payer = from,
+        space = Position::LEN,
+        seeds = [POSITION_SEED, pool.key().as_ref(), to.key().as_ref(), &bin_id.to_le_bytes()],
+        bump,
+    )]
+    pub new_position: Box<Account<'info, Position>>,
+
+    #[account(mut)]
+    pub from: Signer<'info>,
+    pub to: Signer<'info>,
+    pub system_program: Program<'info, System>,
+
+    pub kyc_config: Option<UncheckedAccount<'info>>,
+    pub recipient_kyc_account: Option<UncheckedAccount<'info>>,
+    pub kyc_program: Option<UncheckedAccount<'info>>,
+}
+
 #[error_code]
 pub enum ErrorCode {
     #[msg("Invalid bin step")]
@@ -2990,6 +3852,19 @@ pub enum ErrorCode {
     InvalidAuthority,
     #[msg("Settlement custody account is not the hook authority's ATA for the output mint")]
     InvalidCustodyAccount,
+    // P11 / P10 / P9 additions (appended).
+    #[msg("Protocol fee exceeds the LP fee it is taken from")]
+    ProtocolFeeTooHigh,
+    #[msg("The required input exceeds the caller's maximum")]
+    MaxAmountInExceeded,
+    #[msg("The walk ran out of bins before the exact output was filled")]
+    ExactOutIncomplete,
+    #[msg("A position cannot be transferred to its current owner")]
+    PositionTransferToSelf,
+    #[msg("The vault received less than the transfer requested (Token-2022 transfer fee)")]
+    TransferAmountMismatch,
+    #[msg("Token mint does not match the pool")]
+    WrongMint,
 }
 
 #[cfg(test)]
@@ -3069,6 +3944,10 @@ mod tests {
             bump: 0,
             vault_a_bump: 0,
             vault_b_bump: 0,
+            protocol_fee_bps: 0,
+            protocol_fee_recipient: Pubkey::default(),
+            protocol_fees_owed_a: 0,
+            protocol_fees_owed_b: 0,
         }
     }
 

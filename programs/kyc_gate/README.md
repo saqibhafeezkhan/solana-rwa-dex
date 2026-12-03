@@ -21,7 +21,7 @@ This program puts the answer in the institution's own wallet:
 2. **Token-2022 makes it soulbound.** The mint carries the `NonTransferable` extension, so the token program rejects every transfer of it — it cannot be sold, lent, or moved to a wallet the authority did not approve.
 3. **Pools verify with accounts they already have.** Before a swap, a pool CPIs into `verify_kyc` with the trader and the trader's token account. If it holds the attestation the swap proceeds; if not, the CPI fails with `NotKycApproved` and the swap reverts with it.
 4. **The authority can revoke.** `revoke_kyc` burns the attestation, and the institution is refused from that transaction on.
-5. **The authority can be rotated.** `set_authority` moves the role onto a new key — a fresh multisig, say — without redeploying, and the institutions already holding attestations keep them.
+5. **The authority can be rotated in two steps.** `propose_authority` records the successor and a timelock; `accept_authority` (signed by the successor) moves the role onto it — a fresh multisig, say — without redeploying, and the institutions already holding attestations keep them.
 
 ### Key Characteristics
 
@@ -30,7 +30,7 @@ This program puts the answer in the institution's own wallet:
 * **Revocation needs no cooperation.** The mint's *permanent delegate* is the config PDA, so `revoke_kyc` can burn an attestation whose holder is no longer welcome (see *The Token-2022 rules that shape the design* below).
 * **No key can mint.** The mint, freeze and permanent-delegate authority are the `KycConfig` PDA. Minting and burning happen only through `issue_kyc` / `revoke_kyc`, both gated on the configured authority.
 * **One token per institution, exactly.** `issue_kyc` requires an empty account and `revoke_kyc` burns exactly one, so a revocation is always complete and the check "holds at least one" is a complete answer.
-* **The role is transferable, the power is not.** `set_authority` hands the KYC role to a new key, but the mint's mint, freeze and permanent-delegate authorities remain the `KycConfig` PDA — so no key, old or new, can mint or burn outside the instructions.
+* **The role is transferable, the power is not.** The authority handshake hands the KYC role to a new key, but the mint's mint, freeze and permanent-delegate authorities remain the `KycConfig` PDA — so no key, old or new, can mint or burn outside the instructions.
 * **`verify_kyc` is read-only and permissionless.** Anyone may ask whether a wallet is approved; the trader must be a signer, so a pool cannot clear a trade with someone else's attestation.
 * **The mint is a PDA.** No keypair to deploy, no address to keep in a config file: any integrator derives it from `[b"kyc-mint"]` alone, and the pool's account list can be built from first principles.
 
@@ -177,18 +177,25 @@ The check a pool calls before a swap. Read-only, permissionless, and cheap.
 * **Checks**, in order: the account belongs to the KYC mint (`WrongMint`), it belongs to `user` (`WrongOwner`), and it holds at least one attestation (`NotKycApproved`).
 * **Note**: `user` must be a signer, which is what stops a pool from clearing a trade with a third party's attestation.
 
-### 5. `set_authority`
+### 5. Authority handshake (`propose` / `accept` / `cancel`)
 
 ```rust
-pub fn set_authority(ctx: Context<SetAuthority>, new_authority: Pubkey) -> Result<()>
+pub fn propose_authority(
+    ctx: Context<ProposeAuthority>,
+    new_authority: Pubkey,
+    delay_slots: u64,
+) -> Result<()>
+pub fn accept_authority(ctx: Context<AcceptAuthority>) -> Result<()>
+pub fn cancel_authority_proposal(ctx: Context<CancelAuthorityProposal>) -> Result<()>
 ```
 
-Rotates the KYC authority onto a new key, so the gate does not have to be redeployed to move the role onto a new multisig (or its vault).
+Rotates the KYC authority onto a new key in two steps, so the gate does not have to be redeployed to move the role onto a new multisig (or its vault) — and a wrong-but-valid successor address is recoverable until it accepts.
 
-* **Accounts**: `kyc_config` (writable), `authority` (signer, must be the *current* authority).
-* **Parameters**: `new_authority` — a plain key, deliberately **not** a signer, so it can be a multisig vault PDA that cannot sign a transaction of its own. Verify the address off-chain before sending: the incoming key need not consent, and a typo hands the gate to a key nobody controls.
-* **Checks**: the signer is the current authority (`Unauthorized`), and the new key is not the default pubkey (`InvalidAuthority`).
-* **Effect**: writes `config.authority`. Nothing else changes — the mint's authorities stay the `KycConfig` PDA, so the incoming authority has exactly the outgoing one's power, and attestations already issued remain valid (the institutions holding them need not sign or be re-issued).
+* **`propose_authority`** — accounts: `kyc_config` (read-only), `authority` (writable signer, the *current* authority, pays rent), `pending_authority` (`init` at `[b"pending-authority"]`), `system_program`. Parameter `new_authority` is a plain key, deliberately **not** a signer, so it can be a multisig vault PDA; the default pubkey is refused (`InvalidAuthority`), and `delay_slots` is bounded by `program_governance::MAX_DELAY_SLOTS` (`DelayTooLong`). The role does **not** change here.
+* **`accept_authority`** — writable `kyc_config`, writable `pending_authority` (closed, rent to the successor), and the successor's signature. It must be at or after `effective_slot` (`ProposalNotReady`); then it writes `config.authority`.
+* **`cancel_authority_proposal`** — the current authority closes the pending account before it is accepted, which is what makes a typo recoverable.
+* **One proposal at a time.** The pending PDA is created by `propose_authority`, so a second proposal fails until the first is accepted or cancelled.
+* **Effect**: nothing else changes — the mint's authorities stay the `KycConfig` PDA, so the incoming authority has exactly the outgoing one's power, and attestations already issued remain valid (the institutions holding them need not sign or be re-issued).
 
 ---
 
@@ -390,7 +397,9 @@ token — are the issuance/revocation history.
 | `KycGateInitialized` | `initialize_kyc_mint` | `kyc_mint`, `authority` |
 | `KycIssued` | `issue_kyc`, `issue_kyc_batch` | `kyc_mint`, `institution`, `token_account`, `amount` |
 | `KycRevoked` | `revoke_kyc`, `revoke_kyc_batch` | `kyc_mint`, `institution`, `token_account`, `amount` |
-| `AuthorityUpdated` | `set_authority` | `previous`, `current` |
+| `AuthorityProposed` | `propose_authority` | `current`, `pending`, `effective_slot` |
+| `AuthorityProposalCancelled` | `cancel_authority_proposal` | `pending` |
+| `AuthorityUpdated` | `accept_authority` | `previous`, `current` |
 
 `verify_kyc` is read-only and emits nothing: it changes no state and is called
 on every gated swap.
@@ -404,12 +413,14 @@ on every gated swap.
 | `WrongMint` (6002) | `Token account does not belong to the KYC mint` | The account's mint is not the attestation mint (or a mint/burn was handed the wrong mint account). |
 | `WrongOwner` (6003) | `Token account does not belong to the user` | The attestation belongs to some other wallet. |
 | `AlreadyApproved` (6004) | `Institution already holds a KYC attestation` | `issue_kyc` on an account that is not empty. |
-| `InvalidAuthority` (6005) | `The new authority cannot be the default pubkey` | `set_authority` aimed at key zero, which would freeze the role with no way to take it back. |
+| `InvalidAuthority` (6005) | `The new authority cannot be the default pubkey` | `propose_authority` aimed at key zero, which would freeze the role with no way to take it back. |
 | `UnauthorizedInitializer` (6006) | `Only the program's upgrade authority may initialize the KYC gate` | `initialize_kyc_mint` signed by a key that is not the program's upgrade authority — including the case where no authority is recorded at all. |
 | `EmptyBatch` (6007) | `A KYC batch must carry at least one attestation account` | A batch call with no remaining accounts. |
 | `BatchTooLarge` (6008) | `A KYC batch may carry at most 20 attestation accounts` | More than `MAX_KYC_BATCH` accounts in one call. |
 | `DuplicateInBatch` (6009) | `The same attestation account appears twice in one batch` | A repeated account — a caller bug, refused before the first mint or burn. |
 | `WrongTokenProgram` (6010) | `The attestation funder must be the KYC mint's Token-2022 program` | A batch account is not owned by the Token-2022 program the config expects. |
+| `DelayTooLong` (6011) | `The authority rotation delay is longer than the program allows` | `propose_authority` with more than `MAX_DELAY_SLOTS` (2 160 000). |
+| `ProposalNotReady` (6012) | `The authority proposal's timelock has not elapsed yet` | `accept_authority` before `effective_slot`. |
 
 Failures raised by the *token* program are reported with its own codes — `NonTransferableNeedsImmutableOwnership`, for instance, when someone tries to mint into an account that lacks the required extensions. (The token program's own source calls that name "not totally correct", since the same check also requires `NonTransferableAccount`; it is what to match on in a client, whichever extension is missing.)
 
@@ -443,7 +454,7 @@ cargo test -p kyc_gate           # 6 unit tests, no validator needed
 
 1. **The gate is opt-in per venue.** Callers decide whether to check: a pool created with `kyc_config = Pubkey::default()` (or a book with a default config) trades without a gate. There is no global switch that forces compliance on every venue, and this program cannot revoke trading access for a pool that never wired the CPI.
 2. **One mint, one authority, per deployment.** The PDAs are singletons and the config is created once. Two DEX deployments that want separate KYC sets need separate program deployments (or a per-pool seed scheme).
-3. **Rotation is single-step, with no handshake.** `set_authority` takes effect the moment the current authority signs it; the incoming key is never asked to accept. That is what allows a vault PDA (which cannot sign) to be the successor, but it also means a wrong-but-valid address is unrecoverable — there is no second authority to undo it, and the default pubkey is the only value rejected. Two-step handshakes, or a governance delay, would need more state than `KycConfig` holds.
+3. **Rotation needs its own state.** The handshake lives in a separate `[b"pending-authority"]` PDA rather than in `KycConfig`, so the config layout is unchanged and the pending proposal is a real account an operator can inspect. Only one proposal can exist at a time; the current authority must cancel before re-proposing.
 4. **The authority is trusted absolutely.** It can issue to anyone and revoke anyone. That is the point of a gate, but it is worth saying: there is no expiry, no jurisdiction, no per-institution limit, and no on-chain appeal. Structured claims (expiry, tier, jurisdiction) would want a richer state account than an attestation token can hold.
 5. **A wallet, not a legal entity.** The attestation is held by a key. A compromised institution key is a compromised attestation until the authority revokes it — which is exactly what `revoke_kyc` is for.
 6. **Freeze authority is reserved, and unused.** The mint's freeze authority is the config PDA, but no instruction freezes. Revocation burns; freezing would leave the attestation in place at amount 1, which any check that reads only the balance would misread.

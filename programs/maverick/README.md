@@ -726,3 +726,17 @@ cargo test -p maverick
 # or, for the on-chain target
 ./scripts/build-programs.sh && (cd tests/e2e && cargo test --test maverick)
 ```
+
+## Protocol fees, exact output and position transfers
+
+- **`set_protocol_fee(protocol_fee_bps, recipient)`** — pool authority only; off
+  at pool creation. The protocol's share of the LP fee accrues in
+  `protocol_fees_owed_a/b` and never enters the bin reserves.
+- **`collect_protocol_fees`** — permissionless claim to the recorded recipient's
+  token accounts.
+- **`swap_exact_out(amount_out, max_amount_in, is_a_to_b, trade_id)`** — the
+  exact-output mirror of `swap`; reverts rather than partially filling and
+  credits the LP fee to the starting bin.
+- **`transfer_position(bin_id)`** — sender and recipient sign; shares move to
+  the recipient's position PDA, created or merged. A KYC-gated pool verifies
+  the recipient. Owner transfer, not a Token-2022 receipt.

@@ -12,6 +12,7 @@ import {
   twammCancelOrder,
   twammCreateLongTermOrder,
   twammExecuteVirtualOrders,
+  twammExecuteVirtualOrdersBatch,
   twammInitializePool,
   twammRemoveLiquidity,
   twammSetAuthority,
@@ -21,6 +22,7 @@ import {
   type TwammCancelOrderArgs,
   type TwammCreateOrderArgs,
   type TwammExecuteArgs,
+  type TwammExecuteBatchPool,
   type TwammInitializePoolArgs,
   type TwammRemoveLiquidityArgs,
   type TwammWithdrawArgs,
@@ -59,6 +61,10 @@ export function createTwammModule(ctx: SdkContext) {
 
     executeVirtualOrders: (args: TwammExecuteArgs, tx?: TxOptions) =>
       sendBuilt(ctx, twammExecuteVirtualOrders(args), tx),
+
+    /** Cranks up to eight pools in one transaction. */
+    executeVirtualOrdersBatch: (pools: TwammExecuteBatchPool[], tx?: TxOptions) =>
+      sendBuilt(ctx, twammExecuteVirtualOrdersBatch(pools), tx),
 
     cancelOrder: (args: TwammCancelOrderArgs, tx?: TxOptions) =>
       sendBuilt(ctx, twammCancelOrder(args), tx),
@@ -109,6 +115,7 @@ export function createTwammModule(ctx: SdkContext) {
       removeLiquidity: twammRemoveLiquidity,
       createLongTermOrder: twammCreateLongTermOrder,
       executeVirtualOrders: twammExecuteVirtualOrders,
+      executeVirtualOrdersBatch: twammExecuteVirtualOrdersBatch,
       cancelOrder: twammCancelOrder,
       withdrawProceeds: twammWithdrawProceeds,
       setPaused: twammSetPaused,

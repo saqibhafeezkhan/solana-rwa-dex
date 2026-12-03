@@ -25,13 +25,15 @@ This program orchestrates the creation of complex RWA token mints with multiple 
   - [Program Instructions](#program-instructions)
     - [1. `create_rwa_mint`](#1-create_rwa_mint)
     - [2. `mint_to`](#2-mint_to)
-    - [3. `transfer`](#3-transfer)
-    - [4. `update_transfer_fee`](#4-update_transfer_fee)
+    - [3. `mint_to_batch`](#3-mint_to_batch)
+    - [4. `transfer`](#4-transfer)
+    - [5. `update_transfer_fee`](#5-update_transfer_fee)
   - [Account Contexts](#account-contexts)
     - [1. `CreateRwaMint`](#1-createrwamint)
     - [2. `MintTo`](#2-mintto)
-    - [3. `Transfer`](#3-transfer)
-    - [4. `UpdateTransferFee`](#4-updatetransferfee)
+    - [3. `MintToBatch`](#3-minttobatch)
+    - [4. `Transfer`](#4-transfer)
+    - [5. `UpdateTransferFee`](#5-updatetransferfee)
   - [Authority Roles](#authority-roles)
   - [Client Usage Guide](#client-usage-guide)
     - [Prerequisites \& Dependencies](#prerequisites--dependencies)
@@ -298,7 +300,27 @@ pub fn mint_to(
 
 ---
 
-### 3. `transfer`
+### 3. `mint_to_batch`
+
+Mints to many approved institutions in one transaction — coupon payments, redemptions, allocations. Mint-authority only.
+
+```rust
+pub fn mint_to_batch<'info>(
+    ctx: Context<'info, MintToBatch<'info>>,
+    amounts: Vec<u64>,
+) -> Result<()>
+```
+
+**Parameters:**
+- `amounts`: `Vec<u64>` – One amount per destination, in the same order as `remaining_accounts`.
+
+**Remaining accounts:** one destination token account per amount, in order. Each must be writable, owned by the mint's token program, and carry this mint (`WrongMint`).
+
+**Guards.** At least one amount and at most `MAX_MINT_BATCH` (20). The account count must equal `amounts.len()` (`BatchAccountsMismatch`), every amount must be non-zero, and the same destination cannot appear twice (`DuplicateInBatch`). The whole batch is validated before the first CPI, so a bad entry mints nothing. Emits one `TokensMinted` per destination.
+
+---
+
+### 4. `transfer`
 
 Executes a Token-2022 transfer, forwarding the accounts the mint's transfer hook needs so Token-2022 can resolve and run the whitelist check.
 
@@ -320,7 +342,7 @@ Nothing is appended to the instruction data. Token-2022 builds the hook's data i
 
 ---
 
-### 4. `update_transfer_fee`
+### 5. `update_transfer_fee`
 
 Updates the transfer fee rate and maximum fee cap. Requires signature from `fee_authority`.
 
@@ -348,7 +370,7 @@ the `Program data` log, with an 8-byte discriminator of
 | Event | Emitted by | Carries |
 | :--- | :--- | :--- |
 | `MintCreated` | `create_rwa_mint` | `mint`, `authority`, `decimals`, `transfer_hook_program`, `delegate`, `fee_authority`, `name`, `symbol` |
-| `TokensMinted` | `mint_to` | `mint`, `authority`, `recipient`, `amount` |
+| `TokensMinted` | `mint_to`, `mint_to_batch` | `mint`, `authority`, `recipient`, `amount` |
 | `TokensTransferred` | `transfer` | `mint`, `source`, `destination`, `authority`, `amount` |
 | `TransferFeeUpdated` | `update_transfer_fee` | `mint`, `fee_basis_points`, `maximum_fee` |
 
@@ -394,7 +416,26 @@ pub struct MintTo<'info> {
 
 ---
 
-### 3. `Transfer`
+### 3. `MintToBatch`
+
+```rust
+pub struct MintToBatch<'info> {
+    pub mint: InterfaceAccount<'info, Mint>,
+    pub authority: Signer<'info>,
+    pub token_program: Program<'info, Token2022>,
+}
+```
+
+| Account | Type | Description |
+|---------|------|-------------|
+| `mint` | `InterfaceAccount<'info, Mint>` (mut) | The Token-2022 mint. |
+| `authority` | `Signer<'info>` (mut) | Mint authority signing the batch. |
+| `token_program` | `Program<'info, Token2022>` | SPL Token-2022 Program. |
+| `remaining_accounts` | `AccountInfo<'info>` | One destination token account per amount, in order. |
+
+---
+
+### 4. `Transfer`
 
 ```rust
 pub struct Transfer<'info> {
@@ -417,7 +458,7 @@ pub struct Transfer<'info> {
 
 ---
 
-### 4. `UpdateTransferFee`
+### 5. `UpdateTransferFee`
 
 ```rust
 pub struct UpdateTransferFee<'info> {
@@ -441,7 +482,7 @@ pub struct UpdateTransferFee<'info> {
 
 | Role | Comes from | Installed by | Powers |
 | :--- | :--- | :--- | :--- |
-| Mint authority | `authority` | `initialize_mint2` | `mint_to`, and it must sign the metadata `initialize` |
+| Mint authority | `authority` | `initialize_mint2` | `mint_to` / `mint_to_batch`, and it must sign the metadata `initialize` |
 | Freeze authority | `authority` | `initialize_mint2` | Freeze / thaw any token account of this mint |
 | Metadata update authority | `authority` | metadata `initialize` | Update name, symbol, URI and custom fields |
 | Metadata pointer authority | `authority` | metadata pointer `initialize` | Re-point where the mint's metadata lives |

@@ -32,7 +32,9 @@ const IX_SETTLE_BATCH: [u8; 8] = [22, 2, 21, 223, 225, 122, 163, 214];
 const IX_CLOSE_SETTLEMENT: [u8; 8] = [45, 247, 83, 183, 24, 102, 0, 68];
 const IX_SETTLE: [u8; 8] = [175, 42, 185, 87, 144, 131, 102, 212];
 const IX_SET_TRANSFER_AGENT: [u8; 8] = [35, 191, 232, 217, 214, 140, 220, 143];
-const IX_SET_AUTHORITY: [u8; 8] = [133, 250, 37, 21, 110, 163, 26, 121];
+const IX_PROPOSE_AUTHORITY: [u8; 8] = [20, 148, 236, 198, 76, 119, 99, 142];
+const IX_ACCEPT_AUTHORITY: [u8; 8] = [107, 86, 198, 91, 33, 12, 107, 160];
+const IX_CANCEL_AUTHORITY_PROPOSAL: [u8; 8] = [234, 52, 221, 94, 179, 175, 219, 114];
 const IX_SET_MINT_AGENT: [u8; 8] = [160, 32, 15, 23, 222, 69, 167, 104];
 const IX_SET_EXPIRY_WINDOW: [u8; 8] = [134, 87, 4, 229, 237, 60, 50, 97];
 const IX_SET_AGENT_POLICY: [u8; 8] = [138, 209, 250, 191, 75, 33, 132, 162];
@@ -74,6 +76,8 @@ const STATUS_CANCELLED: u8 = 2;
 const ERR_EMPTY_BATCH: u32 = 6028;
 const ERR_DUPLICATE_IN_BATCH: u32 = 6030;
 const ERR_NOTHING_TO_SETTLE: u32 = 6034;
+const ERR_DELAY_TOO_LONG: u32 = 6035;
+const ERR_PROPOSAL_NOT_READY: u32 = 6036;
 
 /// The settlement program's own errors this suite asserts on, in `ErrorCode`'s
 /// order.
@@ -345,16 +349,51 @@ fn initialize_config(svm: &mut LiteSVM, payer: &Keypair) {
     send(svm, payer, &[initialize]);
 }
 
-fn set_authority_ix(authority: Address, new_authority: Address) -> Instruction {
-    let mut data = IX_SET_AUTHORITY.to_vec();
+fn pending_authority_pda() -> Address {
+    Address::find_program_address(&[b"pending-authority"], &PROGRAM_ID).0
+}
+
+fn propose_authority_ix(
+    authority: Address,
+    new_authority: Address,
+    delay_slots: u64,
+) -> Instruction {
+    let mut data = IX_PROPOSE_AUTHORITY.to_vec();
     data.extend_from_slice(new_authority.as_ref());
+    data.extend_from_slice(&delay_slots.to_le_bytes());
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new_readonly(config_pda(), false),
+            AccountMeta::new(authority, true),
+            AccountMeta::new(pending_authority_pda(), false),
+            AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+        ],
+        data,
+    }
+}
+
+fn accept_authority_ix(successor: Address) -> Instruction {
     Instruction {
         program_id: PROGRAM_ID,
         accounts: vec![
             AccountMeta::new(config_pda(), false),
-            AccountMeta::new_readonly(authority, true),
+            AccountMeta::new(pending_authority_pda(), false),
+            AccountMeta::new(successor, true),
         ],
-        data,
+        data: IX_ACCEPT_AUTHORITY.to_vec(),
+    }
+}
+
+fn cancel_authority_proposal_ix(authority: Address) -> Instruction {
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new_readonly(config_pda(), false),
+            AccountMeta::new(authority, true),
+            AccountMeta::new(pending_authority_pda(), false),
+        ],
+        data: IX_CANCEL_AUTHORITY_PROPOSAL.to_vec(),
     }
 }
 
@@ -967,10 +1006,10 @@ fn a_mint_agent_override_is_what_settle_verifies_against() {
 }
 
 /// The config authority used to be immutable: a multisig migration required a
-/// program upgrade. It now rotates in one instruction, refuses the default
-/// pubkey, and the old key loses every authority-gated path.
+/// program upgrade. It now rotates in two steps, refuses the default pubkey,
+/// and the old key loses every authority-gated path once the successor accepts.
 #[test]
-fn set_authority_rotates_the_config_authority_and_refuses_the_default_pubkey() {
+fn authority_rotation_is_two_step_and_refuses_the_default_pubkey() {
     let mut w = plain_world();
     let config = config_pda();
     assert_eq!(
@@ -980,7 +1019,7 @@ fn set_authority_rotates_the_config_authority_and_refuses_the_default_pubkey() {
 
     // The default pubkey can never satisfy `has_one = authority` again, so it is
     // refused rather than bricking cancellation and agent rotation.
-    let refused = set_authority_ix(w.payer.pubkey(), Address::default());
+    let refused = propose_authority_ix(w.payer.pubkey(), Address::default(), 0);
     assert_eq!(
         send_error(&mut w.svm, &w.payer, &[refused]),
         ERR_INVALID_AUTHORITY
@@ -991,25 +1030,75 @@ fn set_authority_rotates_the_config_authority_and_refuses_the_default_pubkey() {
         "a refused rotation changes nothing"
     );
 
+    // A stranger cannot start a rotation either.
+    let stranger = Keypair::new();
+    w.svm.airdrop(&stranger.pubkey(), LAMPORTS).unwrap();
+    let impostor = propose_authority_ix(stranger.pubkey(), stranger.pubkey(), 0);
+    assert_eq!(
+        send_error(&mut w.svm, &stranger, &[impostor]),
+        ERR_UNAUTHORIZED
+    );
+
     let new_authority = Keypair::new();
-    let rotate = set_authority_ix(w.payer.pubkey(), new_authority.pubkey());
-    send(&mut w.svm, &w.payer, &[rotate]);
+    w.svm.airdrop(&new_authority.pubkey(), LAMPORTS).unwrap();
+
+    // A proposal alone does not move the role, and it can be cancelled while it
+    // is pending - that is what makes a typo recoverable.
+    let timed = propose_authority_ix(w.payer.pubkey(), new_authority.pubkey(), 100);
+    send(&mut w.svm, &w.payer, &[timed]);
+    assert_eq!(
+        address_at(&data_of(&w.svm, config), CONFIG_AUTHORITY),
+        w.payer.pubkey()
+    );
+    let early = accept_authority_ix(new_authority.pubkey());
+    assert_eq!(
+        send_error(&mut w.svm, &new_authority, &[early]),
+        ERR_PROPOSAL_NOT_READY
+    );
+    let cancel = cancel_authority_proposal_ix(w.payer.pubkey());
+    send(&mut w.svm, &w.payer, &[cancel]);
+
+    // The delay is bounded.
+    let too_long =
+        propose_authority_ix(w.payer.pubkey(), new_authority.pubkey(), 2_160_001);
+    assert_eq!(
+        send_error(&mut w.svm, &w.payer, &[too_long]),
+        ERR_DELAY_TOO_LONG
+    );
+
+    // The two-step rotation: the outgoing key proposes, the successor accepts.
+    let propose = propose_authority_ix(w.payer.pubkey(), new_authority.pubkey(), 0);
+    send(&mut w.svm, &w.payer, &[propose]);
+    assert_eq!(
+        address_at(&data_of(&w.svm, config), CONFIG_AUTHORITY),
+        w.payer.pubkey(),
+        "the proposal has not landed yet"
+    );
+    let accept = accept_authority_ix(new_authority.pubkey());
+    send_with(
+        &mut w.svm,
+        &w.payer,
+        &[&w.payer, &new_authority],
+        &[accept],
+    );
     assert_eq!(
         address_at(&data_of(&w.svm, config), CONFIG_AUTHORITY),
         new_authority.pubkey()
     );
 
     // The old key cannot rotate again (or cancel, close, or set an agent).
-    let stale = set_authority_ix(w.payer.pubkey(), w.payer.pubkey());
+    let stale = propose_authority_ix(w.payer.pubkey(), w.payer.pubkey(), 0);
     assert_eq!(send_error(&mut w.svm, &w.payer, &[stale]), ERR_UNAUTHORIZED);
 
-    // ...while the successor can.
-    let successor = set_authority_ix(new_authority.pubkey(), w.payer.pubkey());
+    // ...while the successor can hand it back.
+    let successor = propose_authority_ix(new_authority.pubkey(), w.payer.pubkey(), 0);
+    send(&mut w.svm, &new_authority, &[successor]);
+    let hand_back = accept_authority_ix(w.payer.pubkey());
     send_with(
         &mut w.svm,
-        &w.payer,
-        &[&w.payer, &new_authority],
-        &[successor],
+        &new_authority,
+        &[&new_authority, &w.payer],
+        &[hand_back],
     );
     assert_eq!(
         address_at(&data_of(&w.svm, config), CONFIG_AUTHORITY),

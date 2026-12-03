@@ -40,13 +40,15 @@ import {
   hookTransferAccounts,
   settlementCancel,
   settlementCancelBatch,
+  settlementAcceptAuthority,
+  settlementCancelAuthorityProposal,
   settlementClearMintAgent,
   settlementClose,
   settlementInitialize,
   settlementInitiate,
   settlementRefundExpired,
+  settlementProposeAuthority,
   settlementSetAgentPolicy,
-  settlementSetAuthority,
   settlementSetExpiryWindow,
   settlementSetHooksAuthority,
   settlementSetMintAgent,
@@ -585,19 +587,44 @@ export function SettlementPage() {
               />
             </FormRow>
             <FormRow>
-              <Field label="New config authority" hint="Rotates who may change config, cancel and close. The default pubkey is refused.">
+              <Field
+                label="New config authority"
+                hint="Proposing records the successor and a delay; the role moves only when that key accepts."
+              >
                 <TextInput value={newAuthority} onChange={(e) => setNewAuthority(e.target.value)} placeholder="Base58 pubkey" />
               </Field>
               <ActionButton
-                label="Rotate authority"
+                label="Propose rotation"
                 variant="secondary"
                 onClick={() => {
                   if (!publicKey || !newAuthorityKey) return
-                  void send('Rotate settlement authority', [settlementSetAuthority(publicKey, newAuthorityKey)]).then(
+                  void send('Propose settlement authority', [
+                    settlementProposeAuthority(publicKey, newAuthorityKey, 0n),
+                  ]).then(() => void config.refresh())
+                }}
+                disabled={!canManageConfig || !newAuthorityKey}
+              />
+              <ActionButton
+                label="Accept pending rotation"
+                variant="secondary"
+                onClick={() => {
+                  if (!publicKey) return
+                  void send('Accept settlement authority', [settlementAcceptAuthority(publicKey)]).then(
                     () => void config.refresh(),
                   )
                 }}
-                disabled={!canManageConfig || !newAuthorityKey}
+                disabled={!publicKey}
+              />
+              <ActionButton
+                label="Cancel rotation"
+                variant="danger"
+                onClick={() => {
+                  if (!publicKey) return
+                  void send('Cancel settlement authority proposal', [
+                    settlementCancelAuthorityProposal(publicKey),
+                  ]).then(() => void config.refresh())
+                }}
+                disabled={!canManageConfig}
               />
             </FormRow>
             <FormRow>

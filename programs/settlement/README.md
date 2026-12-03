@@ -23,7 +23,7 @@ Real-world assets do not settle at the swap: an institution that buys a tokenize
 | `hooks` | `initiate_settlement` | The only CPI into this program: the AMM/book routes output into the hook's custody ATA, and the hook escrows it here with the hook authority PDA signing. For an order-book fill the recorded `taker` (the release beneficiary) is the maker, so the Transfer Agent's signature binds to the party that placed the resting order |
 | anyone | `settle`, `settle_batch` | Permissionless; the Transfer Agent's recovered signature is the authorization (one per vault in a batch) |
 | anyone | `refund_expired` | Permissionless crank after the 216 000-slot deadline; the destination is pinned to `refund_source`, or to the recorded `taker` on a settlement-routed trade (S-1) |
-| config authority | `cancel_settlement`, `cancel_settlement_batch`, `close_settlement`, `set_transfer_agent`, `set_mint_agent` / `clear_mint_agent`, `set_authority` | Compliance exit (single or in bulk), rent reclamation, agent-key and authority rotation |
+| config authority | `cancel_settlement`, `cancel_settlement_batch`, `close_settlement`, `set_transfer_agent`, `set_mint_agent` / `clear_mint_agent`, `propose_authority` / `cancel_authority_proposal` | Compliance exit (single or in bulk), rent reclamation, agent-key and authority rotation |
 
 Nothing else in the repo calls it directly; a venue that wants T+N goes through
 `hooks`, which is what keeps the unlock-slot and account-pinning rules in one
@@ -166,7 +166,7 @@ Rent: creating one vault PDA costs ≈ 0.0028 SOL rent-exempt (170-byte account)
 
 | Field | Type | Meaning |
 | :--- | :--- | :--- |
-| `authority` | `Pubkey` | May call `set_transfer_agent`, `set_hooks_authority`, `set_mint_agent`, `set_expiry_window`, `set_agent_policy`, `cancel_settlement` and `set_authority`. Assign a multisig. |
+| `authority` | `Pubkey` | May call `set_transfer_agent`, `set_hooks_authority`, `set_mint_agent`, `set_expiry_window`, `set_agent_policy`, `cancel_settlement`, and `propose_authority` / `cancel_authority_proposal`. Assign a multisig. |
 | `transfer_agent_secp256k1` | `[u8; 64]` | Uncompressed secp256k1 key of the Transfer Agent; zeroed until `set_transfer_agent` runs. |
 | `pools_require_gate` | `u8` | `1` when only wired AMM pool PDAs (or the hooks authority) may initiate; fixed at `initialize`. |
 | `hooks_authority` | `Pubkey` | The hooks program's `hook_authority` PDA, whitelisted via `set_hooks_authority`; default disables hook routing. |
@@ -217,13 +217,24 @@ pub fn set_transfer_agent(ctx: Context<SetTransferAgent>, agent_secp256k1_pubkey
 
 Sets — or rotates — the authorized Transfer Agent key. Config-authority only (`has_one = authority`); a zero key is rejected (`InvalidTransferAgentKey`). The key is the **uncompressed** 64-byte form: `getPublicKey(priv, /* compressed= */ false)` in most JS libraries, with the leading `0x04` byte stripped.
 
-### 2b. `set_authority`
+### 2b. Authority handshake (`propose` / `accept` / `cancel`)
 
 ```rust
-pub fn set_authority(ctx: Context<SetAuthority>, new_authority: Pubkey) -> Result<()>
+pub fn propose_authority(
+    ctx: Context<ProposeAuthority>,
+    new_authority: Pubkey,
+    delay_slots: u64,
+) -> Result<()>
+pub fn accept_authority(ctx: Context<AcceptAuthority>) -> Result<()>
+pub fn cancel_authority_proposal(ctx: Context<CancelAuthorityProposal>) -> Result<()>
 ```
 
-Rotates the clearinghouse config authority, so a multisig migration no longer needs a program upgrade. Config-authority only (`has_one = authority`); the default pubkey is rejected (`InvalidAuthority`) because `has_one` could never be satisfied again, permanently freezing cancellation, rent reclamation and agent rotation. Single-step by design, like the other programs' rotations, so the successor may be a multisig vault PDA.
+Rotates the clearinghouse config authority in two steps, so a multisig migration no longer needs a program upgrade and a wrong-but-valid successor is recoverable until it accepts. Config-authority only (`has_one = authority`); the default pubkey is rejected (`InvalidAuthority`) because `has_one` could never be satisfied again, permanently freeing cancellation, rent reclamation and agent rotation.
+
+* **`propose_authority`** records `new_authority` and `effective_slot = clock.slot + delay_slots` in `[b"pending-authority"]`. The successor is a plain key so it may be a multisig vault PDA; `delay_slots` is bounded by `program_governance::MAX_DELAY_SLOTS` (`DelayTooLong`). The role does not change yet.
+* **`accept_authority`** must be signed by that successor at or after `effective_slot` (`ProposalNotReady`), then writes `config.authority` and closes the pending account.
+* **`cancel_authority_proposal`** lets the current authority undo a pending proposal before it is accepted.
+* **One proposal at a time**: a second `propose_authority` fails while the pending PDA exists; cancel first.
 
 ### 3. `initiate_settlement`
 
@@ -702,7 +713,9 @@ the only durable history of a reclaimed trade.
 | `TransferAgentUpdated` | `set_transfer_agent` | `transfer_agent` (64-byte secp256k1 key) |
 | `ExpiryWindowUpdated` | `set_expiry_window` | `window_slots` |
 | `AgentPolicyUpdated` | `set_agent_policy` | `per_mint_required` |
-| `AuthorityUpdated` | `set_authority` | `previous`, `current` |
+| `AuthorityProposed` | `propose_authority` | `current`, `pending`, `effective_slot` |
+| `AuthorityProposalCancelled` | `cancel_authority_proposal` | `pending` |
+| `AuthorityUpdated` | `accept_authority` | `previous`, `current` |
 | `SettlementInitiated` | `initiate_settlement` | `trade_id`, `taker`, `token_mint`, received `amount`, `settlement_slot`, `expiry_slot`, `pool`, `refund_source` |
 | `TradeSettled` | `settle` | `trade_id`, `taker`, `token_mint`, `amount` |
 | `SettlementCancelled` | `cancel_settlement` | `trade_id`, `token_mint`, escrow `amount`, `refund_account` |
@@ -746,7 +759,7 @@ and to `hooks::SwapRouted`.
 | `InvalidMintAgent` (6022) | `The per-mint agent account is not the canonical [b"agent", mint] PDA` | `settle` given an account other than the mint's override PDA. |
 | `EscrowNotEmpty` (6023) | `The escrow still holds tokens; settle, cancel or refund it first` | Defence in depth: `close_settlement` re-reads the escrow after the residual sweep and refuses to close if anything is still in it. |
 | `StillPending` (6024) | `The trade is still pending; settle, cancel or expire it before closing` | `close_settlement` on a `Pending` vault. |
-| `InvalidAuthority` (6025) | `The new authority cannot be the default pubkey` | `set_authority` aimed at key zero, which would freeze the role with no way to take it back. |
+| `InvalidAuthority` (6025) | `The new authority cannot be the default pubkey` | `propose_authority` aimed at key zero, which would freeze the role with no way to take it back. |
 | `InvalidExpiryWindow` (6026) | `The expiry window is outside the allowed range` | `set_expiry_window` outside `MIN_EXPIRY_WINDOW_SLOTS … MAX_EXPIRY_WINDOW_SLOTS`. |
 | `MintAgentRequired` (6027) | `This mint must be settled through its per-mint agent override account` | `settle` without the `[b"agent", mint]` account while `set_agent_policy(true)` is in force. |
 | `EmptyBatch` (6028) | `A settlement batch must carry at least one trade id` | `cancel_settlement_batch` with an empty id list. |
@@ -756,6 +769,8 @@ and to `hooks::SwapRouted`.
 | `BatchAccountsMismatch` (6032) | `A settlement batch needs three remaining accounts per trade, then its hook accounts` | Fewer than `3 × trade_ids.len()` remaining accounts. |
 | `BatchAccountNotWritable` (6033) | `A batch account must be writable` | A vault, escrow, refund or release account passed read-only. |
 | `NothingToSettle` (6034) | `No vault in this batch is pending; nothing was released` | `settle_batch` skipped every item because each vault is already terminal. |
+| `DelayTooLong` (6035) | `The authority rotation delay is longer than the program allows` | `propose_authority` with more than `MAX_DELAY_SLOTS` (2 160 000). |
+| `ProposalNotReady` (6036) | `The authority proposal's timelock has not elapsed yet` | `accept_authority` before `effective_slot`. |
 
 ---
 
