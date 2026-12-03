@@ -171,6 +171,14 @@ export const hookAuthority = () => findPda([seedOf('hook_authority')], HOOKS_PRO
 
 export const settlementConfig = () => findPda([seedOf('config')], SETTLEMENT_PROGRAM_ID)
 
+/**
+ * The one in-flight authority rotation of a program, at
+ * `[b"pending-authority"]`. It exists only between `proposeAuthority` and
+ * either `acceptAuthority` or `cancelAuthorityProposal`.
+ */
+export const pendingAuthority = (programId: PublicKey) =>
+  findPda([seedOf('pending-authority')], programId)
+
 export const settlementVault = (tradeId: number | bigint) =>
   findPda([seedOf('settlement'), u64Seed(tradeId)], SETTLEMENT_PROGRAM_ID)
 

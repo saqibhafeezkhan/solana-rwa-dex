@@ -58,6 +58,10 @@ export const SAMPLE_CLMM_POOL: ClmmPoolState = {
   oracleState: makePubkey('sample-oracle'),
   hooksAuthority: FAKE_HOOK_AUTH,
   settlementSlots: 100n,
+  protocolFeePips: 0,
+  protocolFeeRecipient: PublicKey.default,
+  protocolFeesOwedA: 0n,
+  protocolFeesOwedB: 0n,
   bitmapCells: 0,
 }
 
@@ -80,6 +84,10 @@ export const SAMPLE_DLMM_POOL: BinPoolState = {
   oracleState: makePubkey('sample-oracle'),
   hooksAuthority: FAKE_HOOK_AUTH,
   settlementSlots: 100n,
+  protocolFeeBps: 0,
+  protocolFeeRecipient: PublicKey.default,
+  protocolFeesOwedA: 0n,
+  protocolFeesOwedB: 0n,
 }
 
 // -----------------------------------------------------------------------
@@ -101,6 +109,10 @@ export const SAMPLE_MAVERICK_POOL: BinPoolState = {
   oracleState: makePubkey('sample-oracle'),
   hooksAuthority: FAKE_HOOK_AUTH,
   settlementSlots: 200n,
+  protocolFeeBps: 0,
+  protocolFeeRecipient: PublicKey.default,
+  protocolFeesOwedA: 0n,
+  protocolFeesOwedB: 0n,
 }
 
 // -----------------------------------------------------------------------
@@ -127,6 +139,10 @@ export const SAMPLE_TWAMM_POOL: TwammPoolState = {
   oracleState: makePubkey('sample-oracle'),
   hooksAuthority: FAKE_HOOK_AUTH,
   settlementSlots: 100n,
+  protocolFeeBps: 0,
+  protocolFeeRecipient: PublicKey.default,
+  protocolFeesOwedA: 0n,
+  protocolFeesOwedB: 0n,
 }
 
 // -----------------------------------------------------------------------

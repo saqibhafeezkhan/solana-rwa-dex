@@ -30,6 +30,11 @@ use anchor_spl::token_interface::{
 
 declare_id!("5GbeJh4sySASsdH2zRdFX85LuXnu5y3rBkqhVi76Lzho");
 
+/// The most destinations one `mint_to_batch` call may credit. Each item is one
+/// token CPI plus one event, so 20 fits the default 200k CU budget - the same
+/// ceiling the KYC batches use.
+pub const MAX_MINT_BATCH: usize = 20;
+
 #[program]
 pub mod rwa_mint {
     use super::*;
@@ -203,6 +208,82 @@ pub mod rwa_mint {
             amount,
             ctx.accounts.destination.owner
         );
+        Ok(())
+    }
+
+    /// Mints RWA tokens to many approved institutions in one transaction
+    /// (coupon payments, redemptions, allocations).
+    ///
+    /// `amounts[i]` is credited to `remaining_accounts[i]`, which must be that
+    /// recipient's token account for **this** mint. Each destination is
+    /// validated before the first CPI: it must be owned by the token program the
+    /// mint was created under, carry the same mint, and be writable. Duplicate
+    /// destinations are refused as a caller bug (the same account passed twice),
+    /// and the batch is capped at `MAX_MINT_BATCH`.
+    ///
+    /// All-or-nothing: unlike the KYC batches there is no "already in the target
+    /// state" to skip, so one bad amount or account refuses the whole call and
+    /// no mint happens.
+    ///
+    /// Emits one [`TokensMinted`] per destination.
+    pub fn mint_to_batch<'info>(
+        ctx: Context<'info, MintToBatch<'info>>,
+        amounts: Vec<u64>,
+    ) -> Result<()> {
+        let destinations = ctx.remaining_accounts;
+        require!(!amounts.is_empty(), ErrorCode::EmptyBatch);
+        require!(amounts.len() <= MAX_MINT_BATCH, ErrorCode::BatchTooLarge);
+        require!(
+            destinations.len() == amounts.len(),
+            ErrorCode::BatchAccountsMismatch
+        );
+
+        let mint_key = ctx.accounts.mint.key();
+        let token_program_key = ctx.accounts.token_program.key();
+
+        // Validate the whole batch first so a bad item cannot leave the earlier
+        // ones minted: the CPIs below only start once every entry is known good.
+        for (index, info) in destinations.iter().enumerate() {
+            require!(amounts[index] > 0, ErrorCode::ZeroAmount);
+            require!(info.is_writable, ErrorCode::DestinationNotWritable);
+            require_keys_eq!(*info.owner, token_program_key, ErrorCode::WrongTokenProgram);
+
+            let destination = InterfaceAccount::<TokenAccount>::try_from(info)?;
+            require_keys_eq!(destination.mint, mint_key, ErrorCode::WrongMint);
+
+            require!(
+                !destinations[..index]
+                    .iter()
+                    .any(|earlier| earlier.key() == info.key()),
+                ErrorCode::DuplicateInBatch
+            );
+        }
+
+        for (index, info) in destinations.iter().enumerate() {
+            let amount = amounts[index];
+            let destination = InterfaceAccount::<TokenAccount>::try_from(info)?;
+
+            anchor_spl::token_2022::mint_to(
+                CpiContext::new(
+                    ctx.accounts.token_program.key(),
+                    anchor_spl::token_2022::MintTo {
+                        mint: ctx.accounts.mint.to_account_info(),
+                        to: info.clone(),
+                        authority: ctx.accounts.authority.to_account_info(),
+                    },
+                ),
+                amount,
+            )?;
+
+            emit!(TokensMinted {
+                mint: mint_key,
+                authority: ctx.accounts.authority.key(),
+                recipient: destination.owner,
+                amount,
+            });
+        }
+
+        msg!("Minted to {} destinations in one batch", destinations.len());
         Ok(())
     }
 
@@ -426,6 +507,18 @@ pub struct MintTo<'info> {
 }
 
 #[derive(Accounts)]
+pub struct MintToBatch<'info> {
+    #[account(mut)]
+    pub mint: InterfaceAccount<'info, Mint>,
+
+    #[account(mut)]
+    pub authority: Signer<'info>,
+
+    pub token_program: Program<'info, Token2022>,
+    // Remaining accounts: one destination token account per amount, in order.
+}
+
+#[derive(Accounts)]
 pub struct Transfer<'info> {
     #[account(mut)]
     pub source: InterfaceAccount<'info, TokenAccount>,
@@ -513,6 +606,26 @@ fn mint_space(metadata: &TokenMetadataParams) -> Result<usize> {
     extensions
         .checked_add(metadata_len)
         .ok_or_else(|| anchor_lang::error::Error::from(ProgramError::InvalidAccountData))
+}
+
+#[error_code]
+pub enum ErrorCode {
+    #[msg("A batch must carry at least one amount")]
+    EmptyBatch,
+    #[msg("A batch may credit at most 20 destinations")]
+    BatchTooLarge,
+    #[msg("The number of destinations does not match the number of amounts")]
+    BatchAccountsMismatch,
+    #[msg("A destination token account must be writable")]
+    DestinationNotWritable,
+    #[msg("A destination is not a token account of this mint")]
+    WrongMint,
+    #[msg("Only the mint's token program may own a destination account")]
+    WrongTokenProgram,
+    #[msg("The same destination appears twice in one batch")]
+    DuplicateInBatch,
+    #[msg("Amount must be greater than zero")]
+    ZeroAmount,
 }
 
 #[cfg(test)]

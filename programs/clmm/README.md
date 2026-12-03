@@ -618,3 +618,23 @@ cargo test -p clmm                # unit tests (no SBF build needed)
 * **A Token-2022 transfer fee is paid on top, not skimmed from the pool.** `transfer_tokens_exact` grosses an inbound transfer up by the mint's fee (`calculate_pre_fee_amount`, for the clock's epoch) and measures the vault's balance delta afterwards, so a deposit or swap input credits the vault with exactly the amount the curve priced while the sender pays the token's fee. A pool therefore keeps working when its mint carries a fee — including one the issuer activates later with `SetTransferFee`. Payouts are debited exactly and never grossed up: paying the fee on top would draw on the other LPs' reserves, so an output mint with a fee delivers `amount_out` minus that fee, while `min_amount_out` is checked against the amount that leaves the vault.
 * **No protocol fee/treasury cut.** There is no treasury or protocol-fee accumulator; swap fees accrue entirely to position LPs through the fee-growth accounting.
 * **The pool is not permissionless once created.** `initialize_pool` names an `authority` that can `set_paused` (blocking swaps and deposits, never exits) and `set_authority` (rotating itself, with the default pubkey rejected), and a pool wired with an oracle can be latched by anyone via `trip_breaker`. See instructions 6–8 above.
+
+## Protocol fees, exact output and position transfers
+
+- **`set_protocol_fee(protocol_fee_pips, recipient)`** — pool authority only. The
+  cut is a share of each LP fee, in millionths of that fee; it is off (0) at
+  pool creation. Accrued cuts live in `protocol_fees_owed_a/b` and are excluded
+  from `fee_growth_global_*`, so LPs are credited only with their own share.
+- **`collect_protocol_fees`** — permissionless; pays the accrual from the vaults
+  to the recipient's token accounts, whose authority must be the recorded
+  recipient. The destination is fixed by pool state, so a crank cannot redirect
+  it.
+- **`swap_exact_out(amount_out, max_amount_in, is_a_to_b, trade_id)`** — walks
+  the same bitmap-verified ticks as `swap`, but stops when the requested output
+  is filled. The fee is grossed up on the net input; the trade reverts with
+  `MaxAmountInExceeded` or `ExactOutIncomplete` rather than partially filling.
+- **`transfer_position(lower_tick, upper_tick)`** — the sender and recipient
+  both sign. The sender's position closes and its liquidity (and banked fees)
+  moves to the recipient's position PDA for the same range, merging if one
+  already exists. A KYC-gated pool verifies the recipient first. This is an
+  owner transfer, not a Token-2022 receipt.

@@ -336,3 +336,94 @@ export async function dlmmSetAuthority(pool: PublicKey, authority: PublicKey, ne
   ]
   return ix('set_authority', keys, (w) => w.raw(newAuthority.toBytes()))
 }
+
+
+export interface DlmmSwapExactOutArgs
+  extends Omit<DlmmSwapArgs, 'amountIn' | 'minAmountOut'> {
+  amountOut: bigint
+  maxAmountIn: bigint
+}
+
+export async function dlmmSwapExactOut(args: DlmmSwapExactOutArgs) {
+  const ix = await dlmmSwap({ ...args, amountIn: 0n, minAmountOut: 0n })
+  const data = await encodeInstruction('swap_exact_out', (w) => {
+    w.u64(args.amountOut)
+    w.u64(args.maxAmountIn)
+    w.bool(args.isAToB)
+    w.u64(args.tradeId)
+  })
+  return new TransactionInstruction({ programId: DLMM_PROGRAM_ID, keys: ix.keys, data: Buffer.from(data) })
+}
+
+
+export async function dlmmSetProtocolFee(
+  authority: PublicKey,
+  mintA: PublicKey,
+  mintB: PublicKey,
+  protocolFeeBps: number,
+  recipient: PublicKey,
+) {
+  return ix(
+    'set_protocol_fee',
+    [
+      { pubkey: dlmmPool(mintA, mintB), isSigner: false, isWritable: true },
+      { pubkey: authority, isSigner: true, isWritable: false },
+    ],
+    (w) => {
+      w.u16(protocolFeeBps)
+      w.raw(recipient.toBytes())
+    },
+  )
+}
+
+export async function dlmmCollectProtocolFees(
+  mintA: PublicKey,
+  mintB: PublicKey,
+  recipient: PublicKey,
+  tokenProgramId: PublicKey = TOKEN_PROGRAM_ID,
+) {
+  const pool = dlmmPool(mintA, mintB)
+  return ix(
+    'collect_protocol_fees',
+    [
+      { pubkey: pool, isSigner: false, isWritable: true },
+      { pubkey: mintA, isSigner: false, isWritable: false },
+      { pubkey: mintB, isSigner: false, isWritable: false },
+      { pubkey: dlmmVaultA(pool, mintA), isSigner: false, isWritable: true },
+      { pubkey: dlmmVaultB(pool, mintB), isSigner: false, isWritable: true },
+      { pubkey: ata(recipient, mintA, tokenProgramId), isSigner: false, isWritable: true },
+      { pubkey: ata(recipient, mintB, tokenProgramId), isSigner: false, isWritable: true },
+      { pubkey: tokenProgramId, isSigner: false, isWritable: false },
+    ],
+    () => {},
+  )
+}
+
+export interface DlmmTransferPositionArgs {
+  from: PublicKey
+  to: PublicKey
+  mintA: PublicKey
+  mintB: PublicKey
+  binId: number
+  /** Set when the pool is KYC-gated. */
+  kyc?: { config: PublicKey; recipientAttestation: PublicKey }
+}
+
+export async function dlmmTransferPosition(args: DlmmTransferPositionArgs) {
+  const pool = dlmmPool(args.mintA, args.mintB)
+  return ix(
+    'transfer_position',
+    [
+      { pubkey: pool, isSigner: false, isWritable: false },
+      { pubkey: dlmmPosition(pool, args.from, args.binId), isSigner: false, isWritable: true },
+      { pubkey: dlmmPosition(pool, args.to, args.binId), isSigner: false, isWritable: true },
+      { pubkey: args.from, isSigner: true, isWritable: true },
+      { pubkey: args.to, isSigner: true, isWritable: false },
+      { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: args.kyc?.config ?? DLMM_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: args.kyc?.recipientAttestation ?? DLMM_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: args.kyc ? KYC_PROGRAM_ID : DLMM_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+    (w) => w.i32(args.binId),
+  )
+}

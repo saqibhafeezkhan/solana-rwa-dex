@@ -19,6 +19,7 @@ import {
   kycConfig,
   kycMint,
   oracleState,
+  pendingAuthority,
   programData,
   settlementConfig,
   settlementEscrowAuthority,
@@ -68,16 +69,47 @@ export async function settlementSetHooksAuthority(authority: PublicKey, hooksAut
   )
 }
 
-/** Rotates the clearinghouse config authority. Config-authority only; the
- * default pubkey is refused. */
-export async function settlementSetAuthority(authority: PublicKey, newAuthority: PublicKey) {
+/**
+ * Starts a two-step rotation of the clearinghouse config authority. The role
+ * does not move until the incoming key calls `settlementAcceptAuthority` after
+ * `delaySlots`; until then `settlementCancelAuthorityProposal` can undo it.
+ * Config-authority only; the default pubkey is refused.
+ */
+export async function settlementProposeAuthority(
+  authority: PublicKey,
+  newAuthority: PublicKey,
+  delaySlots: bigint,
+) {
+  const keys: AccountKey[] = [
+    { pubkey: settlementConfig(), isSigner: false, isWritable: false },
+    { pubkey: authority, isSigner: true, isWritable: true },
+    { pubkey: pendingAuthority(SETTLEMENT_PROGRAM_ID), isSigner: false, isWritable: true },
+    { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+  ]
+  return instruction(SETTLEMENT_PROGRAM_ID, 'propose_authority', keys, (w) => {
+    w.raw(newAuthority.toBytes())
+    w.u64(delaySlots)
+  })
+}
+
+/** Completes the pending rotation; the successor signs. */
+export async function settlementAcceptAuthority(successor: PublicKey) {
   const keys: AccountKey[] = [
     { pubkey: settlementConfig(), isSigner: false, isWritable: true },
-    { pubkey: authority, isSigner: true, isWritable: false },
+    { pubkey: pendingAuthority(SETTLEMENT_PROGRAM_ID), isSigner: false, isWritable: true },
+    { pubkey: successor, isSigner: true, isWritable: true },
   ]
-  return instruction(SETTLEMENT_PROGRAM_ID, 'set_authority', keys, (w) =>
-    w.raw(newAuthority.toBytes()),
-  )
+  return instruction(SETTLEMENT_PROGRAM_ID, 'accept_authority', keys, () => {})
+}
+
+/** Cancels a pending rotation before the successor accepts. */
+export async function settlementCancelAuthorityProposal(authority: PublicKey) {
+  const keys: AccountKey[] = [
+    { pubkey: settlementConfig(), isSigner: false, isWritable: false },
+    { pubkey: authority, isSigner: true, isWritable: true },
+    { pubkey: pendingAuthority(SETTLEMENT_PROGRAM_ID), isSigner: false, isWritable: true },
+  ]
+  return instruction(SETTLEMENT_PROGRAM_ID, 'cancel_authority_proposal', keys, () => {})
 }
 
 /**
@@ -586,13 +618,46 @@ export async function kycVerify(user: PublicKey) {
   return instruction(KYC_PROGRAM_ID, 'verify_kyc', keys, () => {})
 }
 
-/** Rotates the issuing authority. Verify `newAuthority` off-chain first. */
-export async function kycSetAuthority(currentAuthority: PublicKey, newAuthority: PublicKey) {
+/**
+ * Starts a two-step rotation of the KYC issuing authority. The incoming key
+ * accepts with `kycAcceptAuthority` after `delaySlots`; the current authority
+ * can undo the proposal until then with `kycCancelAuthorityProposal`.
+ */
+export async function kycProposeAuthority(
+  authority: PublicKey,
+  newAuthority: PublicKey,
+  delaySlots: bigint,
+) {
+  const keys: AccountKey[] = [
+    { pubkey: kycConfig(), isSigner: false, isWritable: false },
+    { pubkey: authority, isSigner: true, isWritable: true },
+    { pubkey: pendingAuthority(KYC_PROGRAM_ID), isSigner: false, isWritable: true },
+    { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+  ]
+  return instruction(KYC_PROGRAM_ID, 'propose_authority', keys, (w) => {
+    w.raw(newAuthority.toBytes())
+    w.u64(delaySlots)
+  })
+}
+
+/** Completes the pending KYC rotation; the successor signs. */
+export async function kycAcceptAuthority(successor: PublicKey) {
   const keys: AccountKey[] = [
     { pubkey: kycConfig(), isSigner: false, isWritable: true },
-    { pubkey: currentAuthority, isSigner: true, isWritable: false },
+    { pubkey: pendingAuthority(KYC_PROGRAM_ID), isSigner: false, isWritable: true },
+    { pubkey: successor, isSigner: true, isWritable: true },
   ]
-  return instruction(KYC_PROGRAM_ID, 'set_authority', keys, (w) => w.raw(newAuthority.toBytes()))
+  return instruction(KYC_PROGRAM_ID, 'accept_authority', keys, () => {})
+}
+
+/** Cancels a pending KYC rotation before the successor accepts. */
+export async function kycCancelAuthorityProposal(authority: PublicKey) {
+  const keys: AccountKey[] = [
+    { pubkey: kycConfig(), isSigner: false, isWritable: false },
+    { pubkey: authority, isSigner: true, isWritable: true },
+    { pubkey: pendingAuthority(KYC_PROGRAM_ID), isSigner: false, isWritable: true },
+  ]
+  return instruction(KYC_PROGRAM_ID, 'cancel_authority_proposal', keys, () => {})
 }
 
 // =======================================================================
@@ -657,6 +722,31 @@ export async function rwaMintTo(
     { pubkey: TOKEN_2022_PROGRAM_ID, isSigner: false, isWritable: false },
   ]
   return instruction(RWA_MINT_PROGRAM_ID, 'mint_to', keys, (w) => w.u64(amount))
+}
+
+/**
+ * Mints to many destinations in one transaction (coupons, redemptions,
+ * allocations). Each destination must be a token account of `mint`; the
+ * program validates the whole list before the first mint CPI, up to 20 entries.
+ */
+export async function rwaMintToBatch(
+  mint: PublicKey,
+  authority: PublicKey,
+  destinations: { account: PublicKey; amount: bigint }[],
+) {
+  if (destinations.length === 0) throw new Error('a mint batch needs at least one destination')
+  if (destinations.length > 20) throw new Error('a mint batch carries at most 20 destinations')
+
+  const keys: AccountKey[] = [
+    { pubkey: mint, isSigner: false, isWritable: true },
+    { pubkey: authority, isSigner: true, isWritable: true },
+    { pubkey: TOKEN_2022_PROGRAM_ID, isSigner: false, isWritable: false },
+    ...destinations.map(({ account }) => ({ pubkey: account, isSigner: false, isWritable: true })),
+  ]
+  return instruction(RWA_MINT_PROGRAM_ID, 'mint_to_batch', keys, (w) => {
+    w.u32(destinations.length)
+    for (const { amount } of destinations) w.u64(amount)
+  })
 }
 
 export interface RwaTransferArgs {
@@ -874,12 +964,46 @@ export async function transferHookSetPaused(authority: PublicKey, paused: boolea
   return instruction(TRANSFER_HOOK_PROGRAM_ID, 'set_paused', keys, (w) => w.bool(paused))
 }
 
-export async function transferHookSetAuthority(currentAuthority: PublicKey, newAuthority: PublicKey) {
+/**
+ * Starts a two-step rotation of the whitelist authority. The incoming key
+ * accepts with `transferHookAcceptAuthority` after `delaySlots`; the current
+ * authority can undo the proposal until then.
+ */
+export async function transferHookProposeAuthority(
+  authority: PublicKey,
+  newAuthority: PublicKey,
+  delaySlots: bigint,
+) {
+  const keys: AccountKey[] = [
+    { pubkey: transferHookConfig(), isSigner: false, isWritable: false },
+    { pubkey: authority, isSigner: true, isWritable: true },
+    { pubkey: pendingAuthority(TRANSFER_HOOK_PROGRAM_ID), isSigner: false, isWritable: true },
+    { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+  ]
+  return instruction(TRANSFER_HOOK_PROGRAM_ID, 'propose_authority', keys, (w) => {
+    w.raw(newAuthority.toBytes())
+    w.u64(delaySlots)
+  })
+}
+
+/** Completes the pending whitelist-authority rotation; the successor signs. */
+export async function transferHookAcceptAuthority(successor: PublicKey) {
   const keys: AccountKey[] = [
     { pubkey: transferHookConfig(), isSigner: false, isWritable: true },
-    { pubkey: currentAuthority, isSigner: true, isWritable: false },
+    { pubkey: pendingAuthority(TRANSFER_HOOK_PROGRAM_ID), isSigner: false, isWritable: true },
+    { pubkey: successor, isSigner: true, isWritable: true },
   ]
-  return instruction(TRANSFER_HOOK_PROGRAM_ID, 'set_authority', keys, (w) => w.raw(newAuthority.toBytes()))
+  return instruction(TRANSFER_HOOK_PROGRAM_ID, 'accept_authority', keys, () => {})
+}
+
+/** Cancels a pending whitelist-authority rotation before it is accepted. */
+export async function transferHookCancelAuthorityProposal(authority: PublicKey) {
+  const keys: AccountKey[] = [
+    { pubkey: transferHookConfig(), isSigner: false, isWritable: false },
+    { pubkey: authority, isSigner: true, isWritable: true },
+    { pubkey: pendingAuthority(TRANSFER_HOOK_PROGRAM_ID), isSigner: false, isWritable: true },
+  ]
+  return instruction(TRANSFER_HOOK_PROGRAM_ID, 'cancel_authority_proposal', keys, () => {})
 }
 
 /** Registers a mint's extra-account-metas so Token-2022 resolves the hook. */

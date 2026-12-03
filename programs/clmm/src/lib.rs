@@ -73,6 +73,21 @@ fn fee_on_input(amount_in: u128, fee_pips: u32) -> MathResultU128 {
 /// importing it twice under different names.
 type MathResultU128 = core::result::Result<u128, MathError>;
 
+/// Split a collected fee into the LP share and the protocol's cut. The cut is
+/// rounded down, so rounding can never leave the vault short.
+fn split_protocol_fee(fee_amount: u128, protocol_fee_pips: u32) -> Result<(u128, u128)> {
+    let cut = fee_amount
+        .checked_mul(u128::from(protocol_fee_pips))
+        .ok_or_else(|| error!(ErrorCode::MathOverflow))?
+        / u128::from(math_core::FEE_DENOMINATOR);
+    Ok((
+        fee_amount
+            .checked_sub(cut)
+            .ok_or_else(|| error!(ErrorCode::MathOverflow))?,
+        cut,
+    ))
+}
+
 /// Maps a `math_core` error onto the most specific program error.
 fn math_err(e: MathError) -> Error {
     match e {
@@ -376,6 +391,10 @@ pub mod clmm {
         pool.oracle_state = oracle_state_key;
         pool.hooks_authority = hooks_authority;
         pool.settlement_slots = settlement_slots;
+        pool.protocol_fee_pips = 0;
+        pool.protocol_fee_recipient = ctx.accounts.authority.key();
+        pool.protocol_fees_owed_a = 0;
+        pool.protocol_fees_owed_b = 0;
 
         emit!(PoolInitialized {
             pool: pool.key(),
@@ -1070,6 +1089,25 @@ pub mod clmm {
             // recomputed on the input the step actually consumed (Uniswap v3
             // semantics: fee = ceil(amount_in * f / (1 - f))).
             let fee_amount = fee_on_input(step.amount_in, pool.fee_pips).map_err(math_err)?;
+            // P11: split the fee before it reaches the LPs. The protocol's cut is
+            // accrued in its own accumulator, so `fee_growth_global_*` still
+            // reflects only what the LPs actually earn.
+            let (lp_fee, protocol_cut) = split_protocol_fee(fee_amount, pool.protocol_fee_pips)?;
+            if protocol_cut > 0 {
+                let protocol_cut =
+                    u64::try_from(protocol_cut).map_err(|_| error!(ErrorCode::MathOverflow))?;
+                if is_a_to_b {
+                    pool.protocol_fees_owed_a = pool
+                        .protocol_fees_owed_a
+                        .checked_add(protocol_cut)
+                        .ok_or_else(|| error!(ErrorCode::MathOverflow))?;
+                } else {
+                    pool.protocol_fees_owed_b = pool
+                        .protocol_fees_owed_b
+                        .checked_add(protocol_cut)
+                        .ok_or_else(|| error!(ErrorCode::MathOverflow))?;
+                }
+            }
             pool.sqrt_price_x64 = step.sqrt_price_next;
             remaining = remaining
                 .checked_sub(step.amount_in)
@@ -1079,10 +1117,10 @@ pub mod clmm {
                 .checked_add(step.amount_out)
                 .ok_or_else(|| error!(ErrorCode::MathOverflow))?;
 
-            // Credit this step's fee to the LPs of the active range. Selling A
+            // Credit the LP share of the fee to the active range. Selling A
             // pays token A, selling B pays token B.
-            if fee_amount > 0 {
-                let fee_growth_delta = fee_amount
+            if lp_fee > 0 {
+                let fee_growth_delta = lp_fee
                     .checked_mul(Q64)
                     .and_then(|v| v.checked_div(pool.liquidity))
                     .ok_or_else(|| error!(ErrorCode::MathOverflow))?;
@@ -1267,6 +1305,553 @@ pub mod clmm {
         });
 
         msg!("Swap executed. In: {}, Out: {}", consumed, amount_out);
+        Ok(())
+    }
+
+    /// Buys an exact amount of output, paying whatever input the curve requires
+    /// up to `max_amount_in`. The mirror image of [`swap`](Self::swap): the
+    /// caller names the output, the walk stops as soon as it is filled, and the
+    /// whole trade reverts if the required input would exceed the cap.
+    ///
+    /// The tick-walk and rail rules are identical to `swap`.
+    pub fn swap_exact_out<'info>(
+        ctx: Context<'info, Swap<'info>>,
+        amount_out: u64,
+        max_amount_in: u64,
+        is_a_to_b: bool,
+        trade_id: u64,
+    ) -> Result<()> {
+        let ticks = &ctx.remaining_accounts;
+
+        require!(amount_out > 0, ErrorCode::ZeroAmount);
+        require!(max_amount_in > 0, ErrorCode::ZeroAmount);
+        require!(!ctx.accounts.pool.paused, ErrorCode::PoolPaused);
+
+        check_swap_rails(ctx.accounts, trade_id)?;
+
+        let pool = &mut ctx.accounts.pool;
+        let settlement_on = pool.hooks_authority != Pubkey::default();
+
+        if pool.kyc_config != Pubkey::default() {
+            let cpi_accounts = kyc_gate::cpi::accounts::VerifyKyc {
+                kyc_config: ctx
+                    .accounts
+                    .kyc_config
+                    .as_ref()
+                    .ok_or(ErrorCode::RailAccountUnexpected)?
+                    .to_account_info(),
+                user: ctx.accounts.user.to_account_info(),
+                user_kyc_account: ctx.accounts.user_kyc_account.to_account_info(),
+            };
+            let cpi_ctx = CpiContext::new(kyc_gate::ID, cpi_accounts);
+            kyc_gate::cpi::verify_kyc(cpi_ctx)?;
+        }
+
+        if pool.oracle_state != Pubkey::default() {
+            let start_price = pool.sqrt_price_x64;
+            let (mint_a_key, mint_b_key, pool_bump) = (pool.mint_a, pool.mint_b, pool.bump);
+            let pool_seeds: [&[u8]; 4] = [
+                b"clmm-pool",
+                mint_a_key.as_ref(),
+                mint_b_key.as_ref(),
+                &[pool_bump],
+            ];
+            let cpi_accounts = oracle::cpi::accounts::CheckDeviation {
+                oracle_state: ctx
+                    .accounts
+                    .oracle_state
+                    .as_ref()
+                    .ok_or(ErrorCode::RailAccountUnexpected)?
+                    .to_account_info(),
+                pool: pool.to_account_info(),
+            };
+            let signer_seeds: &[&[&[u8]]] = &[&pool_seeds];
+            let cpi_ctx = CpiContext::new(oracle::ID, cpi_accounts).with_signer(signer_seeds);
+            oracle::cpi::check_deviation(cpi_ctx, start_price)?;
+        }
+
+        // The same bitmap-verified walk as `swap`.
+        let spacing = pool.tick_spacing;
+        let cells = pool.bitmap_cells;
+        let origin = bit_of(pool.tick_current, spacing);
+        let mut expected = if is_a_to_b {
+            prev_set(&pool.tick_bitmap, cells, origin)
+        } else {
+            next_set(&pool.tick_bitmap, cells, origin + 1)
+        };
+
+        let mut walk: Vec<(i32, usize)> = Vec::with_capacity(ticks.len());
+        let mut ticks_used = 0usize;
+        for (i, info) in ticks.iter().enumerate() {
+            if info.owner != ctx.program_id {
+                break;
+            }
+            ticks_used = i + 1;
+            require!(info.is_writable, ErrorCode::TickNotWritable);
+            let tick = Account::<TickState>::try_from(info)?;
+            require!(tick.pool == pool.key(), ErrorCode::WrongTickAccount);
+
+            let canonical = Pubkey::create_program_address(
+                &[
+                    b"clmm-tick",
+                    pool.key().as_ref(),
+                    &tick.tick_index.to_le_bytes(),
+                    &[tick.bump],
+                ],
+                &crate::ID,
+            )
+            .map_err(|_| error!(ErrorCode::WrongTickAccount))?;
+            require!(canonical == info.key(), ErrorCode::WrongTickAccount);
+
+            let bit = bit_of(tick.tick_index, spacing);
+            require!(
+                bit >= 0 && bit < i64::from(cells) && Some(bit as u32) == expected,
+                ErrorCode::TicksNotInOrder
+            );
+            walk.push((tick.tick_index, i));
+            expected = walk_next(&pool.tick_bitmap, cells, is_a_to_b, bit as u32);
+        }
+
+        let hooks = &ticks[ticks_used..];
+        for extra in hooks {
+            require!(extra.owner != ctx.program_id, ErrorCode::TicksNotInOrder);
+        }
+
+        let mut remaining_out = u128::from(amount_out);
+        let mut total_in: u128 = 0;
+        let max_in = u128::from(max_amount_in);
+        let mut cursor = 0usize;
+
+        while remaining_out > 0 && cursor < walk.len() {
+            let (next_tick_index, account_index) = walk[cursor];
+            let sqrt_price_target =
+                math_core::sqrt_price_at_tick(next_tick_index).map_err(math_err)?;
+
+            if sqrt_price_target == pool.sqrt_price_x64 {
+                let mut tick = Account::<TickState>::try_from(&ticks[account_index])?;
+                cross_tick(pool, &mut tick, is_a_to_b)?;
+                tick.exit(&crate::ID)?;
+                cursor += 1;
+                continue;
+            }
+
+            if pool.liquidity == 0 {
+                break;
+            }
+
+            let step = math_core::compute_swap_step(
+                pool.sqrt_price_x64,
+                sqrt_price_target,
+                pool.liquidity,
+                remaining_out,
+                pool.fee_pips,
+                false, // exact_out
+            )
+            .map_err(math_err)?;
+
+            // Zero-width steps would spin forever; leave the unfilled output
+            // to the completeness check below.
+            if step.amount_out == 0 {
+                break;
+            }
+
+            let fee_amount = fee_on_input(step.amount_in, pool.fee_pips).map_err(math_err)?;
+            let (lp_fee, protocol_cut) = split_protocol_fee(fee_amount, pool.protocol_fee_pips)?;
+
+            total_in = total_in
+                .checked_add(step.amount_in)
+                .and_then(|v| v.checked_add(fee_amount))
+                .ok_or_else(|| error!(ErrorCode::MathOverflow))?;
+            require!(total_in <= max_in, ErrorCode::MaxAmountInExceeded);
+
+            if protocol_cut > 0 {
+                let protocol_cut =
+                    u64::try_from(protocol_cut).map_err(|_| error!(ErrorCode::MathOverflow))?;
+                if is_a_to_b {
+                    pool.protocol_fees_owed_a = pool
+                        .protocol_fees_owed_a
+                        .checked_add(protocol_cut)
+                        .ok_or_else(|| error!(ErrorCode::MathOverflow))?;
+                } else {
+                    pool.protocol_fees_owed_b = pool
+                        .protocol_fees_owed_b
+                        .checked_add(protocol_cut)
+                        .ok_or_else(|| error!(ErrorCode::MathOverflow))?;
+                }
+            }
+
+            pool.sqrt_price_x64 = step.sqrt_price_next;
+            remaining_out = remaining_out
+                .checked_sub(step.amount_out)
+                .ok_or_else(|| error!(ErrorCode::MathOverflow))?;
+
+            if lp_fee > 0 {
+                let fee_growth_delta = lp_fee
+                    .checked_mul(Q64)
+                    .and_then(|v| v.checked_div(pool.liquidity))
+                    .ok_or_else(|| error!(ErrorCode::MathOverflow))?;
+                if is_a_to_b {
+                    pool.fee_growth_global_a = pool
+                        .fee_growth_global_a
+                        .checked_add(fee_growth_delta)
+                        .ok_or_else(|| error!(ErrorCode::MathOverflow))?;
+                } else {
+                    pool.fee_growth_global_b = pool
+                        .fee_growth_global_b
+                        .checked_add(fee_growth_delta)
+                        .ok_or_else(|| error!(ErrorCode::MathOverflow))?;
+                }
+            }
+
+            if step.sqrt_price_next == sqrt_price_target {
+                let mut tick = Account::<TickState>::try_from(&ticks[account_index])?;
+                cross_tick(pool, &mut tick, is_a_to_b)?;
+                tick.exit(&crate::ID)?;
+                cursor += 1;
+            } else {
+                pool.tick_current =
+                    math_core::tick_at_sqrt_price(pool.sqrt_price_x64).map_err(math_err)?;
+            }
+        }
+
+        require!(remaining_out == 0, ErrorCode::ExactOutIncomplete);
+        let consumed = u64::try_from(total_in).map_err(|_| error!(ErrorCode::MathOverflow))?;
+        require!(consumed <= max_amount_in, ErrorCode::MaxAmountInExceeded);
+
+        // Copy what the CPIs need before the mutable borrow ends.
+        let (mint_a_key, mint_b_key, pool_bump, settlement_slots, oracle_on) = (
+            pool.mint_a,
+            pool.mint_b,
+            pool.bump,
+            pool.settlement_slots,
+            pool.oracle_state != Pubkey::default(),
+        );
+        let pool_key = pool.key();
+        let sqrt_price_after = pool.sqrt_price_x64;
+        let tick_after = pool.tick_current;
+        let pool_seeds: [&[u8]; 4] = [
+            b"clmm-pool",
+            mint_a_key.as_ref(),
+            mint_b_key.as_ref(),
+            &[pool_bump],
+        ];
+
+        if oracle_on {
+            let settled_price = pool.sqrt_price_x64;
+            let cpi_accounts = oracle::cpi::accounts::RecordObservation {
+                oracle_state: ctx
+                    .accounts
+                    .oracle_state
+                    .as_ref()
+                    .ok_or(ErrorCode::RailAccountUnexpected)?
+                    .to_account_info(),
+                authority: ctx.accounts.pool.to_account_info(),
+            };
+            let signer_seeds: &[&[&[u8]]] = &[&pool_seeds];
+            let cpi_ctx = CpiContext::new(oracle::ID, cpi_accounts).with_signer(signer_seeds);
+            oracle::cpi::record_observation(cpi_ctx, settled_price)?;
+        }
+
+        let user_info = ctx.accounts.user.to_account_info();
+        if is_a_to_b {
+            transfer_tokens_exact(
+                &ctx.accounts.token_program,
+                &ctx.accounts.user_token_a,
+                &ctx.accounts.mint_a,
+                &mut ctx.accounts.vault_a,
+                &user_info,
+                hooks,
+                &[],
+                consumed,
+            )?;
+        } else {
+            transfer_tokens_exact(
+                &ctx.accounts.token_program,
+                &ctx.accounts.user_token_b,
+                &ctx.accounts.mint_b,
+                &mut ctx.accounts.vault_b,
+                &user_info,
+                hooks,
+                &[],
+                consumed,
+            )?;
+        }
+
+        let (dest_vault, dest_mint, user_dest) = if is_a_to_b {
+            (
+                &ctx.accounts.vault_b,
+                &ctx.accounts.mint_b,
+                &ctx.accounts.user_token_b,
+            )
+        } else {
+            (
+                &ctx.accounts.vault_a,
+                &ctx.accounts.mint_a,
+                &ctx.accounts.user_token_a,
+            )
+        };
+        let output_destination = if settlement_on {
+            ctx.accounts
+                .custody_token_account
+                .as_ref()
+                .ok_or(ErrorCode::RailAccountUnexpected)?
+                .to_account_info()
+        } else {
+            user_dest.to_account_info()
+        };
+        let signer_seeds: &[&[&[u8]]] = &[&pool_seeds];
+        let pool_info = ctx.accounts.pool.to_account_info();
+        transfer_tokens(
+            &ctx.accounts.token_program,
+            dest_vault,
+            dest_mint,
+            &output_destination,
+            &pool_info,
+            hooks,
+            signer_seeds,
+            amount_out,
+        )?;
+
+        if settlement_on {
+            route_to_settlement(
+                ctx.accounts,
+                hooks,
+                is_a_to_b,
+                trade_id,
+                settlement_slots,
+                amount_out,
+            )?;
+        }
+
+        emit!(SwapExecuted {
+            pool: pool_key,
+            user: ctx.accounts.user.key(),
+            is_a_to_b,
+            amount_in: consumed,
+            amount_out,
+            sqrt_price_x64_after: sqrt_price_after,
+            tick_after,
+            trade_id: if settlement_on { trade_id } else { 0 },
+            settlement_routed: settlement_on,
+        });
+
+        msg!("Exact-out swap. In: {}, Out: {}", consumed, amount_out);
+        Ok(())
+    }
+
+    /// Sets the protocol fee switch (P11). `pips` is the share of each LP fee
+    /// diverted to the treasury, in millionths of that fee. The recipient can
+    /// be rotated independently; fees already accrued stay claimable by the
+    /// recipient at collection time.
+    pub fn set_protocol_fee(
+        ctx: Context<Admin>,
+        protocol_fee_pips: u32,
+        recipient: Pubkey,
+    ) -> Result<()> {
+        require!(
+            protocol_fee_pips <= math_core::FEE_DENOMINATOR,
+            ErrorCode::ProtocolFeeTooHigh
+        );
+        require_keys_neq!(recipient, Pubkey::default(), ErrorCode::InvalidAuthority);
+
+        let pool = &mut ctx.accounts.pool;
+        pool.protocol_fee_pips = protocol_fee_pips;
+        pool.protocol_fee_recipient = recipient;
+
+        emit!(ProtocolFeeUpdated {
+            pool: pool.key(),
+            protocol_fee_pips,
+            recipient,
+        });
+        msg!("Protocol fee: {} pips to {}", protocol_fee_pips, recipient);
+        Ok(())
+    }
+
+    /// Pays the accrued protocol fees to the recipient's token accounts. Any
+    /// caller may crank this; the destination is fixed by pool state, so the
+    /// crank cannot redirect the funds.
+    pub fn collect_protocol_fees<'info>(
+        ctx: Context<'info, CollectProtocolFees<'info>>,
+    ) -> Result<()> {
+        let pool = &mut ctx.accounts.pool;
+        let (owed_a, owed_b) = (pool.protocol_fees_owed_a, pool.protocol_fees_owed_b);
+        if owed_a == 0 && owed_b == 0 {
+            msg!("No protocol fees to collect");
+            return Ok(());
+        }
+        pool.protocol_fees_owed_a = 0;
+        pool.protocol_fees_owed_b = 0;
+
+        let (pool_key, mint_a_key, mint_b_key, pool_bump) =
+            (pool.key(), pool.mint_a, pool.mint_b, pool.bump);
+        let pool_seeds: [&[u8]; 4] = [
+            b"clmm-pool",
+            mint_a_key.as_ref(),
+            mint_b_key.as_ref(),
+            &[pool_bump],
+        ];
+        let signer_seeds: &[&[&[u8]]] = &[&pool_seeds];
+        let recipient = pool.protocol_fee_recipient;
+        let pool_info = ctx.accounts.pool.to_account_info();
+        let hooks = ctx.remaining_accounts;
+
+        if owed_a > 0 {
+            transfer_tokens(
+                &ctx.accounts.token_program,
+                &ctx.accounts.vault_a,
+                &ctx.accounts.mint_a,
+                &ctx.accounts.recipient_token_a.to_account_info(),
+                &pool_info,
+                hooks,
+                signer_seeds,
+                owed_a,
+            )?;
+        }
+        if owed_b > 0 {
+            transfer_tokens(
+                &ctx.accounts.token_program,
+                &ctx.accounts.vault_b,
+                &ctx.accounts.mint_b,
+                &ctx.accounts.recipient_token_b.to_account_info(),
+                &pool_info,
+                hooks,
+                signer_seeds,
+                owed_b,
+            )?;
+        }
+
+        emit!(ProtocolFeesCollected {
+            pool: pool_key,
+            recipient,
+            amount_a: owed_a,
+            amount_b: owed_b,
+        });
+        msg!("Collected {} A and {} B of protocol fees", owed_a, owed_b);
+        Ok(())
+    }
+
+    /// Transfers a position to another wallet (P9). The position is closed at
+    /// the sender's PDA and recreated — or merged into an existing position at
+    /// the same range — at the recipient's PDA, so every existing withdrawal and
+    /// fee instruction keeps working unchanged.
+    ///
+    /// A pool that gates swaps with KYC also gates ownership: the recipient must
+    /// sign and hold a valid attestation, so a position cannot be moved to an
+    /// unverified wallet.
+    pub fn transfer_position(
+        ctx: Context<TransferPosition>,
+        lower_tick: i32,
+        upper_tick: i32,
+    ) -> Result<()> {
+        let pool = &ctx.accounts.pool;
+        let from = ctx.accounts.from.key();
+        let to = ctx.accounts.to.key();
+        require_keys_neq!(from, to, ErrorCode::PositionTransferToSelf);
+        require!(
+            ctx.accounts.position.lower_tick == lower_tick
+                && ctx.accounts.position.upper_tick == upper_tick,
+            ErrorCode::WrongPosition
+        );
+
+        // KYC rail: the recipient signs, so the gate can verify them directly.
+        if pool.kyc_config != Pubkey::default() {
+            let kyc_config = ctx
+                .accounts
+                .kyc_config
+                .as_ref()
+                .ok_or(ErrorCode::RailAccountUnexpected)?;
+            require_keys_eq!(kyc_config.key(), pool.kyc_config, ErrorCode::WrongKycConfig);
+            require_keys_eq!(
+                ctx.accounts
+                    .kyc_program
+                    .as_ref()
+                    .ok_or(ErrorCode::RailAccountUnexpected)?
+                    .key(),
+                kyc_gate::ID,
+                ErrorCode::RailAccountUnexpected
+            );
+            let cpi_accounts = kyc_gate::cpi::accounts::VerifyKyc {
+                kyc_config: kyc_config.to_account_info(),
+                user: ctx.accounts.to.to_account_info(),
+                user_kyc_account: ctx
+                    .accounts
+                    .recipient_kyc_account
+                    .as_ref()
+                    .ok_or(ErrorCode::RailAccountUnexpected)?
+                    .to_account_info(),
+            };
+            kyc_gate::cpi::verify_kyc(CpiContext::new(kyc_gate::ID, cpi_accounts))?;
+        }
+
+        // Bring both sides' fee snapshots to the current accumulators before
+        // moving liquidity, so the transfer moves exactly the fees the sender
+        // had earned and does not hand the recipient a windfall.
+        let (inside_a, inside_b) = fee_growth_inside(
+            &ctx.accounts.lower_tick_state,
+            &ctx.accounts.upper_tick_state,
+            pool.tick_current,
+            pool.fee_growth_global_a,
+            pool.fee_growth_global_b,
+        );
+
+        let position = &mut ctx.accounts.position;
+        accrue_fees(position, inside_a, inside_b)?;
+        let moved_liquidity = position.liquidity;
+        let moved_owed_a = position.tokens_owed_a;
+        let moved_owed_b = position.tokens_owed_b;
+
+        let new_position = &mut ctx.accounts.new_position;
+        if new_position.owner == Pubkey::default() {
+            new_position.pool = ctx.accounts.pool.key();
+            new_position.owner = to;
+            new_position.lower_tick = lower_tick;
+            new_position.upper_tick = upper_tick;
+            new_position.fee_growth_inside_a = inside_a;
+            new_position.fee_growth_inside_b = inside_b;
+        } else {
+            require!(
+                new_position.owner == to
+                    && new_position.pool == ctx.accounts.pool.key()
+                    && new_position.lower_tick == lower_tick
+                    && new_position.upper_tick == upper_tick,
+                ErrorCode::WrongPosition
+            );
+            accrue_fees(new_position, inside_a, inside_b)?;
+        }
+
+        new_position.liquidity = new_position
+            .liquidity
+            .checked_add(moved_liquidity)
+            .ok_or_else(|| error!(ErrorCode::MathOverflow))?;
+        new_position.tokens_owed_a = new_position
+            .tokens_owed_a
+            .checked_add(moved_owed_a)
+            .ok_or_else(|| error!(ErrorCode::MathOverflow))?;
+        new_position.tokens_owed_b = new_position
+            .tokens_owed_b
+            .checked_add(moved_owed_b)
+            .ok_or_else(|| error!(ErrorCode::MathOverflow))?;
+
+        // The old account is closed by its `close` constraint; zero its balance
+        // so a failed close could never leave liquidity credited twice.
+        position.liquidity = 0;
+        position.tokens_owed_a = 0;
+        position.tokens_owed_b = 0;
+
+        emit!(PositionTransferred {
+            pool: ctx.accounts.pool.key(),
+            from,
+            to,
+            lower_tick,
+            upper_tick,
+            liquidity: moved_liquidity,
+        });
+        msg!(
+            "Transferred {} liquidity from {} to {}",
+            moved_liquidity,
+            from,
+            to
+        );
         Ok(())
     }
 
@@ -1599,6 +2184,35 @@ pub struct AuthorityUpdated {
     pub current: Pubkey,
 }
 
+/// The protocol fee switch changed.
+#[event]
+pub struct ProtocolFeeUpdated {
+    pub pool: Pubkey,
+    pub protocol_fee_pips: u32,
+    pub recipient: Pubkey,
+}
+
+/// Accrued protocol fees were paid to the recipient.
+#[event]
+pub struct ProtocolFeesCollected {
+    pub pool: Pubkey,
+    pub recipient: Pubkey,
+    pub amount_a: u64,
+    pub amount_b: u64,
+}
+
+/// A position moved to another wallet. The venue account is recreated at the
+/// recipient's PDA (or merged into the position already there).
+#[event]
+pub struct PositionTransferred {
+    pub pool: Pubkey,
+    pub from: Pubkey,
+    pub to: Pubkey,
+    pub lower_tick: i32,
+    pub upper_tick: i32,
+    pub liquidity: u128,
+}
+
 // -----------------------------------------------------------------------
 // ACCOUNT STRUCTURES
 // -----------------------------------------------------------------------
@@ -1650,14 +2264,47 @@ pub struct Pool {
     /// T+N length in slots, relative to the swap slot, for trades routed
     /// through settlement. Only meaningful when `hooks_authority` is set.
     pub settlement_slots: u64,
+    // -----------------------------------------------------------------
+    // Protocol fee switch (P11). Off by default so deployed behaviour is
+    // unchanged until the admin turns it on.
+    // -----------------------------------------------------------------
+    /// Share of each LP fee diverted to the treasury, in millionths. 0 keeps
+    /// every fee with the LPs; 1_000_000 would take all of it.
+    pub protocol_fee_pips: u32,
+    /// Receiver of the diverted fees.
+    pub protocol_fee_recipient: Pubkey,
+    /// Diverted fees accrued but not yet collected, per token.
+    pub protocol_fees_owed_a: u64,
+    pub protocol_fees_owed_b: u64,
 }
 
 impl Pool {
     /// Everything but the bitmap itself: the 8-byte discriminator, the fixed
     /// fields, `bitmap_cells` and the Borsh length prefix of `tick_bitmap` —
     /// plus the wiring fields (two pubkeys, a pubkey, and a u64).
-    pub const FIXED_LEN: usize =
-        8 + 32 + 32 + 16 + 16 + 4 + 4 + 4 + 16 + 16 + 32 + 1 + 1 + 4 + 4 + 32 + 32 + 32 + 8;
+    pub const FIXED_LEN: usize = 8
+        + 32
+        + 32
+        + 16
+        + 16
+        + 4
+        + 4
+        + 4
+        + 16
+        + 16
+        + 32
+        + 1
+        + 1
+        + 4
+        + 4
+        + 32
+        + 32
+        + 32
+        + 8
+        + 4
+        + 32
+        + 8
+        + 8;
 
     /// Account size for a pool with this tick spacing. The bitmap is sized to
     /// the spacing, so a pool only pays for the grid it actually uses.
@@ -2095,6 +2742,97 @@ pub struct Admin<'info> {
 }
 
 #[derive(Accounts)]
+pub struct CollectProtocolFees<'info> {
+    #[account(
+        mut,
+        seeds = [b"clmm-pool", mint_a.key().as_ref(), mint_b.key().as_ref()],
+        bump = pool.bump
+    )]
+    pub pool: Box<Account<'info, Pool>>,
+
+    pub mint_a: Box<InterfaceAccount<'info, Mint>>,
+    pub mint_b: Box<InterfaceAccount<'info, Mint>>,
+
+    #[account(mut, seeds = [b"clmm-vault-a", pool.key().as_ref(), mint_a.key().as_ref()], bump)]
+    pub vault_a: Box<InterfaceAccount<'info, TokenAccount>>,
+    #[account(mut, seeds = [b"clmm-vault-b", pool.key().as_ref(), mint_b.key().as_ref()], bump)]
+    pub vault_b: Box<InterfaceAccount<'info, TokenAccount>>,
+
+    #[account(
+        mut,
+        token::authority = pool.protocol_fee_recipient,
+        constraint = recipient_token_a.mint == pool.mint_a @ ErrorCode::WrongMint
+    )]
+    pub recipient_token_a: Box<InterfaceAccount<'info, TokenAccount>>,
+
+    #[account(
+        mut,
+        token::authority = pool.protocol_fee_recipient,
+        constraint = recipient_token_b.mint == pool.mint_b @ ErrorCode::WrongMint
+    )]
+    pub recipient_token_b: Box<InterfaceAccount<'info, TokenAccount>>,
+
+    pub token_program: Interface<'info, TokenInterface>,
+}
+
+#[derive(Accounts)]
+#[instruction(lower_tick: i32, upper_tick: i32)]
+pub struct TransferPosition<'info> {
+    #[account(
+        seeds = [b"clmm-pool", pool.mint_a.as_ref(), pool.mint_b.as_ref()],
+        bump = pool.bump
+    )]
+    pub pool: Box<Account<'info, Pool>>,
+
+    /// The sender's position. Closed to the sender when the transfer lands.
+    #[account(
+        mut,
+        close = from,
+        seeds = [b"clmm-pos", pool.key().as_ref(), from.key().as_ref(), &lower_tick.to_le_bytes(), &upper_tick.to_le_bytes()],
+        bump,
+        constraint = position.owner == from.key() @ ErrorCode::Unauthorized,
+    )]
+    pub position: Box<Account<'info, Position>>,
+
+    /// The recipient's position at the same range, created on first transfer.
+    #[account(
+        init_if_needed,
+        payer = from,
+        space = Position::LEN,
+        seeds = [b"clmm-pos", pool.key().as_ref(), to.key().as_ref(), &lower_tick.to_le_bytes(), &upper_tick.to_le_bytes()],
+        bump,
+    )]
+    pub new_position: Box<Account<'info, Position>>,
+
+    #[account(
+        seeds = [b"clmm-tick", pool.key().as_ref(), &lower_tick.to_le_bytes()],
+        bump,
+        constraint = lower_tick_state.tick_index == lower_tick @ ErrorCode::WrongTickAccount,
+    )]
+    pub lower_tick_state: Box<Account<'info, TickState>>,
+
+    #[account(
+        seeds = [b"clmm-tick", pool.key().as_ref(), &upper_tick.to_le_bytes()],
+        bump,
+        constraint = upper_tick_state.tick_index == upper_tick @ ErrorCode::WrongTickAccount,
+    )]
+    pub upper_tick_state: Box<Account<'info, TickState>>,
+
+    #[account(mut)]
+    pub from: Signer<'info>,
+
+    /// Signs so the KYC rail can verify the acquirer before ownership moves.
+    pub to: Signer<'info>,
+
+    pub system_program: Program<'info, System>,
+
+    /// Optional KYC rail accounts; required iff the pool records a KYC config.
+    pub kyc_config: Option<UncheckedAccount<'info>>,
+    pub recipient_kyc_account: Option<UncheckedAccount<'info>>,
+    pub kyc_program: Option<UncheckedAccount<'info>>,
+}
+
+#[derive(Accounts)]
 pub struct TripOracle<'info> {
     #[account(
         seeds = [b"clmm-pool", pool.mint_a.as_ref(), pool.mint_b.as_ref()],
@@ -2499,6 +3237,15 @@ pub enum ErrorCode {
     /// fee it would charge on an inbound transfer cannot be predicted.
     #[msg("Token-2022 mint extension data is unreadable")]
     InvalidMintExtension,
+    // P11 / P10 additions (appended, M-5 convention).
+    #[msg("Protocol fee exceeds the LP fee it is taken from")]
+    ProtocolFeeTooHigh,
+    #[msg("The required input exceeds the caller's maximum")]
+    MaxAmountInExceeded,
+    #[msg("The walk ran out of ticks before the exact output was filled")]
+    ExactOutIncomplete,
+    #[msg("A position cannot be transferred to its current owner")]
+    PositionTransferToSelf,
 }
 
 #[cfg(test)]
@@ -2709,6 +3456,10 @@ mod tests {
             oracle_state: Pubkey::default(),
             hooks_authority: Pubkey::default(),
             settlement_slots: 0,
+            protocol_fee_pips: 0,
+            protocol_fee_recipient: Pubkey::default(),
+            protocol_fees_owed_a: 0,
+            protocol_fees_owed_b: 0,
         }
     }
 

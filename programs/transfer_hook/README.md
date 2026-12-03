@@ -25,14 +25,15 @@ Each institution's proof lives in its own `WhitelistEntry` PDA (`[b"whitelist", 
   - [Program Instructions](#program-instructions)
     - [1. `initialize`](#1-initialize)
     - [2. `update_root`](#2-update_root)
-    - [3. `set_paused`](#3-set_paused)
-    - [4. `set_authority`](#4-set_authority)
-    - [5. `initialize_extra_account_meta_list`](#5-initialize_extra_account_meta_list)
-    - [6. `set_whitelist_entry`](#6-set_whitelist_entry)
-    - [7. `close_whitelist_entry`](#7-close_whitelist_entry)
-    - [8. `set_whitelist_entries_batch`](#8-set_whitelist_entries_batch)
-    - [9. `close_whitelist_entries_batch`](#9-close_whitelist_entries_batch)
-    - [10. `execute`](#10-execute)
+    - [3. `publish_root`](#3-publish_root)
+    - [4. `set_paused`](#4-set_paused)
+    - [5. Authority handshake (`propose` / `accept` / `cancel`)](#5-authority-handshake-propose--accept--cancel)
+    - [6. `initialize_extra_account_meta_list`](#6-initialize_extra_account_meta_list)
+    - [7. `set_whitelist_entry`](#7-set_whitelist_entry)
+    - [8. `close_whitelist_entry`](#8-close_whitelist_entry)
+    - [9. `set_whitelist_entries_batch`](#9-set_whitelist_entries_batch)
+    - [10. `close_whitelist_entries_batch`](#10-close_whitelist_entries_batch)
+    - [11. `execute`](#11-execute)
   - [Client Usage Guide](#client-usage-guide)
     - [Prerequisites \& Dependencies](#prerequisites--dependencies)
     - [Step 1: Initialize Hook Config](#step-1-initialize-hook-config)
@@ -152,7 +153,7 @@ Verification costs one Keccak syscall per level, $O(\log N)$. A proof no longer 
 1. **Token-2022 Transfer Hook Extension**: When an RWA mint is created, it is configured with the `TransferHook` extension pointing to this program ID.
 2. **Account Resolution**: When a client builds a transfer instruction, `@solana/spl-token` fetches the `ExtraAccountMetaList` PDA for the mint. This account defines additional accounts that Token-2022 must forward to the hook (specifically, the `Config` PDA, read-only).
 3. **Execution & Verification**: Token-2022 invokes `execute` via Cross-Program Invocation (CPI). The hook refuses a paused whitelist, reads **both** owners out of the token accounts Token-2022 handed it, hashes each into a domain-separated leaf, folds each of the two supplied Merkle proofs into a candidate root, and rejects the transaction unless both match `config.merkle_root` — the source first (`SourceNotWhitelisted`), then the destination (`DestinationNotWhitelisted`). The owners always come from the token accounts, never from a caller-supplied key, so a signature proves what the token program itself recorded.
-4. **Lifecycle**: the authority publishes roots with `update_root`, takes transfers out of service with `set_paused`, and rotates itself with `set_authority`.
+4. **Lifecycle**: the authority publishes roots with `update_root` (or atomically with `publish_root`), takes transfers out of service with `set_paused`, and rotates itself in two steps with `propose_authority` / `accept_authority`.
 
 ---
 
@@ -200,7 +201,7 @@ One institution's membership: the Merkle path from its leaf up to the published 
 ### 1. `initialize`
 Initializes the global `Config` account: sets the authority, leaves the root empty (`[0u8; 32]`, i.e. *no whitelist yet*) and `paused = false`.
 
-Restricted to the program's **upgrade authority**. `initialize` decides who the whitelist authority is, so a permissionless `initialize` would let the first caller — anyone watching the program id — own the compliance gate before its deployer did. The handler therefore reads the canonical `ProgramData` account (address-pinned to `[program]` under the BPF upgradeable loader, owner-pinned to the loader) and requires the signer to be the authority recorded there (`UnauthorizedInitializer`). Once initialized, the recorded authority rotates itself with `set_authority`.
+Restricted to the program's **upgrade authority**. `initialize` decides who the whitelist authority is, so a permissionless `initialize` would let the first caller — anyone watching the program id — own the compliance gate before its deployer did. The handler therefore reads the canonical `ProgramData` account (address-pinned to `[program]` under the BPF upgradeable loader, owner-pinned to the loader) and requires the signer to be the authority recorded there (`UnauthorizedInitializer`). Once initialized, the recorded authority rotates itself in two steps with `propose_authority` / `accept_authority`.
 
 ```rust
 pub fn initialize(ctx: Context<Initialize>) -> Result<()>
@@ -236,7 +237,32 @@ pub fn update_root(ctx: Context<UpdateRoot>, new_root: [u8; 32]) -> Result<()>
 
 ---
 
-### 3. `set_paused`
+### 3. `publish_root`
+Publishes a new Merkle root **and** the pause flag in one write, so the documented rotation sequence cannot be split across transactions with a half-applied state in between.
+
+```rust
+pub fn publish_root(
+    ctx: Context<UpdateRoot>,
+    new_root: [u8; 32],
+    paused: bool,
+) -> Result<()>
+```
+
+**Parameters:**
+- `new_root`: `[u8; 32]` – The new Keccak-256 root. A root of all zeros is rejected with `InvalidRoot` and the pause flag is **not** applied, so a rejected publish leaves the config exactly as it was.
+- `paused`: `bool` – The pause state to install alongside the root. `true` is the pause-and-publish step; `false` is publish-and-resume.
+
+**Accounts:**
+| Name | Type | Description |
+|------|------|-------------|
+| `config` | `Account<'info, Config>` | Writable `Config` PDA (`[b"config"]`). |
+| `authority` | `Signer<'info>` | Must match `config.authority`. |
+
+**When to use it.** The safe rotation is "clear off-chain → pause → publish → resume". `update_root` + `set_paused` still works, but it is two transactions; `publish_root(root, true)` and `publish_root(root, false)` each apply both effects atomically.
+
+---
+
+### 4. `set_paused`
 Halts or resumes every transfer. Authority-only, and the supported way to take the whitelist out of service: clear the tree off-chain, pause, publish the new root, resume.
 
 ```rust
@@ -254,25 +280,38 @@ pub fn set_paused(ctx: Context<SetPaused>, paused: bool) -> Result<()>
 
 ---
 
-### 4. `set_authority`
-Rotates the whitelist authority, for when the institutional multisig (or its vault) changes. Authority-only, and the new key cannot be the default pubkey.
+### 5. Authority handshake (`propose` / `accept` / `cancel`)
+Rotates the whitelist authority in **two steps**, for when the institutional multisig (or its vault) changes. The old single-step `set_authority` is gone: a wrong-but-valid successor address is now recoverable until the successor accepts.
 
 ```rust
-pub fn set_authority(ctx: Context<SetAuthority>, new_authority: Pubkey) -> Result<()>
+pub fn propose_authority(
+    ctx: Context<ProposeAuthority>,
+    new_authority: Pubkey,
+    delay_slots: u64,
+) -> Result<()>
+
+pub fn accept_authority(ctx: Context<AcceptAuthority>) -> Result<()>
+
+pub fn cancel_authority_proposal(ctx: Context<CancelAuthorityProposal>) -> Result<()>
 ```
 
 **Parameters:**
-- `new_authority`: `Pubkey` – The key that will be able to call `update_root`, `set_paused` and `set_authority`. Taken as a plain key rather than a signer so that it can be a multisig vault PDA, which cannot sign a transaction directly - verify the address off-chain before sending, since a typo hands the whitelist to a key nobody controls (the default pubkey is rejected for this reason).
+- `new_authority`: `Pubkey` – The successor. Taken as a plain key so it can be a multisig vault PDA, which cannot sign a transaction directly; it signs only `accept_authority`.
+- `delay_slots`: `u64` – The timelock before acceptance, bounded by `program_governance::MAX_DELAY_SLOTS` (2 160 000 slots). `0` is a handshake without a delay.
 
 **Accounts:**
-| Name | Type | Description |
-|------|------|-------------|
-| `config` | `Account<'info, Config>` | Writable `Config` PDA (`[b"config"]`). |
-| `authority` | `Signer<'info>` | Must match `config.authority`. |
+
+`propose_authority`: `config` (read-only, `[b"config"]`), `authority` (writable signer, must match `config.authority`, pays rent), `pending_authority` (`init` at `[b"pending-authority"]`), `system_program`.
+
+`accept_authority`: writable `config`, writable `pending_authority` (closed to the successor), and the `authority` signer — which must be the pending successor and accepts at or after `effective_slot`.
+
+`cancel_authority_proposal`: read-only `config`, writable `authority` signer (must match `config.authority`, receives the closed account's rent), writable `pending_authority`.
+
+**Semantics.** Only one proposal can exist at a time: a second `propose_authority` fails while the PDA exists, so the current authority must cancel first (an overwrite would silently reset an agreed delay). The default pubkey is refused. The handshake is the only rotation path — there is no single-step escape hatch.
 
 ---
 
-### 5. `initialize_extra_account_meta_list`
+### 6. `initialize_extra_account_meta_list`
 Creates and initializes the `ExtraAccountMetaList` PDA for a specific Token-2022 mint. This is what tells Token-2022 which accounts `execute` needs on every transfer: the sender's and the recipient's `WhitelistEntry` PDAs — derived from the two token accounts' `owner` fields (`Seed::AccountData`) — and the `Config` PDA for the pause flag and the root.
 
 The mint must already carry a `TransferHook` extension pointing at **this** program; otherwise the instruction fails with `MintNotConfigured`. That turns a wrong program id - or a list created before the mint was configured - into an error at setup time instead of a failed transfer later.
@@ -293,7 +332,7 @@ pub fn initialize_extra_account_meta_list(
 
 ---
 
-### 6. `set_whitelist_entry`
+### 7. `set_whitelist_entry`
 Creates or refreshes an institution's `WhitelistEntry` at `[b"whitelist", owner]`, which is where the hook reads that institution's Merkle path. Authority-only, and the supplied path is folded against the **live** root before it is stored (`ProofNotInWhitelist`), so a mistyped or already-rotated proof can never become an entry.
 
 The institution does not sign: the authority vouches for it, which is what lets an institution be onboarded from a cold vault or a custodian's account.
@@ -320,7 +359,7 @@ pub fn set_whitelist_entry(ctx: Context<SetWhitelistEntry>, proof: Vec<[u8; 32]>
 
 ---
 
-### 7. `close_whitelist_entry`
+### 8. `close_whitelist_entry`
 Delists an institution and refunds the entry's rent to the authority. The entry is the only on-chain trace of the membership, so this is the instruction that removes a `Pending`/existing entry without waiting for a root rotation.
 
 ```rust
@@ -337,7 +376,7 @@ pub fn close_whitelist_entry(ctx: Context<CloseWhitelistEntry>) -> Result<()>
 
 ---
 
-### 8. `set_whitelist_entries_batch`
+### 9. `set_whitelist_entries_batch`
 
 Creates or refreshes up to **8** entries in one authority-signed transaction.
 Every proof is folded against the live root **before any entry is written**, so a
@@ -366,7 +405,7 @@ Each entry emits `WhitelistEntrySet { owner, proof_len }`.
 
 ---
 
-### 9. `close_whitelist_entries_batch`
+### 10. `close_whitelist_entries_batch`
 
 Closes up to **8** entries in one authority-signed transaction and refunds all
 their rent to the authority.
@@ -385,7 +424,7 @@ entry emits `WhitelistEntryClosed { owner }`.
 
 ---
 
-### 10. `execute`
+### 11. `execute`
 
 The core validation hook. Automatically called by Token-2022 upon every `transfer_checked` instruction.
 
@@ -793,8 +832,11 @@ that has since been overwritten.
 | :--- | :--- | :--- |
 | `WhitelistInitialized` | `initialize` | `authority` |
 | `RootUpdated` | `update_root` | `root`, `authority` |
+| `RootPublished` | `publish_root` | `root`, `paused`, `authority` |
 | `PausedSet` | `set_paused` | `paused`, `authority` |
-| `AuthorityUpdated` | `set_authority` | `previous`, `current` |
+| `AuthorityProposed` | `propose_authority` | `current`, `pending`, `effective_slot` |
+| `AuthorityProposalCancelled` | `cancel_authority_proposal` | `pending` |
+| `AuthorityUpdated` | `accept_authority` | `previous`, `current` |
 | `ExtraAccountMetaListInitialized` | `initialize_extra_account_meta_list` | `mint` |
 | `WhitelistEntrySet` | `set_whitelist_entry`, `set_whitelist_entries_batch` | `owner`, `proof_len` |
 | `WhitelistEntryClosed` | `close_whitelist_entry`, `close_whitelist_entries_batch` | `owner` |

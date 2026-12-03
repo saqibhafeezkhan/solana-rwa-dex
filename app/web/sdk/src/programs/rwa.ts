@@ -11,6 +11,7 @@ import {
   hooksFundHookAuthority,
   rwaCreateMint,
   rwaMintTo,
+  rwaMintToBatch,
   rwaTransfer,
   rwaUpdateTransferFee,
   type RwaMintParamsInput,
@@ -48,6 +49,16 @@ export function createRwaModule(ctx: SdkContext) {
       tx?: TxOptions,
     ) => sendBuilt(ctx, rwaMintTo(args.mint, args.destination, args.authority, args.amount), tx),
 
+    /** Mints to up to 20 destinations in one transaction. */
+    mintToBatch: (
+      args: {
+        mint: PublicKey
+        authority: PublicKey
+        destinations: { account: PublicKey; amount: bigint }[]
+      },
+      tx?: TxOptions,
+    ) => sendBuilt(ctx, rwaMintToBatch(args.mint, args.authority, args.destinations), tx),
+
     /** A hook-checked transfer; both sides' whitelist entries are appended. */
     transfer: (args: RwaTransferArgs, tx?: TxOptions) =>
       sendBuilt(ctx, rwaTransfer(args), tx),
@@ -76,6 +87,7 @@ export function createRwaModule(ctx: SdkContext) {
     build: {
       createMint: rwaCreateMint,
       mintTo: rwaMintTo,
+      mintToBatch: rwaMintToBatch,
       transfer: rwaTransfer,
       updateTransferFee: rwaUpdateTransferFee,
     },

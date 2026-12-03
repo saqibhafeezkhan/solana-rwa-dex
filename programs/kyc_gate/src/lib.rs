@@ -437,39 +437,142 @@ pub mod kyc_gate {
         )
     }
 
-    /// Rotates the KYC authority, so the gate can move onto a new multisig (or a
-    /// new vault) without a redeploy. Only the current authority can call this
-    /// (enforced by `has_one` on the config, before the handler runs).
+    /// Starts a two-step rotation of the KYC authority, so the gate can move
+    /// onto a new multisig (or a new vault) without a redeploy.
     ///
-    /// The new authority is taken as a plain key rather than a signer so that it
-    /// can be a multisig vault PDA, which cannot sign a transaction directly —
-    /// check the address off-chain before sending, since a typo hands the gate to
-    /// a key nobody controls. The default pubkey is refused for exactly that
-    /// reason.
+    /// The current authority signs the proposal; the incoming key is stored at
+    /// `[b"pending-authority"]` with the slot it may accept from. The role does
+    /// not move until that key calls `accept_authority`, so a wrong-but-valid
+    /// address is recoverable with `cancel_authority_proposal`.
+    ///
+    /// The successor is taken as a plain key rather than a signer so a multisig
+    /// vault PDA (which cannot sign a transaction) can be named; it signs only
+    /// the `accept_authority` call, through its own governance flow. The default
+    /// pubkey is refused. `delay_slots` is bounded by
+    /// `program_governance::MAX_DELAY_SLOTS`.
     ///
     /// Nothing else changes: the mint's mint, freeze and permanent-delegate
     /// authorities stay the `KycConfig` PDA, so the incoming authority can only
     /// reach that power through `issue_kyc` / `revoke_kyc`, as the outgoing one
-    /// did. Existing attestations are unaffected, and the institutions holding
-    /// them need not be re-issued.
-    pub fn set_authority(ctx: Context<SetAuthority>, new_authority: Pubkey) -> Result<()> {
-        require_keys_neq!(
-            new_authority,
-            Pubkey::default(),
-            ErrorCode::InvalidAuthority
-        );
+    /// did. Existing attestations are unaffected.
+    pub fn propose_authority(
+        ctx: Context<ProposeAuthority>,
+        new_authority: Pubkey,
+        delay_slots: u64,
+    ) -> Result<()> {
+        let config = &ctx.accounts.kyc_config;
+        let caller = ctx.accounts.authority.key();
+        let now = Clock::get()?.slot;
 
-        let config = &mut ctx.accounts.kyc_config;
-        let previous = config.authority;
-        config.authority = new_authority;
-        emit!(AuthorityUpdated {
-            previous,
-            current: new_authority,
+        let mut pending =
+            stage_authority_proposal(config, &caller, &new_authority, delay_slots, now)?;
+        pending.bump = ctx.bumps.pending_authority;
+        ctx.accounts.pending_authority.set_inner(pending);
+
+        emit!(AuthorityProposed {
+            current: config.authority,
+            pending: new_authority,
+            effective_slot: ctx.accounts.pending_authority.effective_slot,
         });
 
-        msg!("KYC authority updated: {} -> {}", previous, new_authority);
+        msg!(
+            "KYC authority rotation proposed to {} (effective at slot {})",
+            new_authority,
+            ctx.accounts.pending_authority.effective_slot
+        );
         Ok(())
     }
+
+    /// Completes a pending KYC rotation. Only the incoming authority may accept,
+    /// and only at or after the proposal's `effective_slot`.
+    pub fn accept_authority(ctx: Context<AcceptAuthority>) -> Result<()> {
+        let now = Clock::get()?.slot;
+        let signer = ctx.accounts.authority.key();
+        let config = &mut ctx.accounts.kyc_config;
+        let pending = &ctx.accounts.pending_authority;
+        let previous = config.authority;
+
+        apply_authority_proposal(config, pending, &signer, now)?;
+
+        emit!(AuthorityUpdated {
+            previous,
+            current: config.authority,
+        });
+
+        msg!(
+            "KYC authority updated: {} -> {}",
+            previous,
+            config.authority
+        );
+        Ok(())
+    }
+
+    /// Cancels a pending rotation before it is accepted. Only the current
+    /// authority can call this.
+    pub fn cancel_authority_proposal(ctx: Context<CancelAuthorityProposal>) -> Result<()> {
+        let config = &ctx.accounts.kyc_config;
+
+        require_keys_eq!(
+            config.authority,
+            ctx.accounts.authority.key(),
+            ErrorCode::Unauthorized
+        );
+
+        emit!(AuthorityProposalCancelled {
+            pending: ctx.accounts.pending_authority.new_authority,
+        });
+
+        msg!(
+            "KYC authority proposal for {} cancelled",
+            ctx.accounts.pending_authority.new_authority
+        );
+        Ok(())
+    }
+}
+
+/// Validates a `propose_authority` call and returns the pending account to
+/// store. Pure so the rotation policy can be unit-tested without a validator.
+fn stage_authority_proposal(
+    config: &KycConfig,
+    caller: &Pubkey,
+    new_authority: &Pubkey,
+    delay_slots: u64,
+    now_slot: u64,
+) -> Result<PendingAuthority> {
+    require_keys_eq!(config.authority, *caller, ErrorCode::Unauthorized);
+    require_keys_neq!(
+        *new_authority,
+        Pubkey::default(),
+        ErrorCode::InvalidAuthority
+    );
+    require!(
+        delay_slots <= program_governance::MAX_DELAY_SLOTS,
+        ErrorCode::DelayTooLong
+    );
+
+    Ok(PendingAuthority {
+        new_authority: *new_authority,
+        effective_slot: program_governance::effective_slot(now_slot, delay_slots)
+            .ok_or_else(|| error!(ErrorCode::DelayTooLong))?,
+        bump: 0,
+    })
+}
+
+/// Applies an accepted proposal: only the successor, only after the timelock.
+fn apply_authority_proposal(
+    config: &mut KycConfig,
+    pending: &PendingAuthority,
+    signer: &Pubkey,
+    now_slot: u64,
+) -> Result<()> {
+    require_keys_eq!(pending.new_authority, *signer, ErrorCode::Unauthorized);
+    require!(
+        now_slot >= pending.effective_slot,
+        ErrorCode::ProposalNotReady
+    );
+
+    config.authority = pending.new_authority;
+    Ok(())
 }
 
 /// The whole of `verify_kyc`'s policy, as a pure function so it can be tested
@@ -525,6 +628,20 @@ pub struct KycRevoked {
     pub amount: u64,
 }
 
+/// A two-step KYC rotation was started; the role has not moved yet.
+#[event]
+pub struct AuthorityProposed {
+    pub current: Pubkey,
+    pub pending: Pubkey,
+    pub effective_slot: u64,
+}
+
+/// A pending KYC rotation was cancelled by the current authority.
+#[event]
+pub struct AuthorityProposalCancelled {
+    pub pending: Pubkey,
+}
+
 /// The KYC authority rotated. Existing attestations are unaffected.
 #[event]
 pub struct AuthorityUpdated {
@@ -554,6 +671,19 @@ pub struct KycConfig {
 
 impl KycConfig {
     pub const LEN: usize = 8 + 32 + 32 + 1 + 1;
+}
+
+/// The one in-flight authority rotation, at `[b"pending-authority"]`.
+#[account]
+#[derive(Debug)]
+pub struct PendingAuthority {
+    pub new_authority: Pubkey,
+    pub effective_slot: u64,
+    pub bump: u8,
+}
+
+impl PendingAuthority {
+    pub const LEN: usize = 8 + program_governance::PENDING_AUTHORITY_BODY_LEN;
 }
 
 #[derive(Accounts)]
@@ -680,20 +810,70 @@ pub struct RevokeKycBatch<'info> {
     pub token_program: Program<'info, Token2022>,
 }
 
-/// Context for rotating the KYC authority. The config is written, so it is
-/// mutable this one time; the signer is the *current* authority.
 #[derive(Accounts)]
-pub struct SetAuthority<'info> {
+pub struct ProposeAuthority<'info> {
     #[account(
-        mut,
         seeds = [KYC_CONFIG_SEED],
         bump = kyc_config.bump,
         has_one = authority @ ErrorCode::Unauthorized,
     )]
     pub kyc_config: Account<'info, KycConfig>,
 
-    /// The authority recorded in the config; it signs, it does not pay.
+    /// The current authority; it pays the pending PDA's rent.
+    #[account(mut)]
     pub authority: Signer<'info>,
+
+    #[account(
+        init,
+        payer = authority,
+        space = PendingAuthority::LEN,
+        seeds = [program_governance::PENDING_AUTHORITY_SEED],
+        bump
+    )]
+    pub pending_authority: Account<'info, PendingAuthority>,
+
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct AcceptAuthority<'info> {
+    #[account(mut, seeds = [KYC_CONFIG_SEED], bump = kyc_config.bump)]
+    pub kyc_config: Account<'info, KycConfig>,
+
+    /// Closed on acceptance; the successor receives the rent.
+    #[account(
+        mut,
+        close = authority,
+        seeds = [program_governance::PENDING_AUTHORITY_SEED],
+        bump = pending_authority.bump
+    )]
+    pub pending_authority: Account<'info, PendingAuthority>,
+
+    /// Must be the pending successor.
+    #[account(mut)]
+    pub authority: Signer<'info>,
+}
+
+#[derive(Accounts)]
+pub struct CancelAuthorityProposal<'info> {
+    #[account(
+        seeds = [KYC_CONFIG_SEED],
+        bump = kyc_config.bump,
+        has_one = authority @ ErrorCode::Unauthorized,
+    )]
+    pub kyc_config: Account<'info, KycConfig>,
+
+    /// Receives the closed proposal's rent.
+    #[account(mut)]
+    pub authority: Signer<'info>,
+
+    #[account(
+        mut,
+        close = authority,
+        seeds = [program_governance::PENDING_AUTHORITY_SEED],
+        bump = pending_authority.bump
+    )]
+    pub pending_authority: Account<'info, PendingAuthority>,
 }
 
 /// Context for a DEX pool calling `verify_kyc`. Read-only, and the trader is
@@ -734,6 +914,10 @@ pub enum ErrorCode {
     DuplicateInBatch,
     #[msg("The attestation funder must be the KYC mint's Token-2022 program")]
     WrongTokenProgram,
+    #[msg("The authority rotation delay is longer than the program allows")]
+    DelayTooLong,
+    #[msg("The authority proposal's timelock has not elapsed yet")]
+    ProposalNotReady,
 }
 
 /// Parses one remaining account as an attestation account, checking the three

@@ -64,7 +64,9 @@ const IX_INITIALIZE_KYC_MINT: [u8; 8] = [9, 191, 40, 212, 165, 170, 113, 188];
 const IX_ISSUE_KYC: [u8; 8] = [17, 74, 181, 26, 37, 126, 173, 108];
 const IX_REVOKE_KYC: [u8; 8] = [170, 100, 20, 190, 192, 242, 236, 232];
 const IX_VERIFY_KYC: [u8; 8] = [102, 127, 254, 101, 12, 246, 86, 71];
-const IX_SET_AUTHORITY: [u8; 8] = [133, 250, 37, 21, 110, 163, 26, 121];
+const IX_PROPOSE_AUTHORITY: [u8; 8] = [20, 148, 236, 198, 76, 119, 99, 142];
+const IX_ACCEPT_AUTHORITY: [u8; 8] = [107, 86, 198, 91, 33, 12, 107, 160];
+const IX_CANCEL_AUTHORITY_PROPOSAL: [u8; 8] = [234, 52, 221, 94, 179, 175, 219, 114];
 const IX_ISSUE_KYC_BATCH: [u8; 8] = [91, 13, 231, 219, 114, 60, 182, 47];
 const IX_REVOKE_KYC_BATCH: [u8; 8] = [113, 198, 95, 124, 100, 121, 37, 127];
 
@@ -78,6 +80,8 @@ const ERR_EMPTY_BATCH: u32 = 6007;
 const ERR_DUPLICATE_IN_BATCH: u32 = 6009;
 const ERR_INVALID_AUTHORITY: u32 = 6005;
 const ERR_UNAUTHORIZED_INITIALIZER: u32 = 6006;
+const ERR_DELAY_TOO_LONG: u32 = 6011;
+const ERR_PROPOSAL_NOT_READY: u32 = 6012;
 
 /// `KycConfig` layout: discriminator, authority, mint, bump, mint bump.
 const CONFIG_LEN: usize = 74;
@@ -344,6 +348,10 @@ fn kyc_mint_pda() -> Address {
     Address::find_program_address(&[b"kyc-mint"], &PROGRAM_ID).0
 }
 
+fn pending_authority_pda() -> Address {
+    Address::find_program_address(&[b"pending-authority"], &PROGRAM_ID).0
+}
+
 // -----------------------------------------------------------------------
 // Instructions
 // -----------------------------------------------------------------------
@@ -424,19 +432,52 @@ impl Instructions {
         }
     }
 
-    /// Rotates the config's authority. The incoming key is an argument rather
-    /// than an account, so it may be a multisig vault PDA that cannot sign a
-    /// transaction of its own.
-    fn set_authority(authority: Address, new_authority: Address) -> Instruction {
-        let mut data = IX_SET_AUTHORITY.to_vec();
+    /// Starts a rotation. The incoming key is an argument rather than an
+    /// account, so it may be a multisig vault PDA that cannot sign a
+    /// transaction of its own; it signs the `accept_authority` call instead.
+    fn propose_authority(
+        authority: Address,
+        new_authority: Address,
+        delay_slots: u64,
+    ) -> Instruction {
+        let mut data = IX_PROPOSE_AUTHORITY.to_vec();
         data.extend_from_slice(new_authority.as_ref());
+        data.extend_from_slice(&delay_slots.to_le_bytes());
+        Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![
+                AccountMeta::new_readonly(kyc_config_pda(), false),
+                AccountMeta::new(authority, true),
+                AccountMeta::new(pending_authority_pda(), false),
+                AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+            ],
+            data,
+        }
+    }
+
+    /// Completes the pending rotation; the successor signs and receives the
+    /// closed proposal's rent.
+    fn accept_authority(successor: Address) -> Instruction {
         Instruction {
             program_id: PROGRAM_ID,
             accounts: vec![
                 AccountMeta::new(kyc_config_pda(), false),
-                AccountMeta::new_readonly(authority, true),
+                AccountMeta::new(pending_authority_pda(), false),
+                AccountMeta::new(successor, true),
             ],
-            data,
+            data: IX_ACCEPT_AUTHORITY.to_vec(),
+        }
+    }
+
+    fn cancel_authority_proposal(authority: Address) -> Instruction {
+        Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![
+                AccountMeta::new_readonly(kyc_config_pda(), false),
+                AccountMeta::new(authority, true),
+                AccountMeta::new(pending_authority_pda(), false),
+            ],
+            data: IX_CANCEL_AUTHORITY_PROPOSAL.to_vec(),
         }
     }
 
@@ -874,9 +915,10 @@ fn the_authority_can_be_rotated_and_the_old_one_locked_out() {
         &mut fixture.svm,
         &impostor,
         &[&impostor],
-        &[Instructions::set_authority(
+        &[Instructions::propose_authority(
             impostor.pubkey(),
             impostor.pubkey(),
+            0,
         )],
         ERR_UNAUTHORIZED,
     );
@@ -892,23 +934,76 @@ fn the_authority_can_be_rotated_and_the_old_one_locked_out() {
         &mut fixture.svm,
         &fixture.authority,
         &[&fixture.authority],
-        &[Instructions::set_authority(
+        &[Instructions::propose_authority(
             fixture.authority.pubkey(),
             Address::default(),
+            0,
         )],
         ERR_INVALID_AUTHORITY,
     );
     assert_eq!(config_authority(&fixture.svm), fixture.authority.pubkey());
 
-    // The rotation. The successor does not sign it - the outgoing authority does -
-    // which is what lets the new authority be a vault PDA.
+    // A proposed delay is enforced, and a proposal can be cancelled before it
+    // lands - which is what makes a mistyped address recoverable.
     send(
         &mut fixture.svm,
         &fixture.authority,
-        &[Instructions::set_authority(
+        &[Instructions::propose_authority(
             fixture.authority.pubkey(),
             successor.pubkey(),
+            100,
         )],
+    );
+    assert_eq!(
+        config_authority(&fixture.svm),
+        fixture.authority.pubkey(),
+        "proposing does not move the role"
+    );
+    send_kyc_error(
+        &mut fixture.svm,
+        &successor,
+        &[&successor],
+        &[Instructions::accept_authority(successor.pubkey())],
+        ERR_PROPOSAL_NOT_READY,
+    );
+    send(
+        &mut fixture.svm,
+        &fixture.authority,
+        &[Instructions::cancel_authority_proposal(fixture.authority.pubkey())],
+    );
+    assert_eq!(config_authority(&fixture.svm), fixture.authority.pubkey());
+
+    // The delay is bounded.
+    send_kyc_error(
+        &mut fixture.svm,
+        &fixture.authority,
+        &[&fixture.authority],
+        &[Instructions::propose_authority(
+            fixture.authority.pubkey(),
+            successor.pubkey(),
+            2_160_001,
+        )],
+        ERR_DELAY_TOO_LONG,
+    );
+
+    // The rotation. The successor does not sign the proposal - the outgoing
+    // authority does - which is what lets the new authority be a vault PDA; it
+    // signs the acceptance instead.
+    send(
+        &mut fixture.svm,
+        &fixture.authority,
+        &[Instructions::propose_authority(
+            fixture.authority.pubkey(),
+            successor.pubkey(),
+            0,
+        )],
+    );
+    assert_eq!(config_authority(&fixture.svm), fixture.authority.pubkey());
+    send_with(
+        &mut fixture.svm,
+        &fixture.authority,
+        &[&fixture.authority, &successor],
+        &[Instructions::accept_authority(successor.pubkey())],
     );
     assert_eq!(config_authority(&fixture.svm), successor.pubkey());
 
@@ -972,10 +1067,17 @@ fn the_authority_can_be_rotated_and_the_old_one_locked_out() {
     send(
         &mut fixture.svm,
         &successor,
-        &[Instructions::set_authority(
+        &[Instructions::propose_authority(
             successor.pubkey(),
             fixture.authority.pubkey(),
+            0,
         )],
+    );
+    send_with(
+        &mut fixture.svm,
+        &successor,
+        &[&successor, &fixture.authority],
+        &[Instructions::accept_authority(fixture.authority.pubkey())],
     );
     assert_eq!(config_authority(&fixture.svm), fixture.authority.pubkey());
 }

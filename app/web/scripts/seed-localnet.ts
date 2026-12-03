@@ -135,7 +135,8 @@ import {
   kycInitializeMint,
   kycIssue,
   kycRevoke,
-  kycSetAuthority,
+  kycAcceptAuthority,
+  kycProposeAuthority,
   kycVerify,
   oracleUnpausePool,
   rwaCreateMint,
@@ -150,7 +151,8 @@ import {
   settlementSetTransferAgent,
   transferHookInitExtraAccountMetaList,
   transferHookInitialize,
-  transferHookSetAuthority,
+  transferHookAcceptAuthority,
+  transferHookProposeAuthority,
   transferHookSetPaused,
   transferHookSetWhitelistEntry,
   transferHookUpdateRoot,
@@ -2009,18 +2011,22 @@ async function exerciseAll(context: Context, pools: PoolAddresses) {
     return `accepted → refused (${rejection}) → accepted`
   })
 
-  await attempt('KYC set_authority rotate → restore', async () => {
+  await attempt('KYC propose → accept authority → restore', async () => {
     const temp = Keypair.generate()
-    await send('  KYC set_authority (temp)', [await kycSetAuthority(authority.publicKey, temp.publicKey)])
+    await send('  KYC propose_authority (temp)', [
+      await kycProposeAuthority(authority.publicKey, temp.publicKey, 0n),
+    ])
+    await send('  KYC accept_authority (temp)', [await kycAcceptAuthority(temp.publicKey)], [temp])
     await send(
-      '  KYC set_authority (restore)',
-      [await kycSetAuthority(temp.publicKey, authority.publicKey)],
+      '  KYC propose_authority (restore)',
+      [await kycProposeAuthority(temp.publicKey, authority.publicKey, 0n)],
       [temp],
     )
+    await send('  KYC accept_authority (restore)', [await kycAcceptAuthority(authority.publicKey)])
     if (!decodeKycConfig(await readRow(kycConfig())).authority.equals(authority.publicKey)) {
       throw new Error('KYC authority was not restored')
     }
-    return 'rotated and restored'
+    return 'proposed, accepted, and restored'
   })
 
   await attempt('transfer_hook set_paused true → false', async () => {
@@ -2029,17 +2035,25 @@ async function exerciseAll(context: Context, pools: PoolAddresses) {
     return 'paused true → false'
   })
 
-  await attempt('transfer_hook set_authority rotate → restore', async () => {
+  await attempt('transfer_hook propose → accept authority → restore', async () => {
     const temp = Keypair.generate()
-    await send('  transfer_hook set_authority (temp)', [
-      await transferHookSetAuthority(authority.publicKey, temp.publicKey),
+    await send('  transfer_hook propose_authority (temp)', [
+      await transferHookProposeAuthority(authority.publicKey, temp.publicKey, 0n),
     ])
     await send(
-      '  transfer_hook set_authority (restore)',
-      [await transferHookSetAuthority(temp.publicKey, authority.publicKey)],
+      '  transfer_hook accept_authority (temp)',
+      [await transferHookAcceptAuthority(temp.publicKey)],
       [temp],
     )
-    return 'rotated and restored'
+    await send(
+      '  transfer_hook propose_authority (restore)',
+      [await transferHookProposeAuthority(temp.publicKey, authority.publicKey, 0n)],
+      [temp],
+    )
+    await send('  transfer_hook accept_authority (restore)', [
+      await transferHookAcceptAuthority(authority.publicKey),
+    ])
+    return 'proposed, accepted, and restored'
   })
 
   await attempt('RWA update_transfer_fee (25 bps → 0)', async () => {

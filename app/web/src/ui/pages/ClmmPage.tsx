@@ -19,8 +19,10 @@ import {
   clmmPool,
   clmmPosition,
   kycConfig,
+  kycMint,
   oracleState,
   sqrtPriceX64FromPrice,
+  TOKEN_2022_PROGRAM_ID,
 } from '@rwa-dex/sdk'
 import {
   decodeClmmPosition,
@@ -34,8 +36,12 @@ import {
   clmmInitializePool,
   clmmRemoveLiquidity,
   clmmSetAuthority,
+  clmmCollectProtocolFees,
   clmmSetPaused,
+  clmmSetProtocolFee,
   clmmSwap,
+  clmmSwapExactOut,
+  clmmTransferPosition,
   clmmTripBreaker,
 } from '@rwa-dex/sdk'
 import { hookAuthority, settlementEscrowAuthority } from '@rwa-dex/sdk'
@@ -46,6 +52,7 @@ import { useSampleMints } from '../useSampleMints'
 import { useTokenProgram } from '../useTokenProgram'
 import { Sparkline } from '../charts'
 import { OracleRiskPanel, PausedBanner } from '../OracleRiskPanel'
+import { ProtocolFeePanel, TransferPositionPanel } from '../AmmAdminPanels'
 import { sqrtPriceToPrice } from '../pricing'
 
 export function ClmmPage() {
@@ -107,6 +114,8 @@ export function ClmmPage() {
   // ---- swap ----------------------------------------------------------
   const [amountIn, setAmountIn] = useState('1000000')
   const [minOut, setMinOut] = useState('0')
+  const [exactOut, setExactOut] = useState(false)
+  const [maxIn, setMaxIn] = useState('2000000')
   const [isAToB, setIsAToB] = useState(true)
   const [tradeId, setTradeId] = useState('0')
   const [walkTicks, setWalkTicks] = useState('')
@@ -322,27 +331,41 @@ export function ClmmPage() {
             <Panel title="Swap" subtitle="Ticks the trade may cross go in the walk box, in walk order (descending selling A→B, ascending selling B→A).">
               <div className="form">
                 <FormRow>
+                  <Field label="Mode">
+                    <select className="text-input" value={exactOut ? 'out' : 'in'} onChange={(e) => setExactOut(e.target.value === 'out')}>
+                      <option value="in">Exact input</option>
+                      <option value="out">Exact output</option>
+                    </select>
+                  </Field>
                   <Field
-                    label="Amount in (raw)"
+                    label={exactOut ? 'Amount out (raw)' : 'Amount in (raw)'}
                     hint={
-                      inputFee
-                        ? `This mint charges a ${percent(inputFee.basisPoints)} transfer fee; the pool adds it on top` +
-                          (maxDebit === null ? '' : `, so up to ${maxDebit.toString()} raw is debited`)
-                        : 'The input the pool prices — no transfer fee on this mint'
+                      exactOut
+                        ? 'The exact output the vault must deliver; fees are grossed up on the input'
+                        : inputFee
+                          ? `This mint charges a ${percent(inputFee.basisPoints)} transfer fee; the pool adds it on top` +
+                            (maxDebit === null ? '' : `, so up to ${maxDebit.toString()} raw is debited`)
+                          : 'The input the pool prices — no transfer fee on this mint'
                     }
                   >
                     <NumberInput value={amountIn} onChange={(e) => setAmountIn(e.target.value)} />
                   </Field>
-                  <Field
-                    label="Min amount out"
-                    hint={
-                      outputFee
-                        ? `Checked against what leaves the vault; the mint's ${percent(outputFee.basisPoints)} fee comes out of what you receive`
-                        : undefined
-                    }
-                  >
-                    <NumberInput value={minOut} onChange={(e) => setMinOut(e.target.value)} />
-                  </Field>
+                  {exactOut ? (
+                    <Field label="Max amount in" hint="Reverts if the required input exceeds this">
+                      <NumberInput value={maxIn} onChange={(e) => setMaxIn(e.target.value)} />
+                    </Field>
+                  ) : (
+                    <Field
+                      label="Min amount out"
+                      hint={
+                        outputFee
+                          ? `Checked against what leaves the vault; the mint's ${percent(outputFee.basisPoints)} fee comes out of what you receive`
+                          : undefined
+                      }
+                    >
+                      <NumberInput value={minOut} onChange={(e) => setMinOut(e.target.value)} />
+                    </Field>
+                  )}
                   <Field label="Direction">
                     <select className="text-input" value={isAToB ? 'a2b' : 'b2a'} onChange={(e) => setIsAToB(e.target.value === 'a2b')}>
                       <option value="a2b">Sell A → Buy B</option>
@@ -357,24 +380,33 @@ export function ClmmPage() {
                   <TextInput value={walkTicks} onChange={(e) => setWalkTicks(e.target.value)} placeholder="1280, 2560" />
                 </Field>
                 <ActionButton
-                  label="Send swap"
-                  onClick={() =>
-                    void send('CLMM swap', [
-                      clmmSwap({
-                        user: publicKey!,
-                        mintA: pool.state!.mintA,
-                        mintB: pool.state!.mintB,
-                        amountIn: BigInt(amountIn || '0'),
-                        minAmountOut: BigInt(minOut || '0'),
-                        isAToB,
-                        tradeId: BigInt(tradeId || '0'),
-                        ticks: parsedWalkTicks,
-                        wiring,
-                        tokenProgramId,
-                        hookAccounts: hookAccounts.state ?? undefined,
-                      }),
+                  label={exactOut ? 'Buy exact amount' : 'Send swap'}
+                  onClick={() => {
+                    const common = {
+                      user: publicKey!,
+                      mintA: pool.state!.mintA,
+                      mintB: pool.state!.mintB,
+                      isAToB,
+                      tradeId: BigInt(tradeId || '0'),
+                      ticks: parsedWalkTicks,
+                      wiring,
+                      tokenProgramId,
+                      hookAccounts: hookAccounts.state ?? undefined,
+                    }
+                    void send(exactOut ? 'CLMM exact-out swap' : 'CLMM swap', [
+                      exactOut
+                        ? clmmSwapExactOut({
+                            ...common,
+                            amountOut: BigInt(amountIn || '0'),
+                            maxAmountIn: BigInt(maxIn || '0'),
+                          })
+                        : clmmSwap({
+                            ...common,
+                            amountIn: BigInt(amountIn || '0'),
+                            minAmountOut: BigInt(minOut || '0'),
+                          }),
                     ])
-                  }
+                  }}
                   disabled={!publicKey || !amountIn}
                 />
               </div>
@@ -569,6 +601,56 @@ export function ClmmPage() {
               ) : null}
             </div>
           </Panel>
+
+          <ProtocolFeePanel
+            key={pool.state.address.toBase58()}
+            feeLabel="Fee (pips)"
+            feeValue={pool.state.protocolFeePips}
+            recipient={pool.state.protocolFeeRecipient}
+            owedA={pool.state.protocolFeesOwedA}
+            owedB={pool.state.protocolFeesOwedB}
+            disabled={!publicKey}
+            onSetFee={(fee, to) =>
+              void send('CLMM set protocol fee', [
+                clmmSetProtocolFee(publicKey!, pool.state!.mintA, pool.state!.mintB, fee, to),
+              ])
+            }
+            onCollect={() =>
+              void send('CLMM collect protocol fees', [
+                clmmCollectProtocolFees(
+                  pool.state!.mintA,
+                  pool.state!.mintB,
+                  pool.state!.protocolFeeRecipient,
+                  tokenProgramId,
+                ),
+              ])
+            }
+          />
+
+          <TransferPositionPanel
+            title="Transfer position"
+            description="Moves this wallet's liquidity and banked fees at the selected range to another owner, merging into their position if one exists."
+            key={`clmm:${pool.state.address.toBase58()}:${lowerTick}:${upperTick}`}
+            storageKey={`clmm:${pool.state.address.toBase58()}:${lowerTick}:${upperTick}`}
+            disabled={!publicKey || !myPosition.state}
+            buildTransfer={(recipient) => {
+              const wired = wiring.kycConfig
+                ? {
+                    config: kycConfig(),
+                    recipientAttestation: ata(recipient, kycMint(), TOKEN_2022_PROGRAM_ID),
+                  }
+                : undefined
+              return clmmTransferPosition({
+                from: publicKey!,
+                to: recipient,
+                mintA: pool.state!.mintA,
+                mintB: pool.state!.mintB,
+                lowerTick: Number(lowerTick),
+                upperTick: Number(upperTick),
+                kyc: wired,
+              })
+            }}
+          />
         </>
       ) : null}
 

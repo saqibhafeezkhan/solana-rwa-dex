@@ -5,12 +5,14 @@
  */
 import type { PublicKey } from '@solana/web3.js'
 import {
+  kycAcceptAuthority,
+  kycCancelAuthorityProposal,
   kycInitializeMint,
   kycIssue,
   kycIssueBatch,
+  kycProposeAuthority,
   kycRevoke,
   kycRevokeBatch,
-  kycSetAuthority,
   kycVerify,
 } from '../core/instructions-rails'
 import { TOKEN_2022_PROGRAM_ID, ata, kycConfig, kycMint } from '../core/pdas'
@@ -53,8 +55,21 @@ export function createKycModule(ctx: SdkContext) {
     /** The gate's own check — succeeds only if the attestation is valid today. */
     verify: (user: PublicKey, tx?: TxOptions) => sendBuilt(ctx, kycVerify(user), tx),
 
-    setAuthority: (currentAuthority: PublicKey, newAuthority: PublicKey, tx?: TxOptions) =>
-      sendBuilt(ctx, kycSetAuthority(currentAuthority, newAuthority), tx),
+    /** Starts a two-step rotation of the issuing authority. */
+    proposeAuthority: (
+      currentAuthority: PublicKey,
+      newAuthority: PublicKey,
+      delaySlots: bigint,
+      tx?: TxOptions,
+    ) => sendBuilt(ctx, kycProposeAuthority(currentAuthority, newAuthority, delaySlots), tx),
+
+    /** Completes the pending rotation; the successor signs. */
+    acceptAuthority: (successor: PublicKey, tx?: TxOptions) =>
+      sendBuilt(ctx, kycAcceptAuthority(successor), tx),
+
+    /** Undoes a pending rotation before it is accepted. */
+    cancelAuthorityProposal: (currentAuthority: PublicKey, tx?: TxOptions) =>
+      sendBuilt(ctx, kycCancelAuthorityProposal(currentAuthority), tx),
 
     build: {
       initializeMint: kycInitializeMint,
@@ -63,7 +78,9 @@ export function createKycModule(ctx: SdkContext) {
       issueBatch: kycIssueBatch,
       revokeBatch: kycRevokeBatch,
       verify: kycVerify,
-      setAuthority: kycSetAuthority,
+      proposeAuthority: kycProposeAuthority,
+      acceptAuthority: kycAcceptAuthority,
+      cancelAuthorityProposal: kycCancelAuthorityProposal,
     },
 
     // ---------------------------------------------------------------- reads

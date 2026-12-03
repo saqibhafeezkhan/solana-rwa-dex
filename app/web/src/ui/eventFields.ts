@@ -223,6 +223,26 @@ const SCHEMAS: Record<string, FieldSpec[]> = {
   ],
   'twamm:PausedSet': poolPaused,
   'twamm:AuthorityUpdated': poolAuthority,
+  // ------------------------------------------------- P11 / P9 (all AMMs)
+  'clmm:ProtocolFeeUpdated': [pk('pool'), f('protocol_fee_pips', 'u32'), pk('recipient')],
+  'dlmm:ProtocolFeeUpdated': [pk('pool'), f('protocol_fee_bps', 'u16'), pk('recipient')],
+  'maverick:ProtocolFeeUpdated': [pk('pool'), f('protocol_fee_bps', 'u16'), pk('recipient')],
+  'twamm:ProtocolFeeUpdated': [pk('pool'), f('protocol_fee_bps', 'u16'), pk('recipient')],
+  'clmm:ProtocolFeesCollected': [pk('pool'), pk('recipient'), f('amount_a'), f('amount_b')],
+  'dlmm:ProtocolFeesCollected': [pk('pool'), pk('recipient'), f('amount_a'), f('amount_b')],
+  'maverick:ProtocolFeesCollected': [pk('pool'), pk('recipient'), f('amount_a'), f('amount_b')],
+  'twamm:ProtocolFeesCollected': [pk('pool'), pk('recipient'), f('amount_a'), f('amount_b')],
+  'clmm:PositionTransferred': [
+    pk('pool'),
+    pk('from'),
+    pk('to'),
+    f('lower_tick', 'i32'),
+    f('upper_tick', 'i32'),
+    f('liquidity', 'u128'),
+  ],
+  'dlmm:PositionTransferred': [pk('pool'), pk('from'), pk('to'), f('bin_id', 'i32'), f('liquidity_shares', 'u128')],
+  'maverick:PositionTransferred': [pk('pool'), pk('from'), pk('to'), f('bin_id', 'i32'), f('liquidity_shares', 'u128')],
+  'twamm:PositionTransferred': [pk('pool'), pk('from'), pk('to'), f('shares', 'u128')],
 
   // ---------------------------------------------------------- order_book
   'order_book:BookInitialized': [
@@ -268,6 +288,8 @@ const SCHEMAS: Record<string, FieldSpec[]> = {
   'settlement:TransferAgentUpdated': [f('transfer_agent', 'bytes64')],
   'settlement:ExpiryWindowUpdated': [f('window_slots')],
   'settlement:AgentPolicyUpdated': [f('per_mint_required', 'bool')],
+  'settlement:AuthorityProposed': [pk('current'), pk('pending'), f('effective_slot')],
+  'settlement:AuthorityProposalCancelled': [pk('pending')],
   'settlement:AuthorityUpdated': previousCurrent,
   'settlement:SettlementInitiated': [
     f('trade_id'),
@@ -302,13 +324,18 @@ const SCHEMAS: Record<string, FieldSpec[]> = {
   'kyc_gate:KycGateInitialized': [pk('kyc_mint'), pk('authority')],
   'kyc_gate:KycIssued': [pk('kyc_mint'), pk('institution'), pk('token_account'), f('amount')],
   'kyc_gate:KycRevoked': [pk('kyc_mint'), pk('institution'), pk('token_account'), f('amount')],
+  'kyc_gate:AuthorityProposed': [pk('current'), pk('pending'), f('effective_slot')],
+  'kyc_gate:AuthorityProposalCancelled': [pk('pending')],
   'kyc_gate:AuthorityUpdated': previousCurrent,
 
   // ------------------------------------------------------- transfer_hook
   'transfer_hook:WhitelistInitialized': [pk('authority')],
   'transfer_hook:RootUpdated': [f('root', 'bytes32'), pk('authority')],
   'transfer_hook:PausedSet': [f('paused', 'bool'), pk('authority')],
+  'transfer_hook:AuthorityProposed': [pk('current'), pk('pending'), f('effective_slot')],
+  'transfer_hook:AuthorityProposalCancelled': [pk('pending')],
   'transfer_hook:AuthorityUpdated': previousCurrent,
+  'transfer_hook:RootPublished': [f('root', 'bytes32'), f('paused', 'bool'), pk('authority')],
   'transfer_hook:ExtraAccountMetaListInitialized': [pk('mint')],
   'transfer_hook:WhitelistEntrySet': [pk('owner'), f('proof_len', 'u32')],
   'transfer_hook:WhitelistEntryClosed': [pk('owner')],

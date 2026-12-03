@@ -13,6 +13,7 @@ const PROGRAM_ID: Address = address!("5GbeJh4sySASsdH2zRdFX85LuXnu5y3rBkqhVi76Lz
 const TOKEN_2022_ID: Address = address!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
 
 const IX_UPDATE_TRANSFER_FEE: [u8; 8] = [135, 106, 57, 77, 93, 247, 210, 158];
+const IX_MINT_TO_BATCH: [u8; 8] = [8, 105, 63, 42, 4, 157, 119, 89];
 
 const IX_TRANSFER_FEE_EXTENSION: u8 = 26;
 const TRANSFER_FEE_INITIALIZE_CONFIG: u8 = 0;
@@ -81,6 +82,103 @@ fn transfer_fee_config_offset(data: &[u8]) -> usize {
         at = value + len;
     }
     panic!("the fixture mint carries no TransferFeeConfig");
+}
+
+/// A base Token-2022 mint, written directly so the test does not need the
+/// factory's extensions.
+fn create_token_2022_mint(svm: &mut LiteSVM, authority: Address, mint: Address) {
+    let mut data = vec![0u8; 82];
+    data[..4].copy_from_slice(&1u32.to_le_bytes()); // COption::Some(authority)
+    data[4..36].copy_from_slice(authority.as_ref());
+    data[44] = 6; // decimals
+    data[45] = 1; // is_initialized
+    set_raw_account(svm, mint, data, TOKEN_2022_ID);
+}
+
+/// A base Token-2022 token account owned by `owner`.
+fn create_token_2022_account(
+    svm: &mut LiteSVM,
+    account: Address,
+    mint: Address,
+    owner: Address,
+) {
+    let mut data = vec![0u8; 165];
+    data[..32].copy_from_slice(mint.as_ref());
+    data[32..64].copy_from_slice(owner.as_ref());
+    data[108] = 1; // AccountState::Initialized
+    set_raw_account(svm, account, data, TOKEN_2022_ID);
+}
+
+fn mint_to_batch(mint: Address, authority: Address, destinations: &[(Address, u64)]) -> Instruction {
+    let mut data = IX_MINT_TO_BATCH.to_vec();
+    data.extend_from_slice(&(destinations.len() as u32).to_le_bytes());
+    for (_, amount) in destinations {
+        data.extend_from_slice(&amount.to_le_bytes());
+    }
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts: std::iter::once(AccountMeta::new(mint, false))
+            .chain(std::iter::once(AccountMeta::new(authority, true)))
+            .chain(std::iter::once(AccountMeta::new_readonly(TOKEN_2022_ID, false)))
+            .chain(
+                destinations
+                    .iter()
+                    .map(|(account, _)| AccountMeta::new(*account, false)),
+            )
+            .collect(),
+        data,
+    }
+}
+
+fn token_account_amount(svm: &LiteSVM, account: Address) -> u64 {
+    u64_at(&data_of(svm, account), 64)
+}
+
+#[test]
+fn mint_to_batch_credits_every_destination() {
+    let mut svm = LiteSVM::new();
+    load_program(&mut svm, PROGRAM_ID, "rwa_mint");
+    let authority = Keypair::new();
+    svm.airdrop(&authority.pubkey(), LAMPORTS).unwrap();
+
+    let mint = Keypair::new().pubkey();
+    create_token_2022_mint(&mut svm, authority.pubkey(), mint);
+
+    let first_owner = Keypair::new().pubkey();
+    let second_owner = Keypair::new().pubkey();
+    let first = Keypair::new().pubkey();
+    let second = Keypair::new().pubkey();
+    create_token_2022_account(&mut svm, first, mint, first_owner);
+    create_token_2022_account(&mut svm, second, mint, second_owner);
+
+    send(
+        &mut svm,
+        &authority,
+        &[mint_to_batch(
+            mint,
+            authority.pubkey(),
+            &[(first, 100), (second, 250)],
+        )],
+    );
+
+    assert_eq!(token_account_amount(&svm, first), 100);
+    assert_eq!(token_account_amount(&svm, second), 250);
+
+    // The whole batch is refused when an entry is bad: no partial mint.
+    let duplicate = mint_to_batch(mint, authority.pubkey(), &[(first, 1), (first, 2)]);
+    assert_eq!(
+        send_error(&mut svm, &authority, &[duplicate]),
+        6006, // DuplicateInBatch
+    );
+    assert_eq!(token_account_amount(&svm, first), 100);
+
+    // An account list that does not match the amounts is refused too.
+    let mut short = mint_to_batch(mint, authority.pubkey(), &[(first, 1), (second, 2)]);
+    short.accounts.truncate(short.accounts.len() - 1);
+    assert_eq!(
+        send_error(&mut svm, &authority, &[short]),
+        6002, // BatchAccountsMismatch
+    );
 }
 
 #[test]

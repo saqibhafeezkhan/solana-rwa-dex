@@ -40,7 +40,8 @@ the guards that constrain it, and where it is verified.
   - [3.8 DLMM engine — `dlmm`](#38-dlmm-engine--dlmm)
   - [3.9 Maverick DDAMM engine — `maverick`](#39-maverick-ddamm-engine--maverick)
   - [3.10 TWAMM engine — `twamm`](#310-twamm-engine--twamm)
-  - [3.11 Limit order book — `order_book`](#311-limit-order-book--order_book)
+  - [3.11 Protocol fees and transferable positions (all AMMs)](#311-protocol-fees-and-transferable-positions-all-amms)
+  - [3.12 Limit order book — `order_book`](#312-limit-order-book--order_book)
 - [4. Shared library features](#4-shared-library-features)
   - [4.1 `math_core`](#41-math_core)
   - [4.2 `program_governance`](#42-program_governance)
@@ -159,6 +160,7 @@ standard itself rather than by a wrapper contract.
 | :--- | :--- | :--- |
 | `create_rwa_mint` | `(params: RwaMintParams)` | Permissionless factory; creates the account, initializes extensions, base mint and embedded metadata. |
 | `mint_to` | `(amount: u64)` | Mint-authority only. |
+| `mint_to_batch` | `(amounts: Vec<u64>)` | Mint-authority only; up to 20 destinations in `remaining_accounts`, validated as a whole before the first CPI. |
 | `transfer` | `(amount)` | Moves the tokens through `transfer_checked` with the hook's accounts (the hook program id, meta list, both `WhitelistEntry` PDAs, config) in `remaining_accounts`. Nothing is appended to the data: Token-2022 builds the hook's own data and requires an exact length. |
 | `update_transfer_fee` | `(new_fee_basis_points: u16, new_maximum_fee: u64)` | Fee-authority only. |
 
@@ -226,8 +228,11 @@ that this closed).
 | :--- | :--- | :--- |
 | `initialize` | `()` | Creates the `Config` PDA; upgrade-authority gated. |
 | `update_root` | `(new_root: [u8; 32])` | Authority only; zero root rejected. |
+| `publish_root` | `(new_root: [u8; 32], paused: bool)` | Authority only; writes the root and the pause flag atomically. |
 | `set_paused` | `(paused: bool)` | Authority only; halts all transfers. |
-| `set_authority` | `(new_authority: Pubkey)` | Authority only; default pubkey rejected. |
+| `propose_authority` | `(new_authority: Pubkey, delay_slots: u64)` | Authority only; records the successor at `[b"pending-authority"]` with a timelock. |
+| `accept_authority` | `()` | The pending successor signs, at or after `effective_slot`; applies the rotation. |
+| `cancel_authority_proposal` | `()` | Authority only; clears a pending rotation before it is accepted. |
 | `initialize_extra_account_meta_list` | `()` | Registers the two `WhitelistEntry` PDAs (derived from the token accounts' owners) and the `Config` PDA as extra accounts for a mint; requires the mint to point at this hook. |
 | `set_whitelist_entry` | `(proof: Vec<[u8; 32]>)` | Authority only; creates or refreshes one institution's entry (`init_if_needed`). The path must fold to the live root (`ProofNotInWhitelist`), at most 20 nodes (`ProofTooLong`). |
 | `set_whitelist_entries_batch` | `(entries: Vec<{ owner, proof }>)` | Authority only; registers/refreshes up to 8 entries in one call. Every path is checked against the live root before any entry is written. |
@@ -326,7 +331,9 @@ verify with accounts a swap already carries.
 | `issue_kyc_batch` | `()` | Mints up to 20 attestations in one call; already-approved accounts skipped. |
 | `revoke_kyc_batch` | `()` | Burns up to 20 attestations in one call; empty accounts skipped. |
 | `verify_kyc` | `()` | Read-only, permissionless pre-trade check (trader must sign). |
-| `set_authority` | `(new_authority: Pubkey)` | Rotates the role; default pubkey rejected. |
+| `propose_authority` | `(new_authority: Pubkey, delay_slots: u64)` | Authority only; records the successor with a timelock. |
+| `accept_authority` | `()` | The pending successor signs, at or after `effective_slot`; applies the rotation. |
+| `cancel_authority_proposal` | `()` | Authority only; clears a pending rotation before it is accepted. |
 
 **Mechanisms & guards**
 
@@ -440,7 +447,9 @@ signature.
 | `cancel_settlement_batch` | `(trade_ids: Vec<u64>)` | Config authority only; cancels up to 8 pending trades of one mint; non-pending trades skipped. |
 | `refund_expired` | `()` | Permissionless after `expiry_slot`; refunds only to `refund_source`, marks `Expired`. |
 | `close_settlement` | `()` | Config authority; closes a terminal trade's empty escrow + vault, returning rent. |
-| `set_authority` | `(new_authority: Pubkey)` | Config authority only; rotates the role; default pubkey rejected. |
+| `propose_authority` | `(new_authority: Pubkey, delay_slots: u64)` | Config authority only; records the successor with a timelock. |
+| `accept_authority` | `()` | The pending successor signs, at or after `effective_slot`; applies the rotation. |
+| `cancel_authority_proposal` | `()` | Config authority only; clears a pending rotation before it is accepted. |
 | `set_mint_agent` | `(agent_secp256k1_pubkey: [u8; 64])` | Authority only; installs/updates the `[b"agent", mint]` override. |
 | `clear_mint_agent` | `()` | Authority only; closes the override, reverting the mint to the global key. |
 | `set_expiry_window` | `(window_slots: u64)` | Authority only; rotates the T+N → refund deadline horizon, bounded 100 … 2 160 000 slots. |
@@ -625,6 +634,9 @@ pairs (tokenized T-bills, stablecoins), with a **bitmap-verified** tick walk.
 | `remove_liquidity` | Floors checked before any write. |
 | `collect_fees` | Claim-style fee withdrawal. |
 | `swap` | Walks supplied ticks; partial fills allowed. |
+| `swap_exact_out` | Buys an exact output, bounded by `max_amount_in`; reverts if unfilled. |
+| `set_protocol_fee` / `collect_protocol_fees` | Admin fee switch; anyone can crank the accrued cut to the recipient. |
+| `transfer_position` | Moves a position to another wallet (merges at the recipient's PDA); KYC-gated pools verify the recipient. |
 | `trip_breaker` | Permissionless oracle latch via the pool. |
 | `set_paused` / `set_authority` | Admin: pause trading, rotate authority. |
 
@@ -695,6 +707,9 @@ on a funded pool, and each rail against its real program).
 | `initialize_bin_array` | Permissionless array creation within `MAX_BIN_ARRAY_SPAN`. |
 | `add_liquidity` / `remove_liquidity` | Per-bin LP shares; withdrawals keep working while paused. |
 | `swap` | Walks bin arrays; rails run around the bin math. |
+| `swap_exact_out` | Buys an exact output, bounded by `max_amount_in`. |
+| `set_protocol_fee` / `collect_protocol_fees` | Fee switch and claim. |
+| `transfer_position` | Moves a bin position to another wallet (merges at the recipient's PDA); KYC-gated pools verify the recipient. |
 | `trip_breaker`, `set_paused`, `set_authority` | Oracle latch + admin. |
 
 **Mechanisms & guards**
@@ -744,6 +759,9 @@ diluting existing LPs.
 | `remove_liquidity` | Follows the move chain; works while paused. |
 | `move_bins` | Permissionless keeper relocalization. |
 | `swap` | Bin walk; runs the rails. |
+| `swap_exact_out` | Buys an exact output, bounded by `max_amount_in`. |
+| `set_protocol_fee` / `collect_protocol_fees` | Fee switch and claim. |
+| `transfer_position` | Moves a bin position to another wallet (merges at the recipient's PDA); KYC-gated pools verify the recipient. |
 | `set_paused`, `set_authority`, `trip_breaker` | Admin + oracle latch. |
 
 **Mechanisms & guards**
@@ -794,8 +812,11 @@ virtual sub-orders, netting opposing flow before the embedded AMM is touched.
 | `add_liquidity` / `remove_liquidity` | LP shares valued in token A at marginal price. |
 | `create_long_term_order` | Escrows input; `sell_rate = escrow / duration`; KYC-gated. |
 | `execute_virtual_orders` | Permissionless crank; nets, then trades the residual. |
+| `execute_virtual_orders_batch` | `(order_counts: Vec<u16>)`; permissionless crank over up to 8 pools in one transaction. |
 | `withdraw_proceeds` | `(order_id)`; settlement-routed proceeds. |
 | `cancel_order` | `(order_id)`; settles time-to-date then refunds the rest. |
+| `set_protocol_fee` / `collect_protocol_fees` | Fee switch on the embedded AMM's cut; claim to the recipient. |
+| `transfer_position` | Moves LP shares to another wallet (merges at the recipient's PDA); KYC-gated pools verify the recipient. |
 | `set_paused`, `set_authority`, `trip_breaker` | Admin + oracle latch. |
 
 **Mechanisms & guards**
@@ -836,7 +857,41 @@ CLMM/oracle harness where shared.
 
 ---
 
-### 3.11 Limit order book — `order_book`
+### 3.11 Protocol fees and transferable positions (all AMMs)
+
+**Protocol fee switch.** Every AMM carries `protocol_fee_pips` (CLMM,
+ millionths) or `protocol_fee_bps` (DLMM/Maverick/TWAMM, basis points), a
+recipient, and per-token accrued amounts. The switch is **off at pool
+initialization** (0), so deployed behaviour is unchanged until the pool
+authority calls `set_protocol_fee`. On each trade the protocol's share is
+computed from the LP fee **before** it reaches the LPs, accrued in the pool's
+own accumulator, and never enters `fee_growth_global_*` (CLMM) or the bin
+reserve (bin engines, TWAMM). `collect_protocol_fees` pays the accrual from the
+vaults to the recipient's token accounts; it is permissionless because the
+destination is fixed by pool state, and it requires no signature from the
+recipient. The cut rounds down, so a vault can never be short.
+
+**Exact-output swaps.** `swap_exact_out` is the mirror of `swap` on CLMM, DLMM
+and Maverick: the caller names `amount_out` and a `max_amount_in`, the walk stops
+when the output is filled, and the transaction reverts if the required input
+exceeds the cap (`MaxAmountInExceeded`) or the walk runs out
+(`ExactOutIncomplete`). Fees are grossed up on the net input the walk requires,
+so the pool keeps the same LP fee as an exact-input trade of the same size.
+CLMM uses `compute_swap_step(..., exact_in = false)`; the bin engines use
+`fill_bins_exact_out`, which spends `required_in_for_out` per bin.
+
+**Transferable positions.** `transfer_position` closes the sender's position
+PDA and moves its liquidity/shares to the recipient's PDA at the same range or
+bin, creating it on first transfer or merging into an existing one. The sender
+and recipient both sign, and a KYC-gated pool CPIs `verify_kyc` for the
+recipient first, so ownership cannot move to an unverified wallet. Withdrawals
+and fee collection then use the recipient's ordinary position instructions —
+no parallel redemption path exists. This is an **owner transfer, not a
+Token-2022 position token**; tokenized LP receipts remain an open proposal.
+
+---
+
+### 3.12 Limit order book — `order_book`
 
 **Purpose.** A resting maker order that any counterparty can fill, fully or in
 pieces, at a price the maker chose. The four AMMs can only trade against a pool;
@@ -1019,13 +1074,16 @@ Under no circumstance can governance trap LP or user capital.
 | Settlement authority | `settlement` | Cancel, close, and rotate the Transfer Agent keys; rotate itself. |
 | Book authority | `order_book` | Pause the book (never cancellation); rotate itself. |
 
-Every `set_authority` in the protocol rejects `Pubkey::default()`
-(`InvalidAuthority`), which would otherwise brick administration. Rotation is
-single-step by design (no handshake), so the successor may be a multisig vault
-PDA that cannot sign. A wired AMM pool must pass `[oracle_state,
-ORACLE_PROGRAM_ID]` as remaining accounts to `set_authority`; the handler
-refuses the rotation rather than leaving the old key as the oracle's unpause
-owner.
+Every rotation rejects `Pubkey::default()` (`InvalidAuthority`), which would
+otherwise brick administration. `transfer_hook`, `kyc_gate` and `settlement`
+rotate through the **two-step handshake** (`propose_authority` →
+`accept_authority`, with `cancel_authority_proposal` and a bounded timelock), so
+the successor may be a multisig vault PDA that signs only the acceptance and a
+wrong-but-valid address is recoverable until then. The AMMs and `order_book`
+still expose the single-step `set_authority`: their authority is pool- or
+book-local, and a wired AMM pool must pass `[oracle_state, ORACLE_PROGRAM_ID]`
+as remaining accounts so `set_authority` can CPI `oracle::set_owner` rather than
+leaving the old key as the oracle's unpause owner.
 
 ### 5.4 Safety invariants (from `security-review.md`)
 
@@ -1075,16 +1133,16 @@ instruction, after the state transition it describes.
 
 | Program | Events | Emitted from |
 | :--- | :--- | :--- |
-| `rwa_mint` | `MintCreated`, `TokensMinted`, `TokensTransferred`, `TransferFeeUpdated` | `create_rwa_mint`, `mint_to`, `transfer`, `update_transfer_fee` |
-| `transfer_hook` | `WhitelistInitialized`, `RootUpdated`, `PausedSet`, `AuthorityUpdated`, `ExtraAccountMetaListInitialized`, `WhitelistEntrySet`, `WhitelistEntryClosed`, `TransferApproved` | the matching instruction; `TransferApproved` fires on **every** whitelisted transfer |
-| `kyc_gate` | `KycGateInitialized`, `KycIssued`, `KycRevoked`, `AuthorityUpdated` | `initialize_kyc_mint`, `issue_kyc`, `revoke_kyc`, `issue_kyc_batch`, `revoke_kyc_batch`, `set_authority` |
+| `rwa_mint` | `MintCreated`, `TokensMinted`, `TokensTransferred`, `TransferFeeUpdated` | `create_rwa_mint`, `mint_to`, `mint_to_batch`, `transfer`, `update_transfer_fee` |
+| `transfer_hook` | `WhitelistInitialized`, `RootUpdated`, `RootPublished`, `PausedSet`, `AuthorityProposed`, `AuthorityProposalCancelled`, `AuthorityUpdated`, `ExtraAccountMetaListInitialized`, `WhitelistEntrySet`, `WhitelistEntryClosed`, `TransferApproved` | the matching instruction; `TransferApproved` fires on **every** whitelisted transfer |
+| `kyc_gate` | `KycGateInitialized`, `KycIssued`, `KycRevoked`, `AuthorityProposed`, `AuthorityProposalCancelled`, `AuthorityUpdated` | `initialize_kyc_mint`, `issue_kyc`, `revoke_kyc`, `issue_kyc_batch`, `revoke_kyc_batch`, `propose_authority`, `accept_authority`, `cancel_authority_proposal` |
 | `oracle` | `OracleInitialized`, `ObservationRecorded`, `BreakerTripped`, `PoolUnpaused`, `OracleOwnerUpdated` | `initialize`, `record_observation`, `trip_breaker`, `unpause_pool`, `set_owner` |
-| `settlement` | `ConfigInitialized`, `HooksAuthorityUpdated`, `TransferAgentUpdated`, `ExpiryWindowUpdated`, `AgentPolicyUpdated`, `AuthorityUpdated`, `SettlementInitiated`, `TradeSettled`, `SettlementCancelled`, `SettlementExpired`, `SettlementClosed`, `MintAgentSet`, `MintAgentCleared` | the matching instruction |
+| `settlement` | `ConfigInitialized`, `HooksAuthorityUpdated`, `TransferAgentUpdated`, `ExpiryWindowUpdated`, `AgentPolicyUpdated`, `AuthorityProposed`, `AuthorityProposalCancelled`, `AuthorityUpdated`, `SettlementInitiated`, `TradeSettled`, `SettlementCancelled`, `SettlementExpired`, `SettlementClosed`, `MintAgentSet`, `MintAgentCleared` | the matching instruction |
 | `hooks` | `SwapRouted`, `HookAuthorityFunded` | `after_swap`, `fund_hook_authority` |
-| `clmm` | `PoolInitialized`, `LiquidityAdded`, `LiquidityRemoved`, `FeesCollected`, `SwapExecuted`, `PausedSet`, `AuthorityUpdated` | the matching instruction |
-| `dlmm` | `PoolInitialized`, `BinArrayInitialized`, `LiquidityAdded`, `LiquidityRemoved`, `SwapExecuted`, `PausedSet`, `AuthorityUpdated` | the matching instruction |
-| `maverick` | `PoolInitialized`, `BinArrayInitialized`, `LiquidityAdded`, `LiquidityRemoved`, `BinMoved`, `SwapExecuted`, `PausedSet`, `AuthorityUpdated` | the matching instruction |
-| `twamm` | `PoolInitialized`, `LiquidityAdded`, `LiquidityRemoved`, `OrderCreated`, `VirtualOrdersExecuted`, `ProceedsWithdrawn`, `OrderCancelled`, `PausedSet`, `AuthorityUpdated` | the matching instruction |
+| `clmm` | `PoolInitialized`, `LiquidityAdded`, `LiquidityRemoved`, `FeesCollected`, `SwapExecuted`, `ProtocolFeeUpdated`, `ProtocolFeesCollected`, `PositionTransferred`, `PausedSet`, `AuthorityUpdated` | the matching instruction |
+| `dlmm` | `PoolInitialized`, `BinArrayInitialized`, `LiquidityAdded`, `LiquidityRemoved`, `SwapExecuted`, `ProtocolFeeUpdated`, `ProtocolFeesCollected`, `PositionTransferred`, `PausedSet`, `AuthorityUpdated` | the matching instruction |
+| `maverick` | `PoolInitialized`, `BinArrayInitialized`, `LiquidityAdded`, `LiquidityRemoved`, `BinMoved`, `SwapExecuted`, `ProtocolFeeUpdated`, `ProtocolFeesCollected`, `PositionTransferred`, `PausedSet`, `AuthorityUpdated` | the matching instruction |
+| `twamm` | `PoolInitialized`, `LiquidityAdded`, `LiquidityRemoved`, `OrderCreated`, `VirtualOrdersExecuted`, `ProceedsWithdrawn`, `OrderCancelled`, `ProtocolFeeUpdated`, `ProtocolFeesCollected`, `PositionTransferred`, `PausedSet`, `AuthorityUpdated` | the matching instruction |
 | `order_book` | `BookInitialized`, `OrderCreated`, `OrderFilled`, `OrderCancelled`, `OrderExpiredClosed`, `PausedSet`, `AuthorityUpdated` | the matching instruction; `OrderFilled` carries base/quote legs, the remaining amount, and the settlement `trade_id` |
 
 **What the payloads carry.** Identifiers (`pool`, `book`, `order`, `position`,
@@ -1186,9 +1244,9 @@ It encodes Anchor instructions directly (**no generated IDL client**).
 | **Maverick** | Bin kinds, permissionless `move_bins` keeper, swap, remove along the derived move chain, migration mode simulator. |
 | **TWAMM** | LP shares, long-term orders (create / crank / cancel / withdraw), derived order walks, execution analytics, pool-wired escrows. |
 | **Orders** | Resting limit orders: place ask/bid with a scaled price and expiry, list a book's orders, fill partially or fully (with a slippage bound and a caller-chosen settlement `trade_id`), cancel for a refund, pause/resume or rotate the book authority, and permissionlessly close expired orders. |
-| **Settlement** | Clearinghouse config (authority rotation, expiry window, per-mint agent policy), global agent key and per-mint overrides, escrow inspector and cluster-wide escrow list, initiate / settle (secp256k1) / settle batch (up to 8 per-vault signatures) / cancel / `cancel_settlement_batch` (up to 8) / `refund_expired` / `close_settlement`. |
+| **Settlement** | Clearinghouse config (two-step authority rotation, expiry window, per-mint agent policy), global agent key and per-mint overrides, escrow inspector and cluster-wide escrow list, initiate / settle (secp256k1) / settle batch (up to 8 per-vault signatures) / cancel / `cancel_settlement_batch` (up to 8) / `refund_expired` / `close_settlement`. |
 | **RWA** | Create Token-2022 RWA mints, mint inspector, mint, transfer with both whitelist entries registered, fee updates, hook-meta registration. |
-| **KYC & Whitelist** | Soulbound issue / revoke (single or batch, up to 20) / verify / rotate, Merkle root governance, proof builder that fills the entry form with a derived path, hook pause/rotation, hook-authority funding. |
+| **KYC & Whitelist** | Soulbound issue / revoke (single or batch, up to 20) / verify, two-step authority rotation (propose / accept / cancel), atomic root publication, Merkle root governance, proof builder that fills the entry form with a derived path, hook pause/rotation, hook-authority funding. |
 | **Enterprise** | Role-based access, direct vs multisig execution, the persisted proposal queue, counterparty address book and imported whitelist. |
 | **Audit** | The wallet's transaction history read from RPC (slot, status, block hash, CSV export) and the Token-2022 NAV/metadata viewer with ISIN/CUSIP detection. |
 | **Events** | The event log: typed events decoded from each confirmed transaction, attributed to the emitting program and summarised (swap legs, settlement `trade_id`s, fills, KYC, liquidity and admin changes), filterable by program and text, exportable as CSV. Each row expands to every decoded payload field and the raw bytes (`src/ui/eventFields.ts` holds the per-program layouts). |
@@ -1320,7 +1378,9 @@ and L-1…L-8, plus positive findings; findings are fixed or explicitly accepted
 | Tooling | Shared TS package | ⏳ placeholder |
 | Testing | E2E for all 11 programs | ✅ |
 | Observability | Typed Anchor events across all 11 programs | ✅ |
-| Ops | Batches: `cancel_settlement_batch`, `settle_batch`, `issue_kyc_batch` / `revoke_kyc_batch`, whitelist set/close batches | ✅ |
+| Ops | Batches: `cancel_settlement_batch`, `settle_batch`, `issue_kyc_batch` / `revoke_kyc_batch`, whitelist set/close batches, `mint_to_batch`, `execute_virtual_orders_batch` | ✅ |
+| Safety | Two-step authority handshake + timelock (`transfer_hook`, `kyc_gate`, `settlement`) | ✅ |
+| Safety | Atomic root + pause publication (`transfer_hook::publish_root`) | ✅ |
 
 ---
 
@@ -1361,6 +1421,11 @@ a feature:
   afterwards — a live vault keeps the `expiry_slot` it was created with — and it
   is program-wide rather than per trade, because a per-trade window would add an
   argument to every AMM/hooks CPI.
+- **The AMM and order-book authorities still rotate in one step.** The handshake
+  shipped for `transfer_hook`, `kyc_gate` and `settlement`; `clmm`, `dlmm`,
+  `maverick`, `twamm` and `order_book` keep `set_authority` (with the default
+  pubkey rejected). Their authority is pool- or book-local, but the same
+  handshake should be adopted there before a mainnet deployment.
 - **`hooks` uses a single global hook authority**; production would namespace it
   per pool.
 - **No protocol fee / treasury cut** in the AMM engines or the order book.
@@ -1421,10 +1486,10 @@ a feature:
 - Production monitoring, observability, and multi-asset risk limits.
 
 For a concrete, costed set of on-chain additions that address what remains
-(exact-output swaps, transferable LP positions, a protocol fee switch, per-mint
-whitelist config, order-book matching, governance hardening), see
+(per-mint whitelist config, order-book matching, governance hardening), see
 [`proposed-features.md`](proposed-features.md) — it carries only open proposals.
 The additions that have since shipped (deadline + `refund_expired`, per-mint agent
-keys, rent reclamation, the fixed escrow authority, typed events, the order book
-and the `cancel_settlement_batch` / `settle_batch` / `issue_kyc_batch` /
+keys, rent reclamation, the fixed escrow authority, typed events, the order book,
+exact-output swaps, protocol fees, transferable positions, and the
+`cancel_settlement_batch` / `settle_batch` / `issue_kyc_batch` /
 `revoke_kyc_batch` / whitelist set/close batches) are documented above and in the per-program READMEs.

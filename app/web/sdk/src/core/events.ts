@@ -51,7 +51,10 @@ export const EVENT_NAMES = [
   // transfer_hook
   'WhitelistInitialized',
   'RootUpdated',
+  'RootPublished',
   'PausedSet',
+  'AuthorityProposed',
+  'AuthorityProposalCancelled',
   'AuthorityUpdated',
   'ExtraAccountMetaListInitialized',
   'WhitelistEntrySet',
@@ -85,6 +88,9 @@ export const EVENT_NAMES = [
   'HookAuthorityFunded',
   // AMMs
   'PoolInitialized',
+  'ProtocolFeeUpdated',
+  'ProtocolFeesCollected',
+  'PositionTransferred',
   'BinArrayInitialized',
   'LiquidityAdded',
   'LiquidityRemoved',

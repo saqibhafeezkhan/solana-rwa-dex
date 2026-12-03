@@ -9,7 +9,9 @@
 import type { PublicKey } from '@solana/web3.js'
 import type { AccountKey } from '../core/connection'
 import {
+  settlementAcceptAuthority,
   settlementCancel,
+  settlementCancelAuthorityProposal,
   settlementCancelBatch,
   settlementClearMintAgent,
   settlementClose,
@@ -17,11 +19,11 @@ import {
   settlementInitialize,
   settlementRefundExpired,
   settlementSetAgentPolicy,
-  settlementSetAuthority,
   settlementSetExpiryWindow,
   settlementSetHooksAuthority,
   settlementSetMintAgent,
   settlementSetTransferAgent,
+  settlementProposeAuthority,
   settlementSettle,
   settlementSettleBatch,
   type SettlementCancelArgs,
@@ -78,9 +80,26 @@ export function createSettlementModule(ctx: SdkContext) {
     setAgentPolicy: (authority: PublicKey, perMintRequired: boolean, tx?: TxOptions) =>
       sendBuilt(ctx, settlementSetAgentPolicy(authority, perMintRequired), tx),
 
-    /** Rotates the config authority; the default pubkey is refused on-chain. */
-    setAuthority: (authority: PublicKey, newAuthority: PublicKey, tx?: TxOptions) =>
-      sendBuilt(ctx, settlementSetAuthority(authority, newAuthority), tx),
+    /**
+     * Starts a two-step config-authority rotation; the default pubkey is
+     * refused on-chain. The successor must call `acceptAuthority` after
+     * `delaySlots`, and the current authority can `cancelAuthorityProposal`
+     * until then.
+     */
+    proposeAuthority: (
+      authority: PublicKey,
+      newAuthority: PublicKey,
+      delaySlots: bigint,
+      tx?: TxOptions,
+    ) => sendBuilt(ctx, settlementProposeAuthority(authority, newAuthority, delaySlots), tx),
+
+    /** Completes the pending rotation; the successor signs. */
+    acceptAuthority: (successor: PublicKey, tx?: TxOptions) =>
+      sendBuilt(ctx, settlementAcceptAuthority(successor), tx),
+
+    /** Undoes a pending rotation before it is accepted. */
+    cancelAuthorityProposal: (authority: PublicKey, tx?: TxOptions) =>
+      sendBuilt(ctx, settlementCancelAuthorityProposal(authority), tx),
 
     /** The uncompressed 64-byte secp256k1 key (`x || y`). */
     setTransferAgent: (authority: PublicKey, secp256k1Pubkey: Uint8Array, tx?: TxOptions) =>
@@ -153,7 +172,9 @@ export function createSettlementModule(ctx: SdkContext) {
 
     build: {
       initialize: settlementInitialize,
-      setAuthority: settlementSetAuthority,
+      proposeAuthority: settlementProposeAuthority,
+      acceptAuthority: settlementAcceptAuthority,
+      cancelAuthorityProposal: settlementCancelAuthorityProposal,
       setHooksAuthority: settlementSetHooksAuthority,
       setTransferAgent: settlementSetTransferAgent,
       initiate: settlementInitiate,

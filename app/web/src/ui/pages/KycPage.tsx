@@ -25,17 +25,21 @@ import { loadKycConfig, loadTokenAccount } from '@rwa-dex/sdk'
 import {
   ensureAtaInstruction,
   hooksFundHookAuthority,
+  kycAcceptAuthority,
+  kycCancelAuthorityProposal,
   kycInitializeMint,
   kycIssue,
   kycIssueBatch,
+  kycProposeAuthority,
   kycRevoke,
   kycRevokeBatch,
-  kycSetAuthority,
   kycVerify,
   transferHookCloseWhitelistEntriesBatch,
   transferHookCloseWhitelistEntry,
+  transferHookAcceptAuthority,
+  transferHookCancelAuthorityProposal,
   transferHookInitialize,
-  transferHookSetAuthority,
+  transferHookProposeAuthority,
   transferHookSetPaused,
   transferHookSetWhitelistEntriesBatch,
   transferHookSetWhitelistEntry,
@@ -339,14 +343,33 @@ export function KycPage() {
                 />
               </FormRow>
               <FormRow>
-                <Field label="New authority" hint="Verify the address off-chain first — the incoming key need not consent.">
+                <Field
+                  label="New authority"
+                  hint="Proposing records the successor and a delay; the role moves only when that key accepts."
+                >
                   <TextInput value={newAuthority} onChange={(e) => setNewAuthority(e.target.value)} />
                 </Field>
                 <ActionButton
-                  label="Rotate KYC authority"
+                  label="Propose KYC rotation"
                   variant="secondary"
-                  onClick={() => void send('KYC set authority', [kycSetAuthority(publicKey!, new PublicKey(newAuthority))])}
+                  onClick={() =>
+                    void send('KYC propose authority', [
+                      kycProposeAuthority(publicKey!, new PublicKey(newAuthority), 0n),
+                    ])
+                  }
                   disabled={!publicKey || !newAuthority}
+                />
+                <ActionButton
+                  label="Accept pending rotation"
+                  variant="secondary"
+                  onClick={() => void send('KYC accept authority', [kycAcceptAuthority(publicKey!)])}
+                  disabled={!publicKey}
+                />
+                <ActionButton
+                  label="Cancel rotation"
+                  variant="danger"
+                  onClick={() => void send('KYC cancel authority proposal', [kycCancelAuthorityProposal(publicKey!)])}
+                  disabled={!publicKey}
                 />
                 <ActionButton
                   label="Initialize KYC mint"
@@ -551,10 +574,26 @@ export function KycPage() {
                 <TextInput value={newAuthority} onChange={(e) => setNewAuthority(e.target.value)} />
               </Field>
               <ActionButton
-                label="Rotate hook authority"
+                label="Propose hook rotation"
                 variant="secondary"
-                onClick={() => void send('Hook set authority', [transferHookSetAuthority(publicKey!, new PublicKey(newAuthority))])}
+                onClick={() =>
+                  void send('Hook propose authority', [
+                    transferHookProposeAuthority(publicKey!, new PublicKey(newAuthority), 0n),
+                  ])
+                }
                 disabled={!publicKey || !newAuthority}
+              />
+              <ActionButton
+                label="Accept pending rotation"
+                variant="secondary"
+                onClick={() => void send('Hook accept authority', [transferHookAcceptAuthority(publicKey!)])}
+                disabled={!publicKey}
+              />
+              <ActionButton
+                label="Cancel rotation"
+                variant="danger"
+                onClick={() => void send('Hook cancel authority proposal', [transferHookCancelAuthorityProposal(publicKey!)])}
+                disabled={!publicKey}
               />
             </FormRow>
           </div>
