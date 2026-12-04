@@ -128,7 +128,7 @@ export function AssetsPage() {
   const hookConfig = useAccountState(
     async () => {
       try {
-        return await loadTransferHookConfig(connection, transferHookConfig())
+        return await loadTransferHookConfig(connection, transferHookConfig(mintKey!))
       } catch {
         return null
       }
@@ -145,8 +145,8 @@ export function AssetsPage() {
     async () => {
       if (!holderKeyText || !destKeyText) return null
       const [source, destination] = await connection.getMultipleAccountsInfo([
-        transferHookWhitelistEntry(new PublicKey(holderKeyText)),
-        transferHookWhitelistEntry(new PublicKey(destKeyText)),
+        transferHookWhitelistEntry(mintKey!, new PublicKey(holderKeyText)),
+        transferHookWhitelistEntry(mintKey!, new PublicKey(destKeyText)),
       ])
       return { source: source !== null, destination: destination !== null }
     },
@@ -227,7 +227,7 @@ export function AssetsPage() {
                 ['Supply', mintState.state.supply.toString()],
                 ['Hook program', TRANSFER_HOOK_PROGRAM_ID.toBase58()],
                 ['Extra account metas', transferHookExtraAccountMetaList(mintKey!).toBase58()],
-                ['Hook config', transferHookConfig().toBase58()],
+                ['Hook config', transferHookConfig(mintKey!).toBase58()],
               ]}
             />
           ) : (
@@ -308,8 +308,8 @@ export function AssetsPage() {
               onClick={() => {
                 if (!publicKey || !derivedProofs || !holderKey || !destKey) return
                 void send('Hook set whitelist entries', [
-                  transferHookSetWhitelistEntry(publicKey, holderKey, derivedProofs.sourceProof.map(hexToBytes)),
-                  transferHookSetWhitelistEntry(publicKey, destKey, derivedProofs.destinationProof.map(hexToBytes)),
+                  transferHookSetWhitelistEntry(publicKey, mintKey!, holderKey, derivedProofs.sourceProof.map(hexToBytes)),
+                  transferHookSetWhitelistEntry(publicKey, mintKey!, destKey, derivedProofs.destinationProof.map(hexToBytes)),
                 ]).then(() => whitelistEntries.refresh())
               }}
               disabled={!publicKey || !derivedProofs || !rootMatches}

@@ -11,7 +11,9 @@ import {
   dlmmInitializeBinArray,
   dlmmInitializePool,
   dlmmRemoveLiquidity,
-  dlmmSetAuthority,
+  dlmmAcceptAuthority,
+  dlmmCancelAuthorityProposal,
+  dlmmProposeAuthority,
   dlmmSetPaused,
   dlmmSwap,
   dlmmTripBreaker,
@@ -57,12 +59,19 @@ export function createDlmmModule(ctx: SdkContext) {
     setPaused: (pool: PublicKey, authority: PublicKey, paused: boolean, tx?: TxOptions) =>
       sendBuilt(ctx, dlmmSetPaused(pool, authority, paused), tx),
 
-    setAuthority: (
+    proposeAuthority: (
       pool: PublicKey,
       authority: PublicKey,
       newAuthority: PublicKey,
+      delaySlots: bigint,
       tx?: TxOptions,
-    ) => sendBuilt(ctx, dlmmSetAuthority(pool, authority, newAuthority), tx),
+    ) => sendBuilt(ctx, dlmmProposeAuthority(pool, authority, newAuthority, delaySlots), tx),
+
+    acceptAuthority: (pool: PublicKey, newAuthority: PublicKey, tx?: TxOptions) =>
+      sendBuilt(ctx, dlmmAcceptAuthority(pool, newAuthority), tx),
+
+    cancelAuthorityProposal: (pool: PublicKey, authority: PublicKey, tx?: TxOptions) =>
+      sendBuilt(ctx, dlmmCancelAuthorityProposal(pool, authority), tx),
 
     build: {
       initializePool: dlmmInitializePool,
@@ -72,7 +81,9 @@ export function createDlmmModule(ctx: SdkContext) {
       swap: dlmmSwap,
       tripBreaker: dlmmTripBreaker,
       setPaused: dlmmSetPaused,
-      setAuthority: dlmmSetAuthority,
+      proposeAuthority: dlmmProposeAuthority,
+      acceptAuthority: dlmmAcceptAuthority,
+      cancelAuthorityProposal: dlmmCancelAuthorityProposal,
     },
 
     // ---------------------------------------------------------------- reads

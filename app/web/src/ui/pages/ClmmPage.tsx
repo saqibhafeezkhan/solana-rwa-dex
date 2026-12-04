@@ -35,7 +35,8 @@ import {
   clmmCollectFees,
   clmmInitializePool,
   clmmRemoveLiquidity,
-  clmmSetAuthority,
+  clmmAcceptAuthority,
+  clmmProposeAuthority,
   clmmCollectProtocolFees,
   clmmSetPaused,
   clmmSetProtocolFee,
@@ -580,14 +581,25 @@ export function ClmmPage() {
                   />
                 </Field>
                 <ActionButton
-                  label="Rotate authority"
+                  label="Propose authority rotation"
                   variant="secondary"
                   onClick={() =>
-                    void send('CLMM set authority', [
-                      clmmSetAuthority(pool.state!.address, publicKey!, new PublicKey(newAuthority)),
+                    void send('CLMM propose authority', [
+                      clmmProposeAuthority(pool.state!.address, publicKey!, new PublicKey(newAuthority), 0n),
                     ])
                   }
                   disabled={!publicKey || !newAuthority}
+                />
+                {/* Two-step: the role only moves once the successor signs. */}
+                <ActionButton
+                  label="Accept rotation (successor)"
+                  variant="secondary"
+                  onClick={() =>
+                    void send('CLMM accept authority', [
+                      clmmAcceptAuthority(pool.state!.address, publicKey!),
+                    ])
+                  }
+                  disabled={!publicKey}
                 />
               </FormRow>
               {wiring.oracle ? (

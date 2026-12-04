@@ -497,18 +497,19 @@ describe('new protocol instructions', () => {
     expect(release.keys.length).toBe(3 + 5 * 2)
 
     const owners = [Keypair.generate().publicKey, Keypair.generate().publicKey]
-    const set = await transferHookSetWhitelistEntriesBatch(owners[0], [
+    const set = await transferHookSetWhitelistEntriesBatch(owners[0], mint, [
       { owner: owners[0], proof: [new Uint8Array(32).fill(3)] },
       { owner: owners[1], proof: [] },
     ])
     expect([...set.data.subarray(0, 8)]).toEqual([41, 55, 7, 188, 255, 68, 245, 148])
-    expect(set.keys.length).toBe(3 + 2 * 2)
+    // mint, config, authority, system, then owner + entry per member.
+    expect(set.keys.length).toBe(4 + 2 * 2)
     const setView = new DataView(set.data.buffer, set.data.byteOffset + 8)
     expect(setView.getUint32(0, true)).toBe(2)
 
-    const close = await transferHookCloseWhitelistEntriesBatch(owners[0], owners)
+    const close = await transferHookCloseWhitelistEntriesBatch(owners[0], mint, owners)
     expect([...close.data.subarray(0, 8)]).toEqual([252, 107, 55, 230, 58, 152, 61, 193])
-    expect(close.keys.length).toBe(2 + 2)
+    expect(close.keys.length).toBe(3 + 2)
 
     await expect(
       settlementSettleBatch({
@@ -524,7 +525,7 @@ describe('new protocol instructions', () => {
         ],
       }),
     ).rejects.toThrow('64 bytes')
-    await expect(transferHookSetWhitelistEntriesBatch(owners[0], [])).rejects.toThrow(
+    await expect(transferHookSetWhitelistEntriesBatch(owners[0], mint, [])).rejects.toThrow(
       'at least one entry',
     )
   })

@@ -20,6 +20,7 @@ import {
   kycMint,
   oracleState,
   pendingAuthority,
+  poolPendingAuthority,
   programData,
   settlementConfig,
   settlementEscrowAuthority,
@@ -801,9 +802,13 @@ export function hookTransferAccounts(
   return [
     { pubkey: TRANSFER_HOOK_PROGRAM_ID, isSigner: false, isWritable: false },
     { pubkey: transferHookExtraAccountMetaList(mint), isSigner: false, isWritable: false },
-    { pubkey: transferHookWhitelistEntry(sourceOwner), isSigner: false, isWritable: false },
-    { pubkey: transferHookWhitelistEntry(destinationOwner), isSigner: false, isWritable: false },
-    { pubkey: transferHookConfig(), isSigner: false, isWritable: false },
+    { pubkey: transferHookWhitelistEntry(mint, sourceOwner), isSigner: false, isWritable: false },
+    {
+      pubkey: transferHookWhitelistEntry(mint, destinationOwner),
+      isSigner: false,
+      isWritable: false,
+    },
+    { pubkey: transferHookConfig(mint), isSigner: false, isWritable: false },
   ]
 }
 
@@ -842,11 +847,16 @@ export async function rwaUpdateTransferFee(
 // Transfer hook program (whitelist governance)
 // =======================================================================
 
-/** One-time setup, restricted to the program's upgrade authority. */
-export async function transferHookInitialize(authority: PublicKey) {
+/**
+ * One-time setup of one mint's whitelist, restricted to the program's upgrade
+ * authority. Idempotency is per mint: a second call for the same mint fails on
+ * the PDA, while a second mint gets its own config.
+ */
+export async function transferHookInitialize(authority: PublicKey, mint: PublicKey) {
   const keys: AccountKey[] = [
-    { pubkey: transferHookConfig(), isSigner: false, isWritable: true },
     { pubkey: authority, isSigner: true, isWritable: true },
+    { pubkey: mint, isSigner: false, isWritable: false },
+    { pubkey: transferHookConfig(mint), isSigner: false, isWritable: true },
     { pubkey: programData(TRANSFER_HOOK_PROGRAM_ID), isSigner: false, isWritable: false },
     { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
   ]
@@ -854,10 +864,15 @@ export async function transferHookInitialize(authority: PublicKey) {
 }
 
 /** Publishes a new whitelist Merkle root; all-zeros is refused (use pause). */
-export async function transferHookUpdateRoot(authority: PublicKey, merkleRoot: Uint8Array) {
+export async function transferHookUpdateRoot(
+  authority: PublicKey,
+  mint: PublicKey,
+  merkleRoot: Uint8Array,
+) {
   if (merkleRoot.length !== 32) throw new Error('the merkle root is 32 bytes')
   const keys: AccountKey[] = [
-    { pubkey: transferHookConfig(), isSigner: false, isWritable: true },
+    { pubkey: mint, isSigner: false, isWritable: false },
+    { pubkey: transferHookConfig(mint), isSigner: false, isWritable: true },
     { pubkey: authority, isSigner: true, isWritable: false },
   ]
   return instruction(TRANSFER_HOOK_PROGRAM_ID, 'update_root', keys, (w) => w.raw(merkleRoot))
@@ -873,14 +888,16 @@ export async function transferHookUpdateRoot(authority: PublicKey, merkleRoot: U
  */
 export async function transferHookSetWhitelistEntry(
   authority: PublicKey,
+  mint: PublicKey,
   owner: PublicKey,
   proof: Uint8Array[],
 ) {
   const keys: AccountKey[] = [
-    { pubkey: transferHookConfig(), isSigner: false, isWritable: false },
+    { pubkey: mint, isSigner: false, isWritable: false },
+    { pubkey: transferHookConfig(mint), isSigner: false, isWritable: false },
     { pubkey: authority, isSigner: true, isWritable: true },
     { pubkey: owner, isSigner: false, isWritable: false },
-    { pubkey: transferHookWhitelistEntry(owner), isSigner: false, isWritable: true },
+    { pubkey: transferHookWhitelistEntry(mint, owner), isSigner: false, isWritable: true },
     { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
   ]
   return instruction(TRANSFER_HOOK_PROGRAM_ID, 'set_whitelist_entry', keys, (w) =>
@@ -901,20 +918,26 @@ export interface TransferHookWhitelistEntryInput {
  */
 export async function transferHookSetWhitelistEntriesBatch(
   authority: PublicKey,
+  mint: PublicKey,
   entries: TransferHookWhitelistEntryInput[],
 ) {
   if (entries.length === 0) throw new Error('a whitelist batch needs at least one entry')
   if (entries.length > 8) throw new Error('a whitelist batch carries at most 8 entries')
 
   const keys: AccountKey[] = [
-    { pubkey: transferHookConfig(), isSigner: false, isWritable: false },
+    { pubkey: mint, isSigner: false, isWritable: false },
+    { pubkey: transferHookConfig(mint), isSigner: false, isWritable: false },
     { pubkey: authority, isSigner: true, isWritable: true },
     { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
   ]
   for (const entry of entries) {
     keys.push(
       { pubkey: entry.owner, isSigner: false, isWritable: false },
-      { pubkey: transferHookWhitelistEntry(entry.owner), isSigner: false, isWritable: true },
+      {
+        pubkey: transferHookWhitelistEntry(mint, entry.owner),
+        isSigner: false,
+        isWritable: true,
+      },
     )
   }
 
@@ -930,35 +953,47 @@ export async function transferHookSetWhitelistEntriesBatch(
 /** Closes up to eight entries in one transaction, refunding all their rent. */
 export async function transferHookCloseWhitelistEntriesBatch(
   authority: PublicKey,
+  mint: PublicKey,
   owners: PublicKey[],
 ) {
   if (owners.length === 0) throw new Error('a whitelist batch needs at least one entry')
   if (owners.length > 8) throw new Error('a whitelist batch carries at most 8 entries')
 
   const keys: AccountKey[] = [
-    { pubkey: transferHookConfig(), isSigner: false, isWritable: false },
+    { pubkey: mint, isSigner: false, isWritable: false },
+    { pubkey: transferHookConfig(mint), isSigner: false, isWritable: false },
     { pubkey: authority, isSigner: true, isWritable: true },
   ]
   for (const owner of owners) {
-    keys.push({ pubkey: transferHookWhitelistEntry(owner), isSigner: false, isWritable: true })
+    keys.push({
+      pubkey: transferHookWhitelistEntry(mint, owner),
+      isSigner: false,
+      isWritable: true,
+    })
   }
   return instruction(TRANSFER_HOOK_PROGRAM_ID, 'close_whitelist_entries_batch', keys, () => {})
 }
 
 /** Delists an institution: closes its entry and refunds the rent to the authority. */
-export async function transferHookCloseWhitelistEntry(authority: PublicKey, owner: PublicKey) {
+export async function transferHookCloseWhitelistEntry(
+  authority: PublicKey,
+  mint: PublicKey,
+  owner: PublicKey,
+) {
   const keys: AccountKey[] = [
-    { pubkey: transferHookConfig(), isSigner: false, isWritable: false },
+    { pubkey: mint, isSigner: false, isWritable: false },
+    { pubkey: transferHookConfig(mint), isSigner: false, isWritable: false },
     { pubkey: authority, isSigner: true, isWritable: true },
     { pubkey: owner, isSigner: false, isWritable: false },
-    { pubkey: transferHookWhitelistEntry(owner), isSigner: false, isWritable: true },
+    { pubkey: transferHookWhitelistEntry(mint, owner), isSigner: false, isWritable: true },
   ]
   return instruction(TRANSFER_HOOK_PROGRAM_ID, 'close_whitelist_entry', keys, () => {})
 }
 
-export async function transferHookSetPaused(authority: PublicKey, paused: boolean) {
+export async function transferHookSetPaused(authority: PublicKey, mint: PublicKey, paused: boolean) {
   const keys: AccountKey[] = [
-    { pubkey: transferHookConfig(), isSigner: false, isWritable: true },
+    { pubkey: mint, isSigner: false, isWritable: false },
+    { pubkey: transferHookConfig(mint), isSigner: false, isWritable: true },
     { pubkey: authority, isSigner: true, isWritable: false },
   ]
   return instruction(TRANSFER_HOOK_PROGRAM_ID, 'set_paused', keys, (w) => w.bool(paused))
@@ -971,13 +1006,19 @@ export async function transferHookSetPaused(authority: PublicKey, paused: boolea
  */
 export async function transferHookProposeAuthority(
   authority: PublicKey,
+  mint: PublicKey,
   newAuthority: PublicKey,
   delaySlots: bigint,
 ) {
   const keys: AccountKey[] = [
-    { pubkey: transferHookConfig(), isSigner: false, isWritable: false },
+    { pubkey: mint, isSigner: false, isWritable: false },
+    { pubkey: transferHookConfig(mint), isSigner: false, isWritable: false },
     { pubkey: authority, isSigner: true, isWritable: true },
-    { pubkey: pendingAuthority(TRANSFER_HOOK_PROGRAM_ID), isSigner: false, isWritable: true },
+    {
+      pubkey: poolPendingAuthority(mint, TRANSFER_HOOK_PROGRAM_ID),
+      isSigner: false,
+      isWritable: true,
+    },
     { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
   ]
   return instruction(TRANSFER_HOOK_PROGRAM_ID, 'propose_authority', keys, (w) => {
@@ -987,21 +1028,31 @@ export async function transferHookProposeAuthority(
 }
 
 /** Completes the pending whitelist-authority rotation; the successor signs. */
-export async function transferHookAcceptAuthority(successor: PublicKey) {
+export async function transferHookAcceptAuthority(successor: PublicKey, mint: PublicKey) {
   const keys: AccountKey[] = [
-    { pubkey: transferHookConfig(), isSigner: false, isWritable: true },
-    { pubkey: pendingAuthority(TRANSFER_HOOK_PROGRAM_ID), isSigner: false, isWritable: true },
+    { pubkey: mint, isSigner: false, isWritable: false },
+    { pubkey: transferHookConfig(mint), isSigner: false, isWritable: true },
+    {
+      pubkey: poolPendingAuthority(mint, TRANSFER_HOOK_PROGRAM_ID),
+      isSigner: false,
+      isWritable: true,
+    },
     { pubkey: successor, isSigner: true, isWritable: true },
   ]
   return instruction(TRANSFER_HOOK_PROGRAM_ID, 'accept_authority', keys, () => {})
 }
 
 /** Cancels a pending whitelist-authority rotation before it is accepted. */
-export async function transferHookCancelAuthorityProposal(authority: PublicKey) {
+export async function transferHookCancelAuthorityProposal(authority: PublicKey, mint: PublicKey) {
   const keys: AccountKey[] = [
-    { pubkey: transferHookConfig(), isSigner: false, isWritable: false },
+    { pubkey: mint, isSigner: false, isWritable: false },
+    { pubkey: transferHookConfig(mint), isSigner: false, isWritable: false },
     { pubkey: authority, isSigner: true, isWritable: true },
-    { pubkey: pendingAuthority(TRANSFER_HOOK_PROGRAM_ID), isSigner: false, isWritable: true },
+    {
+      pubkey: poolPendingAuthority(mint, TRANSFER_HOOK_PROGRAM_ID),
+      isSigner: false,
+      isWritable: true,
+    },
   ]
   return instruction(TRANSFER_HOOK_PROGRAM_ID, 'cancel_authority_proposal', keys, () => {})
 }

@@ -13,7 +13,9 @@ import {
   orderBookCreateOrder,
   orderBookFillOrder,
   orderBookInitialize,
-  orderBookSetAuthority,
+  orderBookAcceptAuthority,
+  orderBookCancelAuthorityProposal,
+  orderBookProposeAuthority,
   orderBookSetPaused,
   randomTradeId,
   type OrderBookCancelArgs,
@@ -60,12 +62,19 @@ export function createOrdersModule(ctx: SdkContext) {
     setPaused: (book: PublicKey, authority: PublicKey, paused: boolean, tx?: TxOptions) =>
       sendBuilt(ctx, orderBookSetPaused(book, authority, paused), tx),
 
-    setAuthority: (
+    proposeAuthority: (
       book: PublicKey,
       authority: PublicKey,
       newAuthority: PublicKey,
+      delaySlots: bigint,
       tx?: TxOptions,
-    ) => sendBuilt(ctx, orderBookSetAuthority(book, authority, newAuthority), tx),
+    ) => sendBuilt(ctx, orderBookProposeAuthority(book, authority, newAuthority, delaySlots), tx),
+
+    acceptAuthority: (book: PublicKey, newAuthority: PublicKey, tx?: TxOptions) =>
+      sendBuilt(ctx, orderBookAcceptAuthority(book, newAuthority), tx),
+
+    cancelAuthorityProposal: (book: PublicKey, authority: PublicKey, tx?: TxOptions) =>
+      sendBuilt(ctx, orderBookCancelAuthorityProposal(book, authority), tx),
 
     build: {
       initializeBook: orderBookInitialize,
@@ -74,7 +83,9 @@ export function createOrdersModule(ctx: SdkContext) {
       cancelOrder: orderBookCancelOrder,
       closeExpiredOrder: orderBookCloseExpiredOrder,
       setPaused: orderBookSetPaused,
-      setAuthority: orderBookSetAuthority,
+      proposeAuthority: orderBookProposeAuthority,
+      acceptAuthority: orderBookAcceptAuthority,
+      cancelAuthorityProposal: orderBookCancelAuthorityProposal,
     },
 
     // -------------------------------------------------------------- helpers

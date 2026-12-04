@@ -53,7 +53,6 @@ const IX_SET_PROTOCOL_FEE: [u8; 8] = [173, 239, 83, 242, 136, 43, 144, 217];
 const IX_COLLECT_PROTOCOL_FEES: [u8; 8] = [22, 67, 23, 98, 150, 178, 70, 220];
 const IX_TRANSFER_POSITION: [u8; 8] = [139, 130, 102, 147, 135, 77, 113, 222];
 const IX_SET_PAUSED: [u8; 8] = [91, 60, 125, 192, 176, 225, 166, 218];
-const IX_SET_AUTHORITY: [u8; 8] = [133, 250, 37, 21, 110, 163, 26, 121];
 
 /// Bins in one array, from `BINS_PER_ARRAY`.
 const BINS_PER_ARRAY: i64 = 50;
@@ -567,19 +566,6 @@ impl Instructions {
     fn set_paused(pool: Address, authority: Address, paused: bool) -> Instruction {
         let mut data = IX_SET_PAUSED.to_vec();
         data.push(u8::from(paused));
-        Instruction {
-            program_id: PROGRAM_ID,
-            accounts: vec![
-                AccountMeta::new(pool, false),
-                AccountMeta::new_readonly(authority, true),
-            ],
-            data,
-        }
-    }
-
-    fn set_authority(pool: Address, authority: Address, new_authority: Address) -> Instruction {
-        let mut data = IX_SET_AUTHORITY.to_vec();
-        data.extend_from_slice(new_authority.as_ref());
         Instruction {
             program_id: PROGRAM_ID,
             accounts: vec![

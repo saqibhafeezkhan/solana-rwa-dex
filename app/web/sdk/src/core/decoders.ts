@@ -910,20 +910,23 @@ function readTransferFee(r: Reader): { epoch: bigint; fee: MintTransferFee } {
 export interface TransferHookConfigView {
   address: PublicKey
   authority: PublicKey
+  /** The RWA mint this whitelist governs; the same mint is not part of the PDA seed. */
+  mint: PublicKey
   /** 32-byte Keccak Merkle root of the whitelisted institutions. */
   merkleRoot: Uint8Array
   paused: boolean
 }
 
-/** `Config`: authority (32) · merkle_root (32) · bump (1) · paused (1). */
+/** `Config`: authority (32) · mint (32) · merkle_root (32) · bump (1) · paused (1). */
 export function decodeTransferHookConfig(row: AccountRow): TransferHookConfigView {
   const r = new Reader(row.data)
   const authority = r.pubkey()
+  const mint = r.pubkey()
   const merkleRoot = row.data.subarray(r.offset, r.offset + 32)
   r.offset += 32
   r.u8() // bump
   const paused = r.bool()
-  return { address: row.pubkey, authority, merkleRoot, paused }
+  return { address: row.pubkey, authority, mint, merkleRoot, paused }
 }
 
 export async function loadTransferHookConfig(connection: Connection, address: PublicKey) {

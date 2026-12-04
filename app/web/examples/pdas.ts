@@ -28,7 +28,6 @@ import {
   orderBookOrder,
   settlementConfig,
   settlementEscrowAuthority,
-  transferHookConfig,
   twammPool,
 } from '@rwa-dex/sdk'
 import { PublicKey } from '@solana/web3.js'
@@ -148,7 +147,6 @@ row('hook authority', hookAuthority())
 row('settlement escrow authority', settlementEscrowAuthority())
 row('KYC config', kycConfig())
 row('KYC mint', kycMint())
-row('transfer-hook config', transferHookConfig())
 row('settlement config', settlementConfig())
 
 if (args.base !== undefined && args.quote !== undefined) {

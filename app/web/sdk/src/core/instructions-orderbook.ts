@@ -24,6 +24,7 @@ import {
   kycConfig,
   orderBook,
   orderBookOrder,
+  poolPendingAuthority,
   programData,
   settlementConfig,
   settlementEscrowToken,
@@ -360,16 +361,54 @@ export async function orderBookSetPaused(book: PublicKey, authority: PublicKey, 
   return ix('set_paused', keys, (w) => w.bool(paused))
 }
 
-export async function orderBookSetAuthority(
+/**
+ * Starts a two-step rotation of the book's admin role. The incoming key is
+ * recorded in `[b"pending-authority", book]` and nothing changes until it
+ * calls `accept_authority`, so a wrong-but-valid successor is recoverable with
+ * `cancel_authority_proposal`.
+ */
+export async function orderBookProposeAuthority(
   book: PublicKey,
   authority: PublicKey,
   newAuthority: PublicKey,
+  delaySlots: bigint,
 ) {
   const keys: AccountKey[] = [
-    { pubkey: book, isSigner: false, isWritable: true },
-    { pubkey: authority, isSigner: true, isWritable: false },
+    { pubkey: book, isSigner: false, isWritable: false },
+    { pubkey: authority, isSigner: true, isWritable: true },
+    { pubkey: poolPendingAuthority(book, ORDER_BOOK_PROGRAM_ID), isSigner: false, isWritable: true },
+    { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
   ]
-  return ix('set_authority', keys, (w) => w.raw(newAuthority.toBytes()))
+  return ix('propose_authority', keys, (w) => {
+    w.raw(newAuthority.toBytes())
+    w.u64(delaySlots)
+  })
+}
+
+/**
+ * Completes a pending rotation. Must be signed by the incoming authority at or
+ * after the proposal's `effective_slot`; the pending account's rent goes to it.
+ */
+export async function orderBookAcceptAuthority(book: PublicKey, newAuthority: PublicKey) {
+  const keys: AccountKey[] = [
+    { pubkey: book, isSigner: false, isWritable: true },
+    { pubkey: poolPendingAuthority(book, ORDER_BOOK_PROGRAM_ID), isSigner: false, isWritable: true },
+    { pubkey: newAuthority, isSigner: true, isWritable: true },
+  ]
+  return ix('accept_authority', keys, () => {})
+}
+
+/**
+ * Cancels a pending rotation before it is accepted. Only the current authority
+ * may call this; its rent comes back to the signer.
+ */
+export async function orderBookCancelAuthorityProposal(book: PublicKey, authority: PublicKey) {
+  const keys: AccountKey[] = [
+    { pubkey: book, isSigner: false, isWritable: false },
+    { pubkey: authority, isSigner: true, isWritable: true },
+    { pubkey: poolPendingAuthority(book, ORDER_BOOK_PROGRAM_ID), isSigner: false, isWritable: true },
+  ]
+  return ix('cancel_authority_proposal', keys, () => {})
 }
 
 /**

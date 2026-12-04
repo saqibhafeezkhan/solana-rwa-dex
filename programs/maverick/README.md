@@ -291,9 +291,28 @@ Swaps through the bin arrays, starting at the active bin and crossing as bins ru
 * **Accounts**: `pool` (mut), `mint_a`, `mint_b`, `vault_a` (mut), `vault_b` (mut), `user_token_a` (mut), `user_token_b` (mut), `user` (signer), plus the rail accounts `kyc_config` (mut), `user_kyc_account`, `oracle_state` (mut), `hooks_authority`, `custody_token_account` (mut), `settlement_config`, `settlement_program`, `settlement_vault` (mut), `settlement_vault_token` (mut), `associated_token_program`, then `token_program`, `system_program`. A disabled rail's accounts are passed as the **AMM program ID** — there is no null account on Solana, so the program's own ID is the unused sentinel.
 * **Remaining accounts**: the `BinArray` accounts to walk, in walk order (ascending index when selling A, descending when selling B), then the transfer-hook accounts.
 
-### 7. `set_paused` / 8. `set_authority`
+### 7. `set_paused`
 
-Admin-only, signed by `pool.authority`: pause or resume trading, and rotate the authority. `set_authority` rejects `Pubkey::default()` (`InvalidAuthority`) — the zero key is not a wallet, so accepting it would burn the admin role and leave the pool permanently unpausable and unrotatable. A wired pool must pass `oracle_state` and `oracle_program` as remaining accounts; the handler CPIs `oracle::set_owner` with the pool PDA signing, so the breaker's unpause owner follows the new authority.
+Admin-only, signed by `pool.authority`: pause or resume trading.
+
+### 8. `propose_authority` / `accept_authority` / `cancel_authority_proposal` (P16)
+
+Rotates the pool's admin key in two steps, so a wrong-but-valid successor stays recoverable and a multisig migration needs no program upgrade.
+
+```rust
+pub fn propose_authority(
+    ctx: Context<ProposeAuthority>,
+    new_authority: Pubkey,
+    delay_slots: u64,
+) -> Result<()>
+pub fn accept_authority(ctx: Context<AcceptAuthority>) -> Result<()>
+pub fn cancel_authority_proposal(ctx: Context<CancelAuthorityProposal>) -> Result<()>
+```
+
+* **`propose_authority`** — the current `pool.authority` signs and pays the rent for `[b"pending-authority", pool]`, recording `new_authority` and `effective_slot = clock.slot + delay_slots`. `delay_slots` is bounded by `program_governance::MAX_DELAY_SLOTS` (`DelayTooLong`), and `Pubkey::default()` is refused (`InvalidAuthority`): the zero key is not a wallet, so accepting it would burn the admin role and leave the pool permanently unpausable and unrotatable. The role does **not** change here.
+* **`accept_authority`** — must be signed by the pending successor (`Unauthorized` otherwise) at or after `effective_slot` (`ProposalNotReady`), then writes `pool.authority` and closes the pending account, whose rent goes to the successor. A pool with an oracle rail must pass `oracle_state` and `oracle_program` as remaining accounts: the handler CPIs `oracle::set_owner` with the pool PDA signing, so the circuit breaker's unpause owner moves only once the successor has actually accepted. Omitting them is refused (`WrongOracleState`).
+* **`cancel_authority_proposal`** — the current authority closes a pending proposal before it is accepted, which is what makes a typo recoverable; the rent returns to the signer.
+* **One proposal per pool** — a second `propose_authority` fails while the PDA exists, so the current authority has to cancel first. The pending PDA is keyed by the pool (`[b"pending-authority", pool]`), not by the program, so two pools can rotate to different successors at the same time.
 
 ---
 
@@ -666,7 +685,9 @@ bin — a change that is invisible in a snapshot but explicit in `BinMoved`.
 | `BinMoved` | `move_bins` | `pool`, `from_bin_id`, `to_bin_id`, `kind`, `active_bin_id` |
 | `SwapExecuted` | `swap` | `pool`, `user`, `is_a_to_b`, `amount_in`, `amount_out`, `active_bin_id_after`, `price_after_x64`, `trade_id`, `settlement_routed` |
 | `PausedSet` | `set_paused` | `pool`, `paused` |
-| `AuthorityUpdated` | `set_authority` | `pool`, `previous`, `current` |
+| `AuthorityProposed` | `propose_authority` | `pool`, `current`, `pending`, `effective_slot` |
+| `AuthorityProposalCancelled` | `cancel_authority_proposal` | `pool`, `pending` |
+| `AuthorityUpdated` | `accept_authority` | `pool`, `previous`, `current` |
 
 `LiquidityRemoved.terminal_bin_id` is where the move chain ended — the bin that
 actually held the assets — so a withdrawal from a moved position is attributable
@@ -712,7 +733,7 @@ off.
 | `InvalidTradeId` | Trade id must be non-zero when settlement routing is on, zero when off | `trade_id` disagrees with the pool's settlement policy. |
 | `InvalidOracleThreshold` | Oracle deviation threshold must be non-zero when the rail is on, zero when off | `max_deviation_bps` disagrees with whether the `oracle_state` account is present. |
 | `OracleNotConfigured` | This pool has no oracle configured | A deviation check was requested for a pool with no oracle rail. |
-| `InvalidAuthority` | The new authority cannot be the default pubkey | `set_authority` was given `Pubkey::default()`. |
+| `InvalidAuthority` | The new authority cannot be the default pubkey | `propose_authority` was given `Pubkey::default()`. |
 | `InvalidCustodyAccount` | Settlement custody account is not the hook authority's ATA for the output mint | The `custody_token_account` passed to a settlement-routed swap is not the hook authority's ATA for the mint being sold. |
 
 ---

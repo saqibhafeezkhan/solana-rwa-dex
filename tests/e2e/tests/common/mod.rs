@@ -142,28 +142,26 @@ pub fn send_error(svm: &mut LiteSVM, payer: &Keypair, instructions: &[Instructio
     send_error_logs(svm, payer, instructions).0
 }
 
-/// The same, but keeping the logs, so a test can show *which* program refused:
-/// a check that a CPI reached the oracle is the oracle's own error text.
-pub fn send_error_logs(
+/// The same, with extra signers: a two-step authority acceptance is signed by
+/// the *successor*, so a refusal on that path needs a signer list that is not
+/// just the payer.
+pub fn send_error_logs_with(
     svm: &mut LiteSVM,
     payer: &Keypair,
+    signers: &[&Keypair],
     instructions: &[Instruction],
 ) -> (u32, String) {
-    // The VM's blockhash is static, so a retry of an instruction already sent
-    // would collide on signature (`AlreadyProcessed`) instead of executing.
     svm.expire_blockhash();
     let tx = Transaction::new_signed_with_payer(
         instructions,
         Some(&payer.pubkey()),
-        &[payer],
+        signers,
         svm.latest_blockhash(),
     );
     match svm.send_transaction(tx) {
         Ok(_) => panic!("expected the transaction to fail"),
         Err(failure) => {
             let text = format!("{:?}", failure.err);
-            // Anchor's own constraint errors live in 2000..3000 (a `has_one`
-            // failure is 2001); the programs' own start at 6000.
             let code = (2000..3000)
                 .chain(6000..6100)
                 .find(|code| text.contains(&format!("Custom({code})")))
@@ -176,6 +174,18 @@ pub fn send_error_logs(
             (code, failure.meta.logs.join("\n"))
         }
     }
+}
+
+// Anchor's own constraint errors live in 2000..3000 (a `has_one` failure is
+// 2001); the programs' own start at 6000.
+/// The same, but keeping the logs, so a test can show *which* program refused:
+/// a check that a CPI reached the oracle is the oracle's own error text.
+pub fn send_error_logs(
+    svm: &mut LiteSVM,
+    payer: &Keypair,
+    instructions: &[Instruction],
+) -> (u32, String) {
+    send_error_logs_with(svm, payer, &[payer], instructions)
 }
 
 /// Whether an account exists at all: a closed order account does not.

@@ -15,7 +15,9 @@ import {
   twammExecuteVirtualOrdersBatch,
   twammInitializePool,
   twammRemoveLiquidity,
-  twammSetAuthority,
+  twammAcceptAuthority,
+  twammCancelAuthorityProposal,
+  twammProposeAuthority,
   twammSetPaused,
   twammWithdrawProceeds,
   type TwammAddLiquidityArgs,
@@ -102,12 +104,19 @@ export function createTwammModule(ctx: SdkContext) {
     setPaused: (pool: PublicKey, authority: PublicKey, paused: boolean, tx?: TxOptions) =>
       sendBuilt(ctx, twammSetPaused(pool, authority, paused), tx),
 
-    setAuthority: (
+    proposeAuthority: (
       pool: PublicKey,
       authority: PublicKey,
       newAuthority: PublicKey,
+      delaySlots: bigint,
       tx?: TxOptions,
-    ) => sendBuilt(ctx, twammSetAuthority(pool, authority, newAuthority), tx),
+    ) => sendBuilt(ctx, twammProposeAuthority(pool, authority, newAuthority, delaySlots), tx),
+
+    acceptAuthority: (pool: PublicKey, newAuthority: PublicKey, tx?: TxOptions) =>
+      sendBuilt(ctx, twammAcceptAuthority(pool, newAuthority), tx),
+
+    cancelAuthorityProposal: (pool: PublicKey, authority: PublicKey, tx?: TxOptions) =>
+      sendBuilt(ctx, twammCancelAuthorityProposal(pool, authority), tx),
 
     build: {
       initializePool: twammInitializePool,
@@ -119,7 +128,9 @@ export function createTwammModule(ctx: SdkContext) {
       cancelOrder: twammCancelOrder,
       withdrawProceeds: twammWithdrawProceeds,
       setPaused: twammSetPaused,
-      setAuthority: twammSetAuthority,
+      proposeAuthority: twammProposeAuthority,
+      acceptAuthority: twammAcceptAuthority,
+      cancelAuthorityProposal: twammCancelAuthorityProposal,
     },
 
     // ---------------------------------------------------------------- walks

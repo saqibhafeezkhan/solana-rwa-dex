@@ -230,13 +230,24 @@ Admin pause, signed by `pool.authority` (L-3).
 * **Accounts**: `pool` (writable), `authority` (signer, must equal `pool.authority`).
 * **Behavior**: while paused, `swap` and `add_liquidity` are refused with `PoolPaused`. The exits are never blocked — `remove_liquidity` and `collect_fees` stay callable, which is the protocol's non-trapping pause invariant.
 
-### 8. `set_authority`
+### 8. `propose_authority` / `accept_authority` / `cancel_authority_proposal` (P16)
 
-Rotates the pool's admin key.
+Rotates the pool's admin key in two steps, so a wrong-but-valid successor stays recoverable and a multisig migration needs no program upgrade.
 
-* **Parameters**: `new_authority: Pubkey` (a plain key, not a signer, so a multisig vault PDA can succeed the current authority).
-* **Accounts**: `pool` (writable), `authority` (signer, must equal the current `pool.authority`), then `oracle_state` and `oracle_program` as remaining accounts **when the pool has an oracle rail**.
-* **Behavior**: rejects `Pubkey::default()` with `InvalidAuthority` — the zero key is not a wallet, so accepting it would burn the admin role and leave the pool permanently unpausable and unrotatable. On a wired pool it CPIs `oracle::set_owner` with the pool PDA signing, so the circuit breaker's unpause owner moves with the pool authority; omitting the oracle accounts is refused (`WrongOracleState`) rather than leaving the old key behind.
+```rust
+pub fn propose_authority(
+    ctx: Context<ProposeAuthority>,
+    new_authority: Pubkey,
+    delay_slots: u64,
+) -> Result<()>
+pub fn accept_authority(ctx: Context<AcceptAuthority>) -> Result<()>
+pub fn cancel_authority_proposal(ctx: Context<CancelAuthorityProposal>) -> Result<()>
+```
+
+* **`propose_authority`** — the current `pool.authority` signs and pays the rent for `[b"pending-authority", pool]`, recording `new_authority` and `effective_slot = clock.slot + delay_slots`. `delay_slots` is bounded by `program_governance::MAX_DELAY_SLOTS` (`DelayTooLong`), and `Pubkey::default()` is refused (`InvalidAuthority`): the zero key is not a wallet, so accepting it would burn the admin role and leave the pool permanently unpausable and unrotatable. The role does **not** change here.
+* **`accept_authority`** — must be signed by the pending successor (`Unauthorized` otherwise) at or after `effective_slot` (`ProposalNotReady`), then writes `pool.authority` and closes the pending account, whose rent goes to the successor. A pool with an oracle rail must pass `oracle_state` and `oracle_program` as remaining accounts: the handler CPIs `oracle::set_owner` with the pool PDA signing, so the circuit breaker's unpause owner moves only once the successor has actually accepted. Omitting them is refused (`WrongOracleState`).
+* **`cancel_authority_proposal`** — the current authority closes a pending proposal before it is accepted, which is what makes a typo recoverable; the rent returns to the signer.
+* **One proposal per pool** — a second `propose_authority` fails while the PDA exists, so the current authority has to cancel first. The pending PDA is keyed by the pool (`[b"pending-authority", pool]`), not by the program, so two pools can rotate to different successors at the same time.
 
 ---
 
@@ -545,7 +556,9 @@ the per-swap and per-deposit history; the oracle rail emits its own
 | `FeesCollected` | `collect_fees` | `pool`, `position`, `owner`, `amount_a`, `amount_b` |
 | `SwapExecuted` | `swap` | `pool`, `user`, `is_a_to_b`, consumed `amount_in`, `amount_out`, `sqrt_price_x64_after`, `tick_after`, `trade_id`, `settlement_routed` |
 | `PausedSet` | `set_paused` | `pool`, `paused` |
-| `AuthorityUpdated` | `set_authority` | `pool`, `previous`, `current` |
+| `AuthorityProposed` | `propose_authority` | `pool`, `current`, `pending`, `effective_slot` |
+| `AuthorityProposalCancelled` | `cancel_authority_proposal` | `pool`, `pending` |
+| `AuthorityUpdated` | `accept_authority` | `pool`, `previous`, `current` |
 
 `SwapExecuted.amount_in` is the input **consumed** by the walk (a partial fill
 consumes less than the caller offered), and the price fields are the post-walk
@@ -584,7 +597,7 @@ nothing here: it only CPIs the oracle, which emits `BreakerTripped`.
 | `OracleNotConfigured` (6025) | `This pool has no oracle configured` | A deviation check was requested for a pool with no oracle rail. |
 | `InvalidCustodyAccount` (6026) | `Settlement custody account is not the hook authority's ATA for the output mint` | The `custody_token_account` passed to a settlement-routed swap is not the hook authority's ATA for the mint being sold. |
 | `PoolPaused` (6027) | `Pool is paused` | `swap` or `add_liquidity` while `set_paused(true)` is in effect. Exits remain open. |
-| `InvalidAuthority` (6028) | `The new authority cannot be the default pubkey` | `set_authority` aimed at key zero. |
+| `InvalidAuthority` (6028) | `The new authority cannot be the default pubkey` | `propose_authority` aimed at key zero. |
 | `TransferAmountMismatch` (6029) | `The vault received less than the transfer requested (Token-2022 transfer fee)` | A deposit or swap input the vault was credited short of even after the gross-up — an assertion, not a state a conforming token program can produce. |
 | `InvalidMintExtension` (6030) | `Token-2022 mint extension data is unreadable` | The mint is owned by Token-2022 but its extension data could not be unpacked, so the transfer fee it charges cannot be predicted. |
 
@@ -617,7 +630,7 @@ cargo test -p clmm                # unit tests (no SBF build needed)
 * **Token-2022 transfers, hooks included.** Transfers go through `token_interface` (`transfer_checked`), so the pool's mints may be issued under either program. Hook accounts arrive as `remaining_accounts` after the tick walk and are forwarded into every transfer (and into `hooks::after_swap` when the settlement rail is wired).
 * **A Token-2022 transfer fee is paid on top, not skimmed from the pool.** `transfer_tokens_exact` grosses an inbound transfer up by the mint's fee (`calculate_pre_fee_amount`, for the clock's epoch) and measures the vault's balance delta afterwards, so a deposit or swap input credits the vault with exactly the amount the curve priced while the sender pays the token's fee. A pool therefore keeps working when its mint carries a fee — including one the issuer activates later with `SetTransferFee`. Payouts are debited exactly and never grossed up: paying the fee on top would draw on the other LPs' reserves, so an output mint with a fee delivers `amount_out` minus that fee, while `min_amount_out` is checked against the amount that leaves the vault.
 * **No protocol fee/treasury cut.** There is no treasury or protocol-fee accumulator; swap fees accrue entirely to position LPs through the fee-growth accounting.
-* **The pool is not permissionless once created.** `initialize_pool` names an `authority` that can `set_paused` (blocking swaps and deposits, never exits) and `set_authority` (rotating itself, with the default pubkey rejected), and a pool wired with an oracle can be latched by anyone via `trip_breaker`. See instructions 6–8 above.
+* **The pool is not permissionless once created.** `initialize_pool` names an `authority` that can `set_paused` (blocking swaps and deposits, never exits) and `propose_authority` / `accept_authority` (rotating itself in two steps, with the default pubkey rejected), and a pool wired with an oracle can be latched by anyone via `trip_breaker`. See instructions 6–8 above.
 
 ## Protocol fees, exact output and position transfers
 

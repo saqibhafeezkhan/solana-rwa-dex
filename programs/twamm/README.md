@@ -372,13 +372,24 @@ pub fn set_paused(ctx: Context<Admin>, paused: bool) -> Result<()>
 
 Admin-only. While paused, `create_long_term_order` and `add_liquidity` are refused. `execute_virtual_orders`, `withdraw_proceeds`, `cancel_order` and `remove_liquidity` keep working.
 
-### 10. `set_authority`
+### 10. `propose_authority` / `accept_authority` / `cancel_authority_proposal` (P16)
+
+Rotates the pool's admin key in two steps, so a wrong-but-valid successor stays recoverable and a multisig migration needs no program upgrade.
 
 ```rust
-pub fn set_authority(ctx: Context<Admin>, new_authority: Pubkey) -> Result<()>
+pub fn propose_authority(
+    ctx: Context<ProposeAuthority>,
+    new_authority: Pubkey,
+    delay_slots: u64,
+) -> Result<()>
+pub fn accept_authority(ctx: Context<AcceptAuthority>) -> Result<()>
+pub fn cancel_authority_proposal(ctx: Context<CancelAuthorityProposal>) -> Result<()>
 ```
 
-Admin-only. Rotates the pause key, so a pool does not have to be redeployed to move the role onto a new multisig. Rejects `Pubkey::default()` (`InvalidAuthority`): the zero key is not a wallet, so accepting it would burn the pause key and leave the pool permanently unpausable. A pool with an oracle rail must pass `oracle_state` and `oracle_program` as remaining accounts; the handler CPIs `oracle::set_owner` with the pool PDA signing, so the breaker's unpause owner follows the new authority instead of staying on the old key.
+* **`propose_authority`** — the current `pool.authority` signs and pays the rent for `[b"pending-authority", pool]`, recording `new_authority` and `effective_slot = clock.slot + delay_slots`. `delay_slots` is bounded by `program_governance::MAX_DELAY_SLOTS` (`DelayTooLong`), and `Pubkey::default()` is refused (`InvalidAuthority`): the zero key is not a wallet, so accepting it would burn the admin role and leave the pool permanently unpausable and unrotatable. The role does **not** change here.
+* **`accept_authority`** — must be signed by the pending successor (`Unauthorized` otherwise) at or after `effective_slot` (`ProposalNotReady`), then writes `pool.authority` and closes the pending account, whose rent goes to the successor. A pool with an oracle rail must pass `oracle_state` and `oracle_program` as remaining accounts: the handler CPIs `oracle::set_owner` with the pool PDA signing, so the circuit breaker's unpause owner moves only once the successor has actually accepted. Omitting them is refused (`WrongOracleState`).
+* **`cancel_authority_proposal`** — the current authority closes a pending proposal before it is accepted, which is what makes a typo recoverable; the rent returns to the signer.
+* **One proposal per pool** — a second `propose_authority` fails while the PDA exists, so the current authority has to cancel first. The pending PDA is keyed by the pool (`[b"pending-authority", pool]`), not by the program, so two pools can rotate to different successors at the same time.
 
 ### 11. `trip_breaker`
 
@@ -776,7 +787,9 @@ cumulative totals, so these events are what execution history is rebuilt from.
 | `ProceedsWithdrawn` | `withdraw_proceeds` | `pool`, `order`, `owner`, `order_id`, `proceeds`, `refund`, `settlement_routed` |
 | `OrderCancelled` | `cancel_order` | `pool`, `order`, `owner`, `order_id`, `lived` (seconds), `proceeds`, `refund`, `settlement_routed` |
 | `PausedSet` | `set_paused` | `pool`, `paused` |
-| `AuthorityUpdated` | `set_authority` | `pool`, `previous`, `current` |
+| `AuthorityProposed` | `propose_authority` | `pool`, `current`, `pending`, `effective_slot` |
+| `AuthorityProposalCancelled` | `cancel_authority_proposal` | `pool`, `pending` |
+| `AuthorityUpdated` | `accept_authority` | `pool`, `previous`, `current` |
 
 `VirtualOrdersExecuted` is the per-crank record (even a no-op crank proves the
 pool was caught up); `ProceedsWithdrawn` and `OrderCancelled` close an order.
@@ -807,7 +820,7 @@ When `settlement_routed` is true, the same `order_id` appears in
 | `MissingExpiredOrder` | `Expired order was left out of the walk` | An expired order at the head was not supplied. |
 | `OrderAccountNotWritable` | `Order account must be passed as writable` | Order account passed read-only. |
 | `ClockWentBackwards` | `Clock moved backwards` | Chain timestamp below `last_execution_timestamp`. |
-| `InvalidAuthority` | `The new authority cannot be the default pubkey` | `set_authority` was given `Pubkey::default()`. |
+| `InvalidAuthority` | `The new authority cannot be the default pubkey` | `propose_authority` was given `Pubkey::default()`. |
 | `InvalidCustodyAccount` | `Settlement custody account is not the hook authority's ATA for the output mint` | The custody account passed to a settlement-routed `withdraw_proceeds` / `cancel_order` is not the hook authority's ATA for the mint being sold. |
 | `InvalidSettlementSlots` | `Settlement routing policy is inconsistent: hooks authority and settlement slots must be set together` | Inconsistent initialization options for settlement rails. |
 | `WrongKycConfig` | `KYC config account does not match the pool's recorded KYC policy` | KYC account mismatch against pool state. |

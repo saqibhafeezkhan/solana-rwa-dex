@@ -1912,19 +1912,68 @@ pub mod clmm {
         Ok(())
     }
 
-    /// Hands the pool's admin role to `new_authority`. The default pubkey is
-    /// refused (M-5's class of typo): `has_one = authority` can never be
-    /// satisfied by it, so accepting it would leave the pool permanently
-    /// unpausable and unrotatable.
-    pub fn set_authority<'info>(
-        ctx: Context<'info, Admin<'info>>,
+    /// Starts a two-step rotation of the pool's admin role.
+    ///
+    /// The current authority signs the proposal; the incoming key is recorded in
+    /// the pool's own `[b"pending-authority", pool]` PDA together with the slot
+    /// it may accept from, and nothing changes until that key calls
+    /// `accept_authority`. A wrong-but-valid address is therefore recoverable:
+    /// `cancel_authority_proposal` clears it before the successor has accepted.
+    ///
+    /// The successor is taken as a plain key rather than a signer so a multisig
+    /// vault PDA (which cannot sign a transaction) can be named; it only has to
+    /// sign `accept_authority`, which such a vault makes through its own
+    /// governance flow. `delay_slots` is the timelock before the earliest
+    /// acceptance, bounded by `program_governance::MAX_DELAY_SLOTS`; zero is a
+    /// handshake without a delay.
+    ///
+    /// A pool has one pending proposal at a time: a second `propose_authority`
+    /// fails while the PDA exists, so the current authority has to cancel first.
+    /// An overwrite would silently reset someone else's agreed delay.
+    pub fn propose_authority(
+        ctx: Context<ProposeAuthority>,
         new_authority: Pubkey,
+        delay_slots: u64,
     ) -> Result<()> {
-        require_keys_neq!(
+        let pool = &ctx.accounts.pool;
+        let caller = ctx.accounts.authority.key();
+        let now = Clock::get()?.slot;
+
+        let mut pending =
+            stage_authority_proposal(&pool.authority, &caller, &new_authority, delay_slots, now)?;
+        pending.bump = ctx.bumps.pending_authority;
+        ctx.accounts.pending_authority.set_inner(pending);
+
+        emit!(AuthorityProposed {
+            pool: pool.key(),
+            current: pool.authority,
+            pending: new_authority,
+            effective_slot: ctx.accounts.pending_authority.effective_slot,
+        });
+
+        msg!(
+            "Pool {} authority rotation proposed to {} (effective at slot {})",
+            pool.key(),
             new_authority,
-            Pubkey::default(),
-            ErrorCode::InvalidAuthority
+            ctx.accounts.pending_authority.effective_slot
         );
+        Ok(())
+    }
+
+    /// Completes a pending rotation. Only the incoming authority may accept, and
+    /// only at or after the proposal's `effective_slot`; the pending account is
+    /// closed and its rent goes to the successor.
+    ///
+    /// The oracle's unpause owner moves here rather than in the proposal: the
+    /// successor is only known to be live once it has accepted, and pointing the
+    /// oracle at a key that never accepts would leave the old key holding the
+    /// only unpause power.
+    pub fn accept_authority<'info>(ctx: Context<'info, AcceptAuthority<'info>>) -> Result<()> {
+        let now = Clock::get()?.slot;
+        let signer = ctx.accounts.authority.key();
+        let new_authority = ctx.accounts.pending_authority.new_authority;
+
+        apply_authority_proposal(&ctx.accounts.pending_authority, &signer, now)?;
 
         // Keep the oracle's unpause owner in step with the pool authority. The
         // pool PDA signs this CPI, so the oracle can only be changed by the
@@ -1982,6 +2031,73 @@ pub mod clmm {
         msg!("Pool {} authority: {}", pool.key(), new_authority);
         Ok(())
     }
+
+    /// Cancels a pending rotation before it is accepted. Only the current
+    /// authority can call this; the pending account is closed and its rent
+    /// returns to the current authority.
+    pub fn cancel_authority_proposal(ctx: Context<CancelAuthorityProposal>) -> Result<()> {
+        let pool = &ctx.accounts.pool;
+
+        require_keys_eq!(
+            pool.authority,
+            ctx.accounts.authority.key(),
+            ErrorCode::Unauthorized
+        );
+
+        emit!(AuthorityProposalCancelled {
+            pool: pool.key(),
+            pending: ctx.accounts.pending_authority.new_authority,
+        });
+
+        msg!(
+            "Pool {} authority proposal for {} cancelled",
+            pool.key(),
+            ctx.accounts.pending_authority.new_authority
+        );
+        Ok(())
+    }
+}
+
+/// Validates a `propose_authority` call and returns the pending account to
+/// store. Pure so the rotation policy can be unit-tested without a validator.
+fn stage_authority_proposal(
+    current_authority: &Pubkey,
+    caller: &Pubkey,
+    new_authority: &Pubkey,
+    delay_slots: u64,
+    now_slot: u64,
+) -> Result<PendingAuthority> {
+    require_keys_eq!(*current_authority, *caller, ErrorCode::Unauthorized);
+    require_keys_neq!(
+        *new_authority,
+        Pubkey::default(),
+        ErrorCode::InvalidAuthority
+    );
+    require!(
+        delay_slots <= program_governance::MAX_DELAY_SLOTS,
+        ErrorCode::DelayTooLong
+    );
+
+    Ok(PendingAuthority {
+        new_authority: *new_authority,
+        effective_slot: program_governance::effective_slot(now_slot, delay_slots)
+            .ok_or_else(|| error!(ErrorCode::DelayTooLong))?,
+        bump: 0,
+    })
+}
+
+/// Applies an accepted proposal: only the successor, only after the timelock.
+fn apply_authority_proposal(
+    pending: &PendingAuthority,
+    signer: &Pubkey,
+    now_slot: u64,
+) -> Result<()> {
+    require_keys_eq!(pending.new_authority, *signer, ErrorCode::Unauthorized);
+    require!(
+        now_slot >= pending.effective_slot,
+        ErrorCode::ProposalNotReady
+    );
+    Ok(())
 }
 
 // -----------------------------------------------------------------------
@@ -2182,6 +2298,24 @@ pub struct AuthorityUpdated {
     pub pool: Pubkey,
     pub previous: Pubkey,
     pub current: Pubkey,
+}
+
+/// A two-step authority rotation was started for a pool; it is not in effect
+/// yet. `effective_slot` is the earliest slot `accept_authority` may succeed.
+#[event]
+pub struct AuthorityProposed {
+    pub pool: Pubkey,
+    pub current: Pubkey,
+    pub pending: Pubkey,
+    pub effective_slot: u64,
+}
+
+/// A pending rotation was cancelled by the current authority before it was
+/// accepted.
+#[event]
+pub struct AuthorityProposalCancelled {
+    pub pool: Pubkey,
+    pub pending: Pubkey,
 }
 
 /// The protocol fee switch changed.
@@ -2726,7 +2860,7 @@ pub struct Swap<'info> {
     // Validated in `swap`.
 }
 
-/// Admin-only instructions (`set_paused`, `set_authority`): the pool's
+/// Admin-only instructions (`set_paused`): the pool's
 /// authority and nobody else.
 #[derive(Accounts)]
 pub struct Admin<'info> {
@@ -2739,6 +2873,94 @@ pub struct Admin<'info> {
     pub pool: Account<'info, Pool>,
 
     pub authority: Signer<'info>,
+}
+
+/// A pool's in-flight authority rotation, at `[b"pending-authority", pool]`.
+/// It exists only between `propose_authority` and either `accept_authority` or
+/// `cancel_authority_proposal`, so its presence is the "a proposal is pending"
+/// state. Keyed by the pool rather than by the program, which is what lets two
+/// pools rotate to different successors at the same time.
+#[account]
+#[derive(Debug)]
+pub struct PendingAuthority {
+    pub new_authority: Pubkey,
+    /// Earliest slot `accept_authority` may succeed.
+    pub effective_slot: u64,
+    pub bump: u8,
+}
+
+impl PendingAuthority {
+    pub const LEN: usize = 8 + program_governance::PENDING_AUTHORITY_BODY_LEN;
+}
+
+#[derive(Accounts)]
+pub struct ProposeAuthority<'info> {
+    #[account(
+        seeds = [b"clmm-pool", pool.mint_a.as_ref(), pool.mint_b.as_ref()],
+        bump = pool.bump,
+        has_one = authority @ ErrorCode::Unauthorized,
+    )]
+    pub pool: Account<'info, Pool>,
+
+    /// The current authority; it pays the pending PDA's rent.
+    #[account(mut)]
+    pub authority: Signer<'info>,
+
+    #[account(
+        init,
+        payer = authority,
+        space = PendingAuthority::LEN,
+        seeds = [program_governance::PENDING_AUTHORITY_SEED, pool.key().as_ref()],
+        bump
+    )]
+    pub pending_authority: Account<'info, PendingAuthority>,
+
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct AcceptAuthority<'info> {
+    #[account(
+        mut,
+        seeds = [b"clmm-pool", pool.mint_a.as_ref(), pool.mint_b.as_ref()],
+        bump = pool.bump,
+    )]
+    pub pool: Account<'info, Pool>,
+
+    /// Closed on acceptance; the successor receives the rent.
+    #[account(
+        mut,
+        close = authority,
+        seeds = [program_governance::PENDING_AUTHORITY_SEED, pool.key().as_ref()],
+        bump = pending_authority.bump
+    )]
+    pub pending_authority: Account<'info, PendingAuthority>,
+
+    /// Must be the pending successor, and only after the timelock.
+    #[account(mut)]
+    pub authority: Signer<'info>,
+}
+
+#[derive(Accounts)]
+pub struct CancelAuthorityProposal<'info> {
+    #[account(
+        seeds = [b"clmm-pool", pool.mint_a.as_ref(), pool.mint_b.as_ref()],
+        bump = pool.bump,
+        has_one = authority @ ErrorCode::Unauthorized,
+    )]
+    pub pool: Account<'info, Pool>,
+
+    /// Receives the closed proposal's rent.
+    #[account(mut)]
+    pub authority: Signer<'info>,
+
+    #[account(
+        mut,
+        close = authority,
+        seeds = [program_governance::PENDING_AUTHORITY_SEED, pool.key().as_ref()],
+        bump = pending_authority.bump
+    )]
+    pub pending_authority: Account<'info, PendingAuthority>,
 }
 
 #[derive(Accounts)]
@@ -3246,6 +3468,11 @@ pub enum ErrorCode {
     ExactOutIncomplete,
     #[msg("A position cannot be transferred to its current owner")]
     PositionTransferToSelf,
+    // P16 additions (appended, so no existing code shifts).
+    #[msg("The rotation timelock is longer than the protocol maximum")]
+    DelayTooLong,
+    #[msg("The pending authority proposal is not yet effective")]
+    ProposalNotReady,
 }
 
 #[cfg(test)]
@@ -3737,5 +3964,68 @@ mod tests {
         // Moving up from the same state is fine.
         assert!(cross_tick(&mut pool, &mut state, false).is_ok());
         assert_eq!(pool.liquidity, 15);
+    }
+
+    // -- P16: the two-step authority handshake policy ---------------------
+
+    fn test_key(byte: u8) -> Pubkey {
+        Pubkey::new_from_array([byte; 32])
+    }
+
+    #[test]
+    fn only_the_current_authority_can_stage_a_rotation() {
+        // A stranger cannot name a successor...
+        assert!(stage_authority_proposal(&test_key(1), &test_key(2), &test_key(3), 0, 10).is_err());
+
+        // ...the current authority can, and nothing has moved yet: the policy
+        // only records the successor and the earliest acceptance slot.
+        let pending = stage_authority_proposal(&test_key(1), &test_key(1), &test_key(3), 0, 10)
+            .expect("the current authority may propose");
+        assert_eq!(pending.new_authority, test_key(3));
+        assert_eq!(pending.effective_slot, 10);
+    }
+
+    #[test]
+    fn a_proposal_refuses_the_default_pubkey_and_an_unbounded_timelock() {
+        // The default pubkey can never satisfy `has_one = authority`, so it
+        // would strand the role - refused at proposal time, not acceptance.
+        assert!(
+            stage_authority_proposal(&test_key(1), &test_key(1), &Pubkey::default(), 0, 10)
+                .is_err()
+        );
+
+        assert!(stage_authority_proposal(
+            &test_key(1),
+            &test_key(1),
+            &test_key(3),
+            program_governance::MAX_DELAY_SLOTS + 1,
+            10,
+        )
+        .is_err());
+
+        // The bound itself is allowed.
+        assert!(stage_authority_proposal(
+            &test_key(1),
+            &test_key(1),
+            &test_key(3),
+            program_governance::MAX_DELAY_SLOTS,
+            10,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn an_acceptance_needs_the_successor_at_or_after_the_timelock() {
+        let pending = stage_authority_proposal(&test_key(1), &test_key(1), &test_key(3), 5, 10)
+            .expect("proposal stages");
+
+        // The outgoing authority signing its own rotation is not enough.
+        assert!(apply_authority_proposal(&pending, &test_key(1), 15).is_err());
+        // Nor is a stranger.
+        assert!(apply_authority_proposal(&pending, &test_key(2), 15).is_err());
+        // The successor, one slot early, is refused...
+        assert!(apply_authority_proposal(&pending, &test_key(3), 14).is_err());
+        // ...and at the effective slot it is accepted.
+        assert!(apply_authority_proposal(&pending, &test_key(3), 15).is_ok());
     }
 }

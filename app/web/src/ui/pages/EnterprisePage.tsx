@@ -13,7 +13,7 @@ import {
   TextInput,
 } from '../components'
 import { useAccountState } from '../useAccountState'
-import { transferHookConfig } from '@rwa-dex/sdk'
+import { TRANSFER_HOOK_PROGRAM_ID } from '@rwa-dex/sdk'
 import {
   ROLE_LABELS,
   ROLE_PERMISSIONS,
@@ -48,11 +48,12 @@ export function EnterprisePage() {
   const [address, setAddress] = useState('')
   const [whitelistText, setWhitelistText] = useState(() => loadWhitelist().join('\n'))
 
-  // Whether the transfer-hook config exists on this cluster (the on-chain anchor
-  // for the Merkle root that this address book is meant to mirror).
+  // Whether the transfer-hook program is deployed on this cluster. The config
+  // itself is per mint now, so there is no single PDA to probe here; the address
+  // book mirrors the member set, and each mint's root lives in its own config.
   const hook = useAccountState(
     async () => {
-      const info = await connection.getAccountInfo(transferHookConfig())
+      const info = await connection.getAccountInfo(TRANSFER_HOOK_PROGRAM_ID)
       return info !== null
     },
     [connection],

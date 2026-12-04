@@ -49,7 +49,9 @@ const IX_SET_PROTOCOL_FEE: [u8; 8] = [173, 239, 83, 242, 136, 43, 144, 217];
 const IX_COLLECT_PROTOCOL_FEES: [u8; 8] = [22, 67, 23, 98, 150, 178, 70, 220];
 const IX_TRANSFER_POSITION: [u8; 8] = [139, 130, 102, 147, 135, 77, 113, 222];
 const IX_SET_PAUSED: [u8; 8] = [91, 60, 125, 192, 176, 225, 166, 218];
-const IX_SET_AUTHORITY: [u8; 8] = [133, 250, 37, 21, 110, 163, 26, 121];
+const IX_PROPOSE_AUTHORITY: [u8; 8] = [20, 148, 236, 198, 76, 119, 99, 142];
+const IX_ACCEPT_AUTHORITY: [u8; 8] = [107, 86, 198, 91, 33, 12, 107, 160];
+const IX_CANCEL_AUTHORITY_PROPOSAL: [u8; 8] = [234, 52, 221, 94, 179, 175, 219, 114];
 
 /// Bins in one array, from `BINS_PER_ARRAY`.
 const BINS_PER_ARRAY: i64 = 70;
@@ -130,6 +132,11 @@ fn bin_offset(bin_id: i32) -> usize {
 
 fn pool_pda(mint_a: Address, mint_b: Address) -> Address {
     Address::find_program_address(&[b"pool", mint_a.as_ref(), mint_b.as_ref()], &PROGRAM_ID).0
+}
+
+/// A pool's in-flight authority rotation, at `[b"pending-authority", pool]`.
+fn pending_authority_pda(pool: Address) -> Address {
+    Address::find_program_address(&[b"pending-authority", pool.as_ref()], &PROGRAM_ID).0
 }
 
 fn bin_array_pda(pool: Address, index: i64) -> Address {
@@ -509,31 +516,53 @@ impl Instructions {
         }
     }
 
-    fn set_authority(pool: Address, authority: Address, new_authority: Address) -> Instruction {
+    /// Step one: the current authority names a successor. The role does not
+    /// move here - `accept_authority` is what moves it.
+    fn propose_authority(
+        pool: Address,
+        authority: Address,
+        new_authority: Address,
+        delay_slots: u64,
+    ) -> Instruction {
         Instruction {
             program_id: PROGRAM_ID,
             accounts: vec![
-                AccountMeta::new(pool, false),
-                AccountMeta::new_readonly(authority, true),
+                AccountMeta::new_readonly(pool, false),
+                AccountMeta::new(authority, true),
+                AccountMeta::new(pending_authority_pda(pool), false),
+                AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
             ],
             data: {
-                let mut data = IX_SET_AUTHORITY.to_vec();
+                let mut data = IX_PROPOSE_AUTHORITY.to_vec();
                 data.extend_from_slice(new_authority.as_ref());
+                data.extend_from_slice(&delay_slots.to_le_bytes());
                 data
             },
         }
     }
 
-    /// The same rotation with the wired pool's oracle accounts appended. A pool
+    /// Step two: the successor signs, at or after the proposal's effective slot.
+    fn accept_authority(pool: Address, new_authority: Address) -> Instruction {
+        Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![
+                AccountMeta::new(pool, false),
+                AccountMeta::new(pending_authority_pda(pool), false),
+                AccountMeta::new(new_authority, true),
+            ],
+            data: IX_ACCEPT_AUTHORITY.to_vec(),
+        }
+    }
+
+    /// The same acceptance with the wired pool's oracle accounts appended. A pool
     /// that carries an oracle requires these; the handler CPIs `set_owner` so
-    /// the unpause owner follows the new authority.
-    fn set_authority_wired(
+    /// the unpause owner follows the successor.
+    fn accept_authority_wired(
         pool: Address,
-        authority: Address,
         new_authority: Address,
         oracle_state: Address,
     ) -> Instruction {
-        let mut instruction = Instructions::set_authority(pool, authority, new_authority);
+        let mut instruction = Instructions::accept_authority(pool, new_authority);
         instruction
             .accounts
             .push(AccountMeta::new(oracle_state, false));
@@ -541,6 +570,20 @@ impl Instructions {
             .accounts
             .push(AccountMeta::new_readonly(ORACLE_PROGRAM_ID, false));
         instruction
+    }
+
+    /// The recoverable path: the current authority withdraws the proposal.
+    #[allow(dead_code)]
+    fn cancel_authority_proposal(pool: Address, authority: Address) -> Instruction {
+        Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![
+                AccountMeta::new_readonly(pool, false),
+                AccountMeta::new(authority, true),
+                AccountMeta::new(pending_authority_pda(pool), false),
+            ],
+            data: IX_CANCEL_AUTHORITY_PROPOSAL.to_vec(),
+        }
     }
 }
 
@@ -989,10 +1032,11 @@ fn only_the_authority_can_pause_the_pool_and_a_pause_never_traps_liquidity() {
     send(&mut f.svm, &f.payer, &[instruction]);
     assert_eq!(f.balance_a(), FUNDS);
 
-    // The default pubkey is refused: `has_one = authority` could never be
-    // satisfied again, so the pool would be left with no way to pause or
-    // rotate - the same guard kyc_gate and transfer_hook apply.
-    let instruction = Instructions::set_authority(f.pool, f.payer.pubkey(), Address::default());
+    // The default pubkey is refused at proposal time: `has_one = authority`
+    // could never be satisfied again, so the pool would be left with no way to
+    // pause or rotate - the same guard kyc_gate and transfer_hook apply.
+    let instruction =
+        Instructions::propose_authority(f.pool, f.payer.pubkey(), Address::default(), 0);
     let (code, _) = send_error_logs(&mut f.svm, &f.payer, &[instruction]);
     assert_eq!(code, ERR_INVALID_AUTHORITY);
     assert_eq!(
@@ -1001,10 +1045,26 @@ fn only_the_authority_can_pause_the_pool_and_a_pause_never_traps_liquidity() {
         "a refused rotation changes nothing"
     );
 
-    // The role can be rotated onto a new key, and the old one loses it.
+    // A proposal alone moves nothing: the role stays with the current authority
+    // until the successor accepts.
     let new_authority = Keypair::new();
-    let instruction = Instructions::set_authority(f.pool, f.payer.pubkey(), new_authority.pubkey());
+    let instruction =
+        Instructions::propose_authority(f.pool, f.payer.pubkey(), new_authority.pubkey(), 0);
     send(&mut f.svm, &f.payer, &[instruction]);
+    assert_eq!(
+        address_at(&data_of(&f.svm, f.pool), POOL_AUTHORITY),
+        f.payer.pubkey(),
+        "the role does not move until the successor accepts"
+    );
+
+    // The successor signs the acceptance; only then is the role transferred.
+    let instruction = Instructions::accept_authority(f.pool, new_authority.pubkey());
+    send_with(
+        &mut f.svm,
+        &f.payer,
+        &[&f.payer, &new_authority],
+        &[instruction],
+    );
     assert_eq!(
         address_at(&data_of(&f.svm, f.pool), POOL_AUTHORITY),
         new_authority.pubkey()
@@ -1119,7 +1179,8 @@ fn a_wired_pool_gates_its_swaps_on_the_oracle_it_created_with_the_pool() {
 
 /// Rotating a pool authority used to leave `OracleState.owner` on the old key,
 /// so the rotated-out key kept the only unpause power and the new authority had
-/// none. `set_authority` now CPIs `oracle::set_owner` with the pool PDA signing.
+/// none. `accept_authority` now CPIs `oracle::set_owner` with the pool PDA
+/// signing, so the unpause owner moves only once the successor has accepted.
 #[test]
 fn rotating_a_wired_pools_authority_moves_the_oracle_unpause_owner() {
     let mut f = setup(
@@ -1137,22 +1198,36 @@ fn rotating_a_wired_pools_authority_moves_the_oracle_unpause_owner() {
 
     let new_authority = Keypair::new();
 
-    // A wired pool must pass its oracle accounts: silently skipping the CPI is
-    // exactly the stale-owner behaviour this test exists to prevent.
-    let missing = Instructions::set_authority(f.pool, f.payer.pubkey(), new_authority.pubkey());
-    assert_eq!(
-        send_error(&mut f.svm, &f.payer, &[missing]),
-        ERR_WRONG_ORACLE_STATE
-    );
+    // Proposing needs nothing from the oracle...
+    let propose =
+        Instructions::propose_authority(f.pool, f.payer.pubkey(), new_authority.pubkey(), 0);
+    send(&mut f.svm, &f.payer, &[propose]);
+
+    // ...but a wired pool must pass its oracle accounts on acceptance: silently
+    // skipping the CPI is exactly the stale-owner behaviour this test exists to
+    // prevent.
+    let missing = Instructions::accept_authority(f.pool, new_authority.pubkey());
+    let (code, _) =
+        send_error_logs_with(&mut f.svm, &f.payer, &[&f.payer, &new_authority], &[missing]);
+    assert_eq!(code, ERR_WRONG_ORACLE_STATE);
     assert_eq!(
         address_at(&data_of(&f.svm, oracle), STATE_OWNER),
         f.payer.pubkey(),
         "a refused rotation changes nothing"
     );
+    assert_eq!(
+        address_at(&data_of(&f.svm, f.pool), POOL_AUTHORITY),
+        f.payer.pubkey(),
+        "the role does not move on a refused acceptance"
+    );
 
-    let rotate =
-        Instructions::set_authority_wired(f.pool, f.payer.pubkey(), new_authority.pubkey(), oracle);
-    send(&mut f.svm, &f.payer, &[rotate]);
+    let rotate = Instructions::accept_authority_wired(f.pool, new_authority.pubkey(), oracle);
+    send_with(
+        &mut f.svm,
+        &f.payer,
+        &[&f.payer, &new_authority],
+        &[rotate],
+    );
 
     assert_eq!(
         address_at(&data_of(&f.svm, f.pool), POOL_AUTHORITY),

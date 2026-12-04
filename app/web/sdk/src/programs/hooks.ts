@@ -43,15 +43,24 @@ export function createHooksModule(ctx: SdkContext) {
 
     // ------------------------------------------------- whitelist governance
 
-    /** One-time transfer-hook setup, upgrade authority only. */
-    initialize: (authority: PublicKey, tx?: TxOptions) =>
-      sendBuilt(ctx, transferHookInitialize(authority), tx),
+    /** One-time transfer-hook setup for one mint, upgrade authority only. */
+    initialize: (authority: PublicKey, mint: PublicKey, tx?: TxOptions) =>
+      sendBuilt(ctx, transferHookInitialize(authority, mint), tx),
 
-    /** Publishes a new whitelist root; a hex string or the raw 32 bytes. */
-    updateRoot: (authority: PublicKey, root: Uint8Array | string, tx?: TxOptions) =>
+    /** Publishes a mint's new whitelist root; a hex string or the raw 32 bytes. */
+    updateRoot: (
+      authority: PublicKey,
+      mint: PublicKey,
+      root: Uint8Array | string,
+      tx?: TxOptions,
+    ) =>
       sendBuilt(
         ctx,
-        transferHookUpdateRoot(authority, typeof root === 'string' ? hexToBytes(root) : root),
+        transferHookUpdateRoot(
+          authority,
+          mint,
+          typeof root === 'string' ? hexToBytes(root) : root,
+        ),
         tx,
       ),
 
@@ -61,48 +70,55 @@ export function createHooksModule(ctx: SdkContext) {
      */
     setWhitelistEntry: (
       authority: PublicKey,
+      mint: PublicKey,
       owner: PublicKey,
       proof: Uint8Array[],
       tx?: TxOptions,
-    ) => sendBuilt(ctx, transferHookSetWhitelistEntry(authority, owner, proof), tx),
+    ) => sendBuilt(ctx, transferHookSetWhitelistEntry(authority, mint, owner, proof), tx),
 
     /** Registers or refreshes up to eight entries, all against the live root. */
     setWhitelistEntriesBatch: (
       authority: PublicKey,
+      mint: PublicKey,
       entries: TransferHookWhitelistEntryInput[],
       tx?: TxOptions,
-    ) => sendBuilt(ctx, transferHookSetWhitelistEntriesBatch(authority, entries), tx),
+    ) => sendBuilt(ctx, transferHookSetWhitelistEntriesBatch(authority, mint, entries), tx),
 
-    closeWhitelistEntry: (authority: PublicKey, owner: PublicKey, tx?: TxOptions) =>
-      sendBuilt(ctx, transferHookCloseWhitelistEntry(authority, owner), tx),
+    closeWhitelistEntry: (authority: PublicKey, mint: PublicKey, owner: PublicKey, tx?: TxOptions) =>
+      sendBuilt(ctx, transferHookCloseWhitelistEntry(authority, mint, owner), tx),
 
     /** Closes up to eight entries in one transaction, refunding all their rent. */
-    closeWhitelistEntriesBatch: (authority: PublicKey, owners: PublicKey[], tx?: TxOptions) =>
-      sendBuilt(ctx, transferHookCloseWhitelistEntriesBatch(authority, owners), tx),
+    closeWhitelistEntriesBatch: (
+      authority: PublicKey,
+      mint: PublicKey,
+      owners: PublicKey[],
+      tx?: TxOptions,
+    ) => sendBuilt(ctx, transferHookCloseWhitelistEntriesBatch(authority, mint, owners), tx),
 
-    setPaused: (authority: PublicKey, paused: boolean, tx?: TxOptions) =>
-      sendBuilt(ctx, transferHookSetPaused(authority, paused), tx),
+    setPaused: (authority: PublicKey, mint: PublicKey, paused: boolean, tx?: TxOptions) =>
+      sendBuilt(ctx, transferHookSetPaused(authority, mint, paused), tx),
 
     /** Starts a two-step rotation of the whitelist authority. */
     proposeAuthority: (
       currentAuthority: PublicKey,
+      mint: PublicKey,
       newAuthority: PublicKey,
       delaySlots: bigint,
       tx?: TxOptions,
     ) =>
       sendBuilt(
         ctx,
-        transferHookProposeAuthority(currentAuthority, newAuthority, delaySlots),
+        transferHookProposeAuthority(currentAuthority, mint, newAuthority, delaySlots),
         tx,
       ),
 
     /** Completes the pending rotation; the successor signs. */
-    acceptAuthority: (successor: PublicKey, tx?: TxOptions) =>
-      sendBuilt(ctx, transferHookAcceptAuthority(successor), tx),
+    acceptAuthority: (successor: PublicKey, mint: PublicKey, tx?: TxOptions) =>
+      sendBuilt(ctx, transferHookAcceptAuthority(successor, mint), tx),
 
     /** Undoes a pending rotation before it is accepted. */
-    cancelAuthorityProposal: (currentAuthority: PublicKey, tx?: TxOptions) =>
-      sendBuilt(ctx, transferHookCancelAuthorityProposal(currentAuthority), tx),
+    cancelAuthorityProposal: (currentAuthority: PublicKey, mint: PublicKey, tx?: TxOptions) =>
+      sendBuilt(ctx, transferHookCancelAuthorityProposal(currentAuthority, mint), tx),
 
     /** Registers a mint's extra-account-metas so Token-2022 resolves its hook. */
     initExtraAccountMetaList: (payer: PublicKey, rwaMint: PublicKey, tx?: TxOptions) =>
@@ -128,9 +144,9 @@ export function createHooksModule(ctx: SdkContext) {
 
     authorityPda: hookAuthority,
     entryPda: transferHookWhitelistEntry,
-    config: () => accounts.hookConfig(transferHookConfig()),
-    whitelistEntry: (owner: PublicKey) =>
-      accounts.account(transferHookWhitelistEntry(owner)),
+    config: (mint: PublicKey) => accounts.hookConfig(transferHookConfig(mint)),
+    whitelistEntry: (mint: PublicKey, owner: PublicKey) =>
+      accounts.account(transferHookWhitelistEntry(mint, owner)),
   }
 }
 

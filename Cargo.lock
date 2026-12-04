@@ -497,6 +497,7 @@ dependencies = [
  "kyc_gate",
  "math_core",
  "oracle",
+ "program_governance",
  "solana-program",
 ]
 
@@ -699,6 +700,7 @@ dependencies = [
  "kyc_gate",
  "math_core",
  "oracle",
+ "program_governance",
  "solana-program",
 ]
 
@@ -1038,6 +1040,7 @@ dependencies = [
  "kyc_gate",
  "math_core",
  "oracle",
+ "program_governance",
  "solana-program",
 ]
 
@@ -2977,6 +2980,7 @@ dependencies = [
  "kyc_gate",
  "math_core",
  "oracle",
+ "program_governance",
  "solana-program",
 ]
 

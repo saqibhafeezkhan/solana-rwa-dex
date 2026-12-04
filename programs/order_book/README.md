@@ -361,11 +361,39 @@ order's owner.
 Refused while the order is still live (`OrderNotExpired`); not blocked by KYC or
 a pause, because cleanup is an exit.
 
-### 6. `set_paused(paused: bool)` / `set_authority(new_authority: Pubkey)`
+### 6. `set_paused(paused: bool)`
 
 Book-authority only (`has_one = authority`). Pausing refuses new orders and
-fills; cancellations stay open. The default pubkey cannot be installed as the
-authority (`InvalidAuthority`).
+fills; cancellations stay open.
+
+### 6b. `propose_authority` / `accept_authority` / `cancel_authority_proposal` (P16)
+
+Rotates the book's admin key in two steps, so a wrong-but-valid successor stays
+recoverable and a multisig migration needs no program upgrade.
+
+```rust
+pub fn propose_authority(
+    ctx: Context<ProposeAuthority>,
+    new_authority: Pubkey,
+    delay_slots: u64,
+) -> Result<()>
+pub fn accept_authority(ctx: Context<AcceptAuthority>) -> Result<()>
+pub fn cancel_authority_proposal(ctx: Context<CancelAuthorityProposal>) -> Result<()>
+```
+
+* **`propose_authority`** — the current `book.authority` signs and pays the rent
+  for `[b"pending-authority", book]`, recording `new_authority` and
+  `effective_slot = clock.slot + delay_slots`. `delay_slots` is bounded by
+  `program_governance::MAX_DELAY_SLOTS` (`DelayTooLong`), and
+  `Pubkey::default()` is refused (`InvalidAuthority`). The role does **not**
+  change here.
+* **`accept_authority`** — must be signed by the pending successor
+  (`Unauthorized` otherwise) at or after `effective_slot` (`ProposalNotReady`),
+  then writes `book.authority` and closes the pending account.
+* **`cancel_authority_proposal`** — the current authority withdraws a pending
+  proposal before it is accepted; the rent returns to the signer.
+* **One proposal per book** — a second `propose_authority` fails while the PDA
+  exists. The pending PDA is keyed by the book, not the program.
 
 ### Rail accounts and sentinels
 
@@ -684,7 +712,9 @@ exist nowhere else once the transaction lands.
 | `OrderCancelled` | `cancel_order` | `book`, `order`, `maker`, `order_id`, `refund` |
 | `OrderExpiredClosed` | `close_expired_order` | `book`, `order`, `maker`, `order_id`, `refund` |
 | `PausedSet` | `set_paused` | `book`, `paused` |
-| `AuthorityUpdated` | `set_authority` | `book`, `previous`, `current` |
+| `AuthorityProposed` | `propose_authority` | `book`, `current`, `pending`, `effective_slot` |
+| `AuthorityProposalCancelled` | `cancel_authority_proposal` | `book`, `pending` |
+| `AuthorityUpdated` | `accept_authority` | `book`, `previous`, `current` |
 
 `OrderFilled.settlement_routed` mirrors whether the proceeds went into the T+N
 escrow; when it is true the same `trade_id` appears in `hooks::SwapRouted` and

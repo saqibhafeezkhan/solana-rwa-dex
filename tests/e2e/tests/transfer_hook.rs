@@ -4,6 +4,10 @@
 //! (dual proofs during a transfer). This suite covers the instructions an
 //! operator calls around that: the upgrade-authority-gated init, publishing a
 //! root, writing an institution's entry, and closing it again.
+//!
+//! Every instruction is **per mint**: the config PDA is `[b"config", mint]` and
+//! an entry is `[b"whitelist", mint, owner]`, so one hook deployment serves many
+//! issuers without sharing a root or a pause flag.
 
 mod common;
 
@@ -19,18 +23,26 @@ const IX_SET_WHITELIST_ENTRY: [u8; 8] = [178, 251, 88, 181, 179, 221, 17, 4];
 const IX_CLOSE_WHITELIST_ENTRY: [u8; 8] = [71, 39, 46, 83, 231, 156, 154, 203];
 const IX_SET_WHITELIST_ENTRIES_BATCH: [u8; 8] = [41, 55, 7, 188, 255, 68, 245, 148];
 const IX_CLOSE_WHITELIST_ENTRIES_BATCH: [u8; 8] = [252, 107, 55, 230, 58, 152, 61, 193];
+const IX_PUBLISH_ROOT: [u8; 8] = [50, 189, 35, 212, 180, 100, 87, 25];
+const IX_SET_PAUSED: [u8; 8] = [91, 60, 125, 192, 176, 225, 166, 218];
 
 const ERR_DUPLICATE_IN_BATCH: u32 = 6014;
 
-/// `WhitelistEntry.owner` (discriminator, then the owner key).
+/// `WhitelistEntry` layout: discriminator, owner, mint, depth, proof.
 const ENTRY_OWNER: usize = 8;
+const ENTRY_MINT: usize = 40;
 
-fn config_pda() -> Address {
-    Address::find_program_address(&[b"config"], &PROGRAM_ID).0
+/// `Config` layout: discriminator, authority, mint, root, bump, paused.
+const CONFIG_MINT: usize = 40;
+const CONFIG_ROOT: usize = 72;
+const CONFIG_PAUSED: usize = 105;
+
+fn config_pda(mint: Address) -> Address {
+    Address::find_program_address(&[b"config", mint.as_ref()], &PROGRAM_ID).0
 }
 
-fn entry_pda(owner: Address) -> Address {
-    Address::find_program_address(&[b"whitelist", owner.as_ref()], &PROGRAM_ID).0
+fn entry_pda(mint: Address, owner: Address) -> Address {
+    Address::find_program_address(&[b"whitelist", mint.as_ref(), owner.as_ref()], &PROGRAM_ID).0
 }
 
 /// `keccak(0x00 || pubkey)`, the leaf the program folds.
@@ -54,12 +66,14 @@ fn parent_hash(left: [u8; 32], right: [u8; 32]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-fn initialize_config(svm: &mut LiteSVM, authority: &Keypair) {
+fn initialize_config(svm: &mut LiteSVM, authority: &Keypair, mint: Address) {
+    create_mint(svm, authority.pubkey(), mint, 6);
     let init = Instruction {
         program_id: PROGRAM_ID,
         accounts: vec![
-            AccountMeta::new(config_pda(), false),
             AccountMeta::new(authority.pubkey(), true),
+            AccountMeta::new_readonly(mint, false),
+            AccountMeta::new(config_pda(mint), false),
             AccountMeta::new_readonly(program_data_pda(PROGRAM_ID), false),
             AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
         ],
@@ -68,13 +82,14 @@ fn initialize_config(svm: &mut LiteSVM, authority: &Keypair) {
     send(svm, authority, &[init]);
 }
 
-fn update_root_ix(authority: &Keypair, root: [u8; 32]) -> Instruction {
+fn update_root_ix(authority: &Keypair, mint: Address, root: [u8; 32]) -> Instruction {
     let mut data = IX_UPDATE_ROOT.to_vec();
     data.extend_from_slice(&root);
     Instruction {
         program_id: PROGRAM_ID,
         accounts: vec![
-            AccountMeta::new(config_pda(), false),
+            AccountMeta::new_readonly(mint, false),
+            AccountMeta::new(config_pda(mint), false),
             AccountMeta::new_readonly(authority.pubkey(), true),
         ],
         data,
@@ -91,17 +106,22 @@ fn batch_registers_and_closes_whitelist_entries() {
     let authority = Keypair::new();
     svm.airdrop(&authority.pubkey(), LAMPORTS).unwrap();
     set_upgrade_authority(&mut svm, PROGRAM_ID, authority.pubkey());
-    initialize_config(&mut svm, &authority);
+    let mint = Keypair::new().pubkey();
+    initialize_config(&mut svm, &authority, mint);
 
     let institution_a = Keypair::new().pubkey();
     let institution_b = Keypair::new().pubkey();
     let leaf_a = leaf_hash(institution_a);
     let leaf_b = leaf_hash(institution_b);
     let root = parent_hash(leaf_a, leaf_b);
-    send(&mut svm, &authority, &[update_root_ix(&authority, root)]);
+    send(
+        &mut svm,
+        &authority,
+        &[update_root_ix(&authority, mint, root)],
+    );
 
-    let entry_a = entry_pda(institution_a);
-    let entry_b = entry_pda(institution_b);
+    let entry_a = entry_pda(mint, institution_a);
+    let entry_b = entry_pda(mint, institution_b);
 
     // A duplicate owner is a caller bug, not a retry.
     let mut duplicate_data = IX_SET_WHITELIST_ENTRIES_BATCH.to_vec();
@@ -114,7 +134,8 @@ fn batch_registers_and_closes_whitelist_entries() {
     let duplicate = Instruction {
         program_id: PROGRAM_ID,
         accounts: vec![
-            AccountMeta::new_readonly(config_pda(), false),
+            AccountMeta::new_readonly(mint, false),
+            AccountMeta::new_readonly(config_pda(mint), false),
             AccountMeta::new(authority.pubkey(), true),
             AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
             AccountMeta::new_readonly(institution_a, false),
@@ -141,7 +162,8 @@ fn batch_registers_and_closes_whitelist_entries() {
     let set = Instruction {
         program_id: PROGRAM_ID,
         accounts: vec![
-            AccountMeta::new_readonly(config_pda(), false),
+            AccountMeta::new_readonly(mint, false),
+            AccountMeta::new_readonly(config_pda(mint), false),
             AccountMeta::new(authority.pubkey(), true),
             AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
             AccountMeta::new_readonly(institution_a, false),
@@ -156,6 +178,7 @@ fn batch_registers_and_closes_whitelist_entries() {
         address_at(&data_of(&svm, entry_a), ENTRY_OWNER),
         institution_a
     );
+    assert_eq!(address_at(&data_of(&svm, entry_a), ENTRY_MINT), mint);
     assert_eq!(
         address_at(&data_of(&svm, entry_b), ENTRY_OWNER),
         institution_b
@@ -165,7 +188,8 @@ fn batch_registers_and_closes_whitelist_entries() {
     let close = Instruction {
         program_id: PROGRAM_ID,
         accounts: vec![
-            AccountMeta::new_readonly(config_pda(), false),
+            AccountMeta::new_readonly(mint, false),
+            AccountMeta::new_readonly(config_pda(mint), false),
             AccountMeta::new(authority.pubkey(), true),
             AccountMeta::new(entry_a, false),
             AccountMeta::new(entry_b, false),
@@ -185,43 +209,29 @@ fn root_publication_entry_lifecycle_and_close() {
     let authority = Keypair::new();
     svm.airdrop(&authority.pubkey(), LAMPORTS).unwrap();
     set_upgrade_authority(&mut svm, PROGRAM_ID, authority.pubkey());
-
-    let init = Instruction {
-        program_id: PROGRAM_ID,
-        accounts: vec![
-            AccountMeta::new(config_pda(), false),
-            AccountMeta::new(authority.pubkey(), true),
-            AccountMeta::new_readonly(program_data_pda(PROGRAM_ID), false),
-            AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
-        ],
-        data: IX_INITIALIZE.to_vec(),
-    };
-    send(&mut svm, &authority, &[init]);
-    assert!(exists(&svm, config_pda()));
+    let mint = Keypair::new().pubkey();
+    initialize_config(&mut svm, &authority, mint);
+    assert!(exists(&svm, config_pda(mint)));
+    assert_eq!(address_at(&data_of(&svm, config_pda(mint)), CONFIG_MINT), mint);
 
     // A single-member tree: the root is the institution's leaf and its proof is
     // empty. `update_root` rejects the zero root, so this is the live tree.
     let institution = Keypair::new().pubkey();
     let root = leaf_hash(institution);
-    let mut data = IX_UPDATE_ROOT.to_vec();
-    data.extend_from_slice(&root);
-    let update = Instruction {
-        program_id: PROGRAM_ID,
-        accounts: vec![
-            AccountMeta::new(config_pda(), false),
-            AccountMeta::new_readonly(authority.pubkey(), true),
-        ],
-        data,
-    };
-    send(&mut svm, &authority, &[update]);
+    send(
+        &mut svm,
+        &authority,
+        &[update_root_ix(&authority, mint, root)],
+    );
 
-    let entry = entry_pda(institution);
+    let entry = entry_pda(mint, institution);
     let mut data = IX_SET_WHITELIST_ENTRY.to_vec();
     data.extend_from_slice(&0u32.to_le_bytes()); // empty proof
     let set = Instruction {
         program_id: PROGRAM_ID,
         accounts: vec![
-            AccountMeta::new_readonly(config_pda(), false),
+            AccountMeta::new_readonly(mint, false),
+            AccountMeta::new_readonly(config_pda(mint), false),
             AccountMeta::new(authority.pubkey(), true),
             AccountMeta::new_readonly(institution, false),
             AccountMeta::new(entry, false),
@@ -238,7 +248,8 @@ fn root_publication_entry_lifecycle_and_close() {
     let close = Instruction {
         program_id: PROGRAM_ID,
         accounts: vec![
-            AccountMeta::new_readonly(config_pda(), false),
+            AccountMeta::new_readonly(mint, false),
+            AccountMeta::new_readonly(config_pda(mint), false),
             AccountMeta::new(stranger.pubkey(), true),
             AccountMeta::new_readonly(institution, false),
             AccountMeta::new(entry, false),
@@ -253,7 +264,8 @@ fn root_publication_entry_lifecycle_and_close() {
     let close = Instruction {
         program_id: PROGRAM_ID,
         accounts: vec![
-            AccountMeta::new_readonly(config_pda(), false),
+            AccountMeta::new_readonly(mint, false),
+            AccountMeta::new_readonly(config_pda(mint), false),
             AccountMeta::new(authority.pubkey(), true),
             AccountMeta::new_readonly(institution, false),
             AccountMeta::new(entry, false),
@@ -263,4 +275,70 @@ fn root_publication_entry_lifecycle_and_close() {
     send(&mut svm, &authority, &[close]);
     assert!(!exists(&svm, entry));
     assert!(svm.get_account(&authority.pubkey()).unwrap().lamports > before);
+}
+
+/// The point of the per-mint config: two issuers share this hook deployment but
+/// not a root, a pause flag or an authority. Pausing one mint must leave the
+/// other trading, which is what a single `[b"config"]` PDA could not do.
+#[test]
+fn one_mints_pause_and_root_do_not_touch_another() {
+    let mut svm = LiteSVM::new();
+    load_program(&mut svm, PROGRAM_ID, "transfer_hook");
+    let authority = Keypair::new();
+    svm.airdrop(&authority.pubkey(), LAMPORTS).unwrap();
+    set_upgrade_authority(&mut svm, PROGRAM_ID, authority.pubkey());
+
+    let mint_a = Keypair::new().pubkey();
+    let mint_b = Keypair::new().pubkey();
+    initialize_config(&mut svm, &authority, mint_a);
+    initialize_config(&mut svm, &authority, mint_b);
+
+    assert_ne!(config_pda(mint_a), config_pda(mint_b));
+
+    // Publish a root for A, with the pause applied atomically.
+    let institution = Keypair::new().pubkey();
+    let mut data = IX_PUBLISH_ROOT.to_vec();
+    data.extend_from_slice(&leaf_hash(institution));
+    data.push(1); // paused
+    let publish = Instruction {
+        program_id: PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new_readonly(mint_a, false),
+            AccountMeta::new(config_pda(mint_a), false),
+            AccountMeta::new_readonly(authority.pubkey(), true),
+        ],
+        data,
+    };
+    send(&mut svm, &authority, &[publish]);
+
+    // A is paused with a live root...
+    let config_a = data_of(&svm, config_pda(mint_a));
+    assert!(bool_at(&config_a, CONFIG_PAUSED));
+    assert_eq!(address_at(&config_a, CONFIG_MINT), mint_a);
+
+    // ...B still has its own config, an empty root and no pause.
+    let config_b = data_of(&svm, config_pda(mint_b));
+    assert_eq!(address_at(&config_b, CONFIG_MINT), mint_b);
+    assert!(!bool_at(&config_b, CONFIG_PAUSED));
+    assert_eq!(&config_b[CONFIG_ROOT..CONFIG_ROOT + 32], &[0u8; 32]);
+
+    // Pausing B is its own instruction and leaves A alone.
+    let set_paused_b = Instruction {
+        program_id: PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new_readonly(mint_b, false),
+            AccountMeta::new(config_pda(mint_b), false),
+            AccountMeta::new_readonly(authority.pubkey(), true),
+        ],
+        data: {
+            // `set_paused(paused: bool)`
+            let mut data = IX_SET_PAUSED.to_vec();
+            data.push(0);
+            data
+        },
+    };
+    send(&mut svm, &authority, &[set_paused_b]);
+
+    assert!(bool_at(&data_of(&svm, config_pda(mint_a)), CONFIG_PAUSED));
+    assert!(!bool_at(&data_of(&svm, config_pda(mint_b)), CONFIG_PAUSED));
 }
