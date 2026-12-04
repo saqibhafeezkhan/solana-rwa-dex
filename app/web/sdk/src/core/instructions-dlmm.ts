@@ -27,6 +27,7 @@ import {
   kycConfig,
   kycMint,
   oracleState,
+  poolPendingAuthority,
   settlementConfig,
   settlementEscrowToken,
   settlementVault,
@@ -325,16 +326,60 @@ export async function dlmmSetPaused(pool: PublicKey, authority: PublicKey, pause
   return ix('set_paused', keys, (w) => w.bool(paused))
 }
 
-export async function dlmmSetAuthority(pool: PublicKey, authority: PublicKey, newAuthority: PublicKey) {
+/**
+ * Starts a two-step rotation of the pool's admin role. The incoming key is
+ * recorded in `[b"pending-authority", pool]` and nothing changes until it
+ * calls `accept_authority`, so a wrong-but-valid successor is recoverable with
+ * `cancel_authority_proposal`.
+ */
+export async function dlmmProposeAuthority(
+  pool: PublicKey,
+  authority: PublicKey,
+  newAuthority: PublicKey,
+  delaySlots: bigint,
+) {
+  const keys: AccountKey[] = [
+    { pubkey: pool, isSigner: false, isWritable: false },
+    { pubkey: authority, isSigner: true, isWritable: true },
+    { pubkey: poolPendingAuthority(pool, DLMM_PROGRAM_ID), isSigner: false, isWritable: true },
+    { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+  ]
+  return ix('propose_authority', keys, (w) => {
+    w.raw(newAuthority.toBytes())
+    w.u64(delaySlots)
+  })
+}
+
+/**
+ * Completes a pending rotation. Must be signed by the incoming authority at or
+ * after the proposal's `effective_slot`; the pending account's rent goes to it.
+ */
+export async function dlmmAcceptAuthority(pool: PublicKey, newAuthority: PublicKey) {
   const keys: AccountKey[] = [
     { pubkey: pool, isSigner: false, isWritable: true },
-    { pubkey: authority, isSigner: true, isWritable: false },
-    // Required when the pool has an oracle: the program CPIs `oracle::set_owner`
-    // so the unpause owner follows the new authority. Ignored when the rail is off.
+    { pubkey: poolPendingAuthority(pool, DLMM_PROGRAM_ID), isSigner: false, isWritable: true },
+    { pubkey: newAuthority, isSigner: true, isWritable: true },
+    // Ignored when the pool has no oracle: the program only reads these two
+    // remaining accounts when `oracle_state` is set, and it CPIs
+    // `oracle::set_owner` from `accept_authority` so the unpause owner follows
+    // the successor only once it has actually accepted.
     { pubkey: oracleState(pool), isSigner: false, isWritable: true },
     { pubkey: ORACLE_PROGRAM_ID, isSigner: false, isWritable: false },
   ]
-  return ix('set_authority', keys, (w) => w.raw(newAuthority.toBytes()))
+  return ix('accept_authority', keys, () => {})
+}
+
+/**
+ * Cancels a pending rotation before it is accepted. Only the current authority
+ * may call this; its rent comes back to the signer.
+ */
+export async function dlmmCancelAuthorityProposal(pool: PublicKey, authority: PublicKey) {
+  const keys: AccountKey[] = [
+    { pubkey: pool, isSigner: false, isWritable: false },
+    { pubkey: authority, isSigner: true, isWritable: true },
+    { pubkey: poolPendingAuthority(pool, DLMM_PROGRAM_ID), isSigner: false, isWritable: true },
+  ]
+  return ix('cancel_authority_proposal', keys, () => {})
 }
 
 

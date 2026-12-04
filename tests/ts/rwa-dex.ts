@@ -39,14 +39,14 @@ function proofBytes(proof: string[]): number[][] {
 }
 
 /**
- * An institution's whitelist entry: `[b"whitelist", owner]` under the hook
+ * An institution's whitelist entry: `[b"whitelist", mint, owner]` under the hook
  * program. Token-2022 derives exactly this address for the sender and the
  * recipient of every transfer, from each token account's `owner` field, which is
  * how the two Merkle proofs reach the hook - there is no instruction-data path.
  */
-function whitelistEntry(programId: PublicKey, owner: PublicKey): PublicKey {
+function whitelistEntry(programId: PublicKey, mint: PublicKey, owner: PublicKey): PublicKey {
   return PublicKey.findProgramAddressSync(
-    [Buffer.from("whitelist"), owner.toBuffer()],
+    [Buffer.from("whitelist"), mint.toBuffer(), owner.toBuffer()],
     programId
   )[0];
 }
@@ -59,6 +59,7 @@ function whitelistEntry(programId: PublicKey, owner: PublicKey): PublicKey {
  */
 function hookAccounts(
   programId: PublicKey,
+  mint: PublicKey,
   sourceOwner: PublicKey,
   destinationOwner: PublicKey,
   extraAccountMetaList: PublicKey,
@@ -69,8 +70,8 @@ function hookAccounts(
     // in the transfer's account list for `invoke` to resolve it.
     { pubkey: programId, isSigner: false, isWritable: false },
     { pubkey: extraAccountMetaList, isSigner: false, isWritable: false },
-    { pubkey: whitelistEntry(programId, sourceOwner), isSigner: false, isWritable: false },
-    { pubkey: whitelistEntry(programId, destinationOwner), isSigner: false, isWritable: false },
+    { pubkey: whitelistEntry(programId, mint, sourceOwner), isSigner: false, isWritable: false },
+    { pubkey: whitelistEntry(programId, mint, destinationOwner), isSigner: false, isWritable: false },
     { pubkey: hookConfig, isSigner: false, isWritable: false },
   ];
 }
@@ -205,32 +206,7 @@ describe("RWA Institutional DEX - Full Lifecycle", () => {
   });
 
   it("Initializes the Transfer Hook and RWA Token", async () => {
-    // 1. Initialize Hook Config PDA
-    [hookConfigPda] = PublicKey.findProgramAddressSync(
-      [Buffer.from("config")],
-      transferHookProgram.programId
-    );
-
-    await transferHookProgram.methods
-      .initialize()
-      .accounts({
-        config: hookConfigPda,
-        authority: wallet.publicKey,
-        programData: programData(transferHookProgram.programId),
-        systemProgram: SystemProgram.programId,
-      })
-      .rpc();
-
-    // 2. Update Merkle Root
-    await transferHookProgram.methods
-      .updateRoot(Array.from(merkleRoot))
-      .accounts({
-        config: hookConfigPda,
-        authority: wallet.publicKey,
-      })
-      .rpc();
-
-    // 3. Create the RWA Token-2022 mint
+    // 1. Create the RWA Token-2022 mint
     //
     // `rwa_mint::create_rwa_mint` is what installs the TransferHook extension
     // (alongside the metadata pointer, permanent delegate and transfer-fee
@@ -259,6 +235,37 @@ describe("RWA Institutional DEX - Full Lifecycle", () => {
         systemProgram: SystemProgram.programId,
       })
       .signers([rwaMint])
+      .rpc();
+
+    // 2. Initialize this mint's whitelist config.
+    //
+    // The config is per mint (`[b"config", mint]`): one hook deployment serves
+    // several issuers, each with its own root, pause flag and authority, so the
+    // mint has to exist before its config is created.
+    [hookConfigPda] = PublicKey.findProgramAddressSync(
+      [Buffer.from("config"), rwaMint.publicKey.toBuffer()],
+      transferHookProgram.programId
+    );
+
+    await transferHookProgram.methods
+      .initialize()
+      .accounts({
+        authority: wallet.publicKey,
+        mint: rwaMint.publicKey,
+        config: hookConfigPda,
+        programData: programData(transferHookProgram.programId),
+        systemProgram: SystemProgram.programId,
+      })
+      .rpc();
+
+    // 3. Publish the Merkle root for this mint.
+    await transferHookProgram.methods
+      .updateRoot(Array.from(merkleRoot))
+      .accounts({
+        mint: rwaMint.publicKey,
+        config: hookConfigPda,
+        authority: wallet.publicKey,
+      })
       .rpc();
 
     // 4. Setup ExtraAccountMetaList (Required for Token-2022 to resolve the Config PDA)
@@ -326,10 +333,11 @@ describe("RWA Institutional DEX - Full Lifecycle", () => {
       await transferHookProgram.methods
         .setWhitelistEntry(proofBytes(proof))
         .accounts({
+          mint: rwaMint.publicKey,
           config: hookConfigPda,
           authority: wallet.publicKey,
           owner,
-          whitelistEntry: whitelistEntry(transferHookProgram.programId, owner),
+          whitelistEntry: whitelistEntry(transferHookProgram.programId, rwaMint.publicKey, owner),
           systemProgram: SystemProgram.programId,
         })
         .rpc();
@@ -337,7 +345,7 @@ describe("RWA Institutional DEX - Full Lifecycle", () => {
 
     // The entries really are on chain, owned by the hook.
     for (const owner of [institutionA.publicKey, institutionB.publicKey]) {
-      const info = await connection.getAccountInfo(whitelistEntry(transferHookProgram.programId, owner));
+      const info = await connection.getAccountInfo(whitelistEntry(transferHookProgram.programId, rwaMint.publicKey, owner));
       assert.isNotNull(info, "whitelist entry should exist");
       assert.equal(info!.owner.toBase58(), transferHookProgram.programId.toBase58());
     }
@@ -374,6 +382,7 @@ describe("RWA Institutional DEX - Full Lifecycle", () => {
       .remainingAccounts(
         hookAccounts(
           transferHookProgram.programId,
+          rwaMint.publicKey,
           institutionA.publicKey,
           institutionB.publicKey,
           extraAccountMetaListPda,
@@ -420,6 +429,7 @@ describe("RWA Institutional DEX - Full Lifecycle", () => {
         .remainingAccounts(
         hookAccounts(
           transferHookProgram.programId,
+          rwaMint.publicKey,
           institutionA.publicKey,
           unauthorizedUser.publicKey,
           extraAccountMetaListPda,
@@ -449,10 +459,11 @@ describe("RWA Institutional DEX - Full Lifecycle", () => {
           bytesToHex(leafHash(institutionA.publicKey)),
         ]))
         .accounts({
+          mint: rwaMint.publicKey,
           config: hookConfigPda,
           authority: wallet.publicKey,
           owner: unauthorizedUser.publicKey,
-          whitelistEntry: whitelistEntry(transferHookProgram.programId, unauthorizedUser.publicKey),
+          whitelistEntry: whitelistEntry(transferHookProgram.programId, rwaMint.publicKey, unauthorizedUser.publicKey),
           systemProgram: SystemProgram.programId,
         })
         .rpc();
@@ -464,7 +475,7 @@ describe("RWA Institutional DEX - Full Lifecycle", () => {
     }
 
     const info = await connection.getAccountInfo(
-      whitelistEntry(transferHookProgram.programId, unauthorizedUser.publicKey)
+      whitelistEntry(transferHookProgram.programId, rwaMint.publicKey, unauthorizedUser.publicKey)
     );
     assert.isNull(info, "a rejected entry must not be left behind");
   });
@@ -488,7 +499,7 @@ describe("RWA Institutional DEX - Full Lifecycle", () => {
         config: hookConfigPda,
         authority: wallet.publicKey,
         owner: institutionA.publicKey,
-        whitelistEntry: whitelistEntry(transferHookProgram.programId, institutionA.publicKey),
+        whitelistEntry: whitelistEntry(transferHookProgram.programId, rwaMint.publicKey, institutionA.publicKey),
         systemProgram: SystemProgram.programId,
       })
       .rpc();
@@ -507,6 +518,7 @@ describe("RWA Institutional DEX - Full Lifecycle", () => {
         })
         .remainingAccounts(        hookAccounts(
           transferHookProgram.programId,
+          rwaMint.publicKey,
           institutionA.publicKey,
           institutionB.publicKey,
           extraAccountMetaListPda,
@@ -564,10 +576,11 @@ describe("RWA Institutional DEX - Full Lifecycle", () => {
       await transferHookProgram.methods
         .setWhitelistEntry(proofBytes(tree.proofFor(owner)))
         .accounts({
+          mint: rwaMint.publicKey,
           config: hookConfigPda,
           authority: wallet.publicKey,
           owner,
-          whitelistEntry: whitelistEntry(transferHookProgram.programId, owner),
+          whitelistEntry: whitelistEntry(transferHookProgram.programId, rwaMint.publicKey, owner),
           systemProgram: SystemProgram.programId,
         })
         .rpc();
@@ -633,6 +646,7 @@ describe("RWA Institutional DEX - Full Lifecycle", () => {
       .remainingAccounts(
         hookAccounts(
           transferHookProgram.programId,
+          rwaMint.publicKey,
           institutionA.publicKey,
           escrowAuthority,
           extraAccountMetaListPda,
@@ -742,6 +756,7 @@ describe("RWA Institutional DEX - Full Lifecycle", () => {
       .remainingAccounts(
         hookAccounts(
           transferHookProgram.programId,
+          rwaMint.publicKey,
           escrowAuthority,
           institutionB.publicKey,
           extraAccountMetaListPda,
@@ -795,6 +810,7 @@ describe("RWA Institutional DEX - Full Lifecycle", () => {
       .remainingAccounts(
         hookAccounts(
           transferHookProgram.programId,
+          rwaMint.publicKey,
           institutionA.publicKey,
           escrowAuthority,
           extraAccountMetaListPda,
@@ -821,6 +837,7 @@ describe("RWA Institutional DEX - Full Lifecycle", () => {
       .remainingAccounts(
         hookAccounts(
           transferHookProgram.programId,
+          rwaMint.publicKey,
           escrowAuthority,
           institutionA.publicKey,
           extraAccountMetaListPda,

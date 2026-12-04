@@ -13,7 +13,9 @@ import {
   clmmCollectFees,
   clmmInitializePool,
   clmmRemoveLiquidity,
-  clmmSetAuthority,
+  clmmAcceptAuthority,
+  clmmCancelAuthorityProposal,
+  clmmProposeAuthority,
   clmmSetPaused,
   clmmSwap,
   clmmTripBreaker,
@@ -54,12 +56,19 @@ export function createClmmModule(ctx: SdkContext) {
     setPaused: (pool: PublicKey, authority: PublicKey, paused: boolean, tx?: TxOptions) =>
       sendBuilt(ctx, clmmSetPaused(pool, authority, paused), tx),
 
-    setAuthority: (
+    proposeAuthority: (
       pool: PublicKey,
       authority: PublicKey,
       newAuthority: PublicKey,
+      delaySlots: bigint,
       tx?: TxOptions,
-    ) => sendBuilt(ctx, clmmSetAuthority(pool, authority, newAuthority), tx),
+    ) => sendBuilt(ctx, clmmProposeAuthority(pool, authority, newAuthority, delaySlots), tx),
+
+    acceptAuthority: (pool: PublicKey, newAuthority: PublicKey, tx?: TxOptions) =>
+      sendBuilt(ctx, clmmAcceptAuthority(pool, newAuthority), tx),
+
+    cancelAuthorityProposal: (pool: PublicKey, authority: PublicKey, tx?: TxOptions) =>
+      sendBuilt(ctx, clmmCancelAuthorityProposal(pool, authority), tx),
 
     /** The same features as instruction builders, without sending. */
     build: {
@@ -70,7 +79,9 @@ export function createClmmModule(ctx: SdkContext) {
       swap: clmmSwap,
       tripBreaker: clmmTripBreaker,
       setPaused: clmmSetPaused,
-      setAuthority: clmmSetAuthority,
+      proposeAuthority: clmmProposeAuthority,
+      acceptAuthority: clmmAcceptAuthority,
+      cancelAuthorityProposal: clmmCancelAuthorityProposal,
     },
 
     // ---------------------------------------------------------------- reads

@@ -47,7 +47,8 @@ import {
   orderBookFillOrder,
   orderBookCancelOrder,
   orderBookCloseExpiredOrder,
-  orderBookSetAuthority,
+  orderBookAcceptAuthority,
+  orderBookProposeAuthority,
   orderBookSetPaused,
   randomTradeId,
   type OrderSide,
@@ -609,15 +610,27 @@ export function OrdersPage() {
                 />
               </Field>
               <ActionButton
-                label="Rotate book authority"
+                label="Propose book authority rotation"
                 variant="secondary"
                 onClick={() => {
                   if (!publicKey || !book.state || !newBookAuthority) return
-                  void send('Rotate order-book authority', [
-                    orderBookSetAuthority(book.state.address, publicKey, newBookAuthority),
+                  void send('Propose order-book authority rotation', [
+                    orderBookProposeAuthority(book.state.address, publicKey, newBookAuthority, 0n),
                   ]).then(() => book.refresh())
                 }}
                 disabled={!isBookAuthority || !newBookAuthority || sampleMode}
+              />
+              {/* Two-step: the role only moves once the successor signs. */}
+              <ActionButton
+                label="Accept rotation (successor)"
+                variant="secondary"
+                onClick={() => {
+                  if (!publicKey || !book.state) return
+                  void send('Accept order-book authority rotation', [
+                    orderBookAcceptAuthority(book.state.address, publicKey),
+                  ]).then(() => book.refresh())
+                }}
+                disabled={!publicKey || sampleMode}
               />
               <ActionButton
                 label={book.state.paused ? 'Resume book' : 'Pause book'}

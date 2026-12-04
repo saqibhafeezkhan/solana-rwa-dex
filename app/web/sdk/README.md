@@ -374,7 +374,9 @@ return the decoded state described under [Reading state](#reading-state);
 | `swap` | `ClmmSwapArgs` |
 | `tripBreaker` | `{ pool }` |
 | `setPaused` | `(pool, authority, paused)` |
-| `setAuthority` | `(pool, authority, newAuthority)` |
+| `proposeAuthority` | `(pool, authority, newAuthority, delaySlots)` |
+| `acceptAuthority` | `(pool, newAuthority)` — signed by the successor, at or after the proposal's `effective_slot` |
+| `cancelAuthorityProposal` | `(pool, authority)` — the recoverable path |
 | `build.*` | one per action, raw builder |
 | `pool(address)` / `poolFor(mintA, mintB)` | decoded pool |
 | `position(address)` / `positionFor(owner, mintA, mintB, lowerTick, upperTick)` | decoded position |
@@ -390,7 +392,7 @@ return the decoded state described under [Reading state](#reading-state);
 | `initializeBinArray` | `DlmmInitializeBinArrayArgs` |
 | `addLiquidity` / `removeLiquidity` / `swap` | the matching args type |
 | `tripBreaker(pool)` | pool address |
-| `setPaused` / `setAuthority` | `(pool, authority, …)` |
+| `setPaused` / `proposeAuthority` / `acceptAuthority` / `cancelAuthorityProposal` | `(pool, authority, …)` — the handshake as CLMM |
 | `build.*` | one per action |
 | `pool(address)` / `poolFor(mintA, mintB)` | decoded pool |
 | `position(address)` / `positionFor(owner, mintA, mintB, binId)` | decoded bin position |
@@ -409,7 +411,7 @@ return the decoded state described under [Reading state](#reading-state);
 | `removeLiquidity` | `MaverickRemoveLiquidityArgs` (includes `hopArrayIndexes`) |
 | `moveBins` | `MaverickMoveBinsArgs` |
 | `swap` | `MaverickSwapArgs` |
-| `tripBreaker` / `setPaused` / `setAuthority` | as above |
+| `tripBreaker` / `setPaused` / `proposeAuthority` / `acceptAuthority` / `cancelAuthorityProposal` | as above |
 | `build.*` | one per action |
 | `pool` / `poolFor` / `position` / `positionFor` / `binArray*` / `binArrayIndexesFor(binId, span?)` / `wiringFor` | as DLMM |
 | `hopsFor(mintA, mintB, binId)` | the move-chain array indexes a removal needs |
@@ -426,7 +428,7 @@ return the decoded state described under [Reading state](#reading-state);
 | `cancelOrder` | `TwammCancelOrderArgs` (includes `prefixOrders`) |
 | `withdrawProceeds` | `TwammWithdrawArgs` |
 | `crank(mintA, mintB)` | reads the pool, derives the expired prefix, executes |
-| `setPaused` / `setAuthority` | as above |
+| `setPaused` / `proposeAuthority` / `acceptAuthority` / `cancelAuthorityProposal` | as above |
 | `build.*` | one per action |
 | `walks.insertion(mintA, mintB, newExpiry)` | for a new order |
 | `walks.expired(mintA, mintB, now?)` | for the crank |
@@ -445,7 +447,7 @@ return the decoded state described under [Reading state](#reading-state);
 | `fillOrder` | `OrderBookFillArgs` |
 | `cancelOrder` | `OrderBookCancelArgs` |
 | `closeExpiredOrder` | `OrderBookCancelArgs` — permissionless after expiry; escrow and rent go to the maker |
-| `setPaused` / `setAuthority` | `(book, authority, …)` |
+| `setPaused` / `proposeAuthority` / `acceptAuthority` / `cancelAuthorityProposal` | `(book, authority, …)` |
 | `build.*` | one per action |
 | `book(address)` / `bookFor(baseMint, quoteMint)` | decoded book |
 | `list(baseMint, quoteMint)` | every resting order on the book (program-account listing) |

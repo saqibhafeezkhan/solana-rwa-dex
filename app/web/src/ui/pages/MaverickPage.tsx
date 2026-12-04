@@ -41,7 +41,8 @@ import {
   maverickInitializePool,
   maverickMoveBins,
   maverickRemoveLiquidity,
-  maverickSetAuthority,
+  maverickAcceptAuthority,
+  maverickProposeAuthority,
   maverickSetPaused,
   maverickSetProtocolFee,
   maverickSwap,
@@ -758,10 +759,25 @@ export function MaverickPage() {
                 disabled={!publicKey}
               />
               <ActionButton
-                label="Rotate authority"
+                label="Propose authority rotation"
                 variant="secondary"
-                onClick={() => void send('Maverick set authority', [maverickSetAuthority(pool.state!.address, publicKey!, new PublicKey(newAuthority))])}
+                onClick={() =>
+                  void send('Maverick propose authority', [
+                    maverickProposeAuthority(pool.state!.address, publicKey!, new PublicKey(newAuthority), 0n),
+                  ])
+                }
                 disabled={!publicKey || !newAuthority}
+              />
+              {/* Two-step: the role only moves once the successor signs. */}
+              <ActionButton
+                label="Accept rotation (successor)"
+                variant="secondary"
+                onClick={() =>
+                  void send('Maverick accept authority', [
+                    maverickAcceptAuthority(pool.state!.address, publicKey!),
+                  ])
+                }
+                disabled={!publicKey}
               />
                               <ActionButton
                   label="Trip circuit breaker"

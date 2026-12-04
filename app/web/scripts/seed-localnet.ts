@@ -89,7 +89,9 @@ import {
   clmmCollectFees,
   clmmInitializePool,
   clmmRemoveLiquidity,
-  clmmSetAuthority,
+  clmmAcceptAuthority,
+  clmmCancelAuthorityProposal,
+  clmmProposeAuthority,
   clmmSetPaused,
   clmmSwap,
   clmmTripBreaker,
@@ -99,7 +101,9 @@ import {
   dlmmInitializeBinArray,
   dlmmInitializePool,
   dlmmRemoveLiquidity,
-  dlmmSetAuthority,
+  dlmmAcceptAuthority,
+  dlmmCancelAuthorityProposal,
+  dlmmProposeAuthority,
   dlmmSetPaused,
   dlmmSwap,
   dlmmTripBreaker,
@@ -110,7 +114,9 @@ import {
   maverickInitializePool,
   maverickMoveBins,
   maverickRemoveLiquidity,
-  maverickSetAuthority,
+  maverickAcceptAuthority,
+  maverickCancelAuthorityProposal,
+  maverickProposeAuthority,
   maverickSetPaused,
   maverickSwap,
   maverickTripBreaker,
@@ -126,7 +132,9 @@ import {
   twammExecuteVirtualOrders,
   twammInitializePool,
   twammRemoveLiquidity,
-  twammSetAuthority,
+  twammAcceptAuthority,
+  twammCancelAuthorityProposal,
+  twammProposeAuthority,
   twammSetPaused,
   twammWithdrawProceeds,
 } from '@rwa-dex/sdk'
@@ -794,12 +802,12 @@ async function seedKyc(context: Context) {
   created.accounts.kycAttestation = ata(authority.publicKey, config.kycMint, TOKEN_2022_PROGRAM_ID).toBase58()
 }
 
-async function seedTransferHook(whitelist: PublicKey[]) {
+async function seedTransferHook(mint: PublicKey, whitelist: PublicKey[]) {
   log('Transfer-hook whitelist')
-  await sendUnlessExists('initialize whitelist config', transferHookConfig(), async () => [
-    await transferHookInitialize(authority.publicKey),
+  await sendUnlessExists('initialize whitelist config', transferHookConfig(mint), async () => [
+    await transferHookInitialize(authority.publicKey, mint),
   ])
-  created.accounts.transferHookConfig = transferHookConfig().toBase58()
+  created.accounts.transferHookConfig = transferHookConfig(mint).toBase58()
 
   // The proofs are always recomputed and reported, even when the root is
   // already on chain: the Assets page asks for them as comma-separated 64-char
@@ -822,11 +830,13 @@ async function seedTransferHook(whitelist: PublicKey[]) {
   }
   created.whitelist.root = Buffer.from(root).toString('hex')
 
-  const config = await readRow(transferHookConfig())
-  const onChainRoot = config.data.subarray(8 + 32, 8 + 64)
+  const config = await readRow(transferHookConfig(mint))
+  const onChainRoot = config.data.subarray(8 + 32 + 32, 8 + 32 + 32 + 32)
   const rootChanged = !Buffer.from(onChainRoot).equals(Buffer.from(root))
   if (rootChanged) {
-    await send('publish whitelist root', [await transferHookUpdateRoot(authority.publicKey, root)])
+    await send('publish whitelist root', [
+      await transferHookUpdateRoot(authority.publicKey, mint, root),
+    ])
   } else {
     step('whitelist root already published')
   }
@@ -844,11 +854,13 @@ async function seedTransferHook(whitelist: PublicKey[]) {
   for (const [index, { wallet }] of members.entries()) {
     const proof = await merkleProof(leaves, index)
     const label = `whitelist entry ${wallet.toBase58()}`
-    const write = async () => [await transferHookSetWhitelistEntry(authority.publicKey, wallet, proof)]
+    const write = async () => [
+      await transferHookSetWhitelistEntry(authority.publicKey, mint, wallet, proof),
+    ]
     if (rootChanged) {
       await send(label, await write())
     } else {
-      await sendUnlessExists(label, transferHookWhitelistEntry(wallet), write)
+      await sendUnlessExists(label, transferHookWhitelistEntry(mint, wallet), write)
     }
   }
 }
@@ -1548,21 +1560,43 @@ async function exerciseAll(context: Context, pools: PoolAddresses) {
     return 'paused true → false'
   })
 
-  await attempt('CLMM set_authority rotate → restore', async () => {
+  await attempt('CLMM propose → accept authority (round trip)', async () => {
     const temp = Keypair.generate()
-    await send('  CLMM set_authority (temp)', [
-      await clmmSetAuthority(pools.clmm, authority.publicKey, temp.publicKey),
+    await send('  CLMM propose_authority (temp)', [
+      await clmmProposeAuthority(pools.clmm, authority.publicKey, temp.publicKey, 0n),
     ])
+    if (decodeClmmPool(await readRow(pools.clmm)).authority.equals(temp.publicKey)) {
+      throw new Error('authority changed before the successor accepted')
+    }
+    await send(
+      '  CLMM accept_authority (temp)',
+      [await clmmAcceptAuthority(pools.clmm, temp.publicKey)],
+      [temp],
+    )
     if (!decodeClmmPool(await readRow(pools.clmm)).authority.equals(temp.publicKey)) {
       throw new Error('authority was not rotated')
     }
     await send(
-      '  CLMM set_authority (restore)',
-      [await clmmSetAuthority(pools.clmm, temp.publicKey, authority.publicKey)],
+      '  CLMM propose_authority (restore)',
+      [await clmmProposeAuthority(pools.clmm, temp.publicKey, authority.publicKey, 0n)],
       [temp],
     )
+    await send('  CLMM accept_authority (restore)', [
+      await clmmAcceptAuthority(pools.clmm, authority.publicKey),
+    ])
     if (!decodeClmmPool(await readRow(pools.clmm)).authority.equals(authority.publicKey)) {
       throw new Error('authority was not restored')
+    }
+    // Cancelling before the successor accepts is the whole point of the
+    // handshake: a wrong-but-valid address must not strand the role.
+    await send('  CLMM propose_authority (cancel)', [
+      await clmmProposeAuthority(pools.clmm, authority.publicKey, temp.publicKey, 0n),
+    ])
+    await send('  CLMM cancel_authority_proposal', [
+      await clmmCancelAuthorityProposal(pools.clmm, authority.publicKey),
+    ])
+    if (decodeClmmPool(await readRow(pools.clmm)).authority.equals(temp.publicKey)) {
+      throw new Error('a cancelled proposal moved the authority')
     }
     return 'rotated and restored'
   })
@@ -1624,21 +1658,43 @@ async function exerciseAll(context: Context, pools: PoolAddresses) {
     return 'paused true → false'
   })
 
-  await attempt('DLMM set_authority rotate → restore', async () => {
+  await attempt('DLMM propose → accept authority (round trip)', async () => {
     const temp = Keypair.generate()
-    await send('  DLMM set_authority (temp)', [
-      await dlmmSetAuthority(pools.dlmm, authority.publicKey, temp.publicKey),
+    await send('  DLMM propose_authority (temp)', [
+      await dlmmProposeAuthority(pools.dlmm, authority.publicKey, temp.publicKey, 0n),
     ])
+    if (decodeDlmmPool(await readRow(pools.dlmm)).authority.equals(temp.publicKey)) {
+      throw new Error('authority changed before the successor accepted')
+    }
+    await send(
+      '  DLMM accept_authority (temp)',
+      [await dlmmAcceptAuthority(pools.dlmm, temp.publicKey)],
+      [temp],
+    )
     if (!decodeDlmmPool(await readRow(pools.dlmm)).authority.equals(temp.publicKey)) {
       throw new Error('authority was not rotated')
     }
     await send(
-      '  DLMM set_authority (restore)',
-      [await dlmmSetAuthority(pools.dlmm, temp.publicKey, authority.publicKey)],
+      '  DLMM propose_authority (restore)',
+      [await dlmmProposeAuthority(pools.dlmm, temp.publicKey, authority.publicKey, 0n)],
       [temp],
     )
+    await send('  DLMM accept_authority (restore)', [
+      await dlmmAcceptAuthority(pools.dlmm, authority.publicKey),
+    ])
     if (!decodeDlmmPool(await readRow(pools.dlmm)).authority.equals(authority.publicKey)) {
       throw new Error('authority was not restored')
+    }
+    // Cancelling before the successor accepts is the whole point of the
+    // handshake: a wrong-but-valid address must not strand the role.
+    await send('  DLMM propose_authority (cancel)', [
+      await dlmmProposeAuthority(pools.dlmm, authority.publicKey, temp.publicKey, 0n),
+    ])
+    await send('  DLMM cancel_authority_proposal', [
+      await dlmmCancelAuthorityProposal(pools.dlmm, authority.publicKey),
+    ])
+    if (decodeDlmmPool(await readRow(pools.dlmm)).authority.equals(temp.publicKey)) {
+      throw new Error('a cancelled proposal moved the authority')
     }
     return 'rotated and restored'
   })
@@ -1775,21 +1831,43 @@ async function exerciseAll(context: Context, pools: PoolAddresses) {
     return 'paused true → false'
   })
 
-  await attempt('Maverick set_authority rotate → restore', async () => {
+  await attempt('Maverick propose → accept authority (round trip)', async () => {
     const temp = Keypair.generate()
-    await send('  Maverick set_authority (temp)', [
-      await maverickSetAuthority(pools.maverick, authority.publicKey, temp.publicKey),
+    await send('  Maverick propose_authority (temp)', [
+      await maverickProposeAuthority(pools.maverick, authority.publicKey, temp.publicKey, 0n),
     ])
+    if (decodeMaverickPool(await readRow(pools.maverick)).authority.equals(temp.publicKey)) {
+      throw new Error('authority changed before the successor accepted')
+    }
+    await send(
+      '  Maverick accept_authority (temp)',
+      [await maverickAcceptAuthority(pools.maverick, temp.publicKey)],
+      [temp],
+    )
     if (!decodeMaverickPool(await readRow(pools.maverick)).authority.equals(temp.publicKey)) {
       throw new Error('authority was not rotated')
     }
     await send(
-      '  Maverick set_authority (restore)',
-      [await maverickSetAuthority(pools.maverick, temp.publicKey, authority.publicKey)],
+      '  Maverick propose_authority (restore)',
+      [await maverickProposeAuthority(pools.maverick, temp.publicKey, authority.publicKey, 0n)],
       [temp],
     )
+    await send('  Maverick accept_authority (restore)', [
+      await maverickAcceptAuthority(pools.maverick, authority.publicKey),
+    ])
     if (!decodeMaverickPool(await readRow(pools.maverick)).authority.equals(authority.publicKey)) {
       throw new Error('authority was not restored')
+    }
+    // Cancelling before the successor accepts is the whole point of the
+    // handshake: a wrong-but-valid address must not strand the role.
+    await send('  Maverick propose_authority (cancel)', [
+      await maverickProposeAuthority(pools.maverick, authority.publicKey, temp.publicKey, 0n),
+    ])
+    await send('  Maverick cancel_authority_proposal', [
+      await maverickCancelAuthorityProposal(pools.maverick, authority.publicKey),
+    ])
+    if (decodeMaverickPool(await readRow(pools.maverick)).authority.equals(temp.publicKey)) {
+      throw new Error('a cancelled proposal moved the authority')
     }
     return 'rotated and restored'
   })
@@ -1965,21 +2043,43 @@ async function exerciseAll(context: Context, pools: PoolAddresses) {
     return 'paused true → false'
   })
 
-  await attempt('TWAMM set_authority rotate → restore', async () => {
+  await attempt('TWAMM propose → accept authority (round trip)', async () => {
     const temp = Keypair.generate()
-    await send('  TWAMM set_authority (temp)', [
-      await twammSetAuthority(pools.twamm, authority.publicKey, temp.publicKey),
+    await send('  TWAMM propose_authority (temp)', [
+      await twammProposeAuthority(pools.twamm, authority.publicKey, temp.publicKey, 0n),
     ])
+    if (decodeTwammPool(await readRow(pools.twamm)).authority.equals(temp.publicKey)) {
+      throw new Error('authority changed before the successor accepted')
+    }
+    await send(
+      '  TWAMM accept_authority (temp)',
+      [await twammAcceptAuthority(pools.twamm, temp.publicKey)],
+      [temp],
+    )
     if (!decodeTwammPool(await readRow(pools.twamm)).authority.equals(temp.publicKey)) {
       throw new Error('authority was not rotated')
     }
     await send(
-      '  TWAMM set_authority (restore)',
-      [await twammSetAuthority(pools.twamm, temp.publicKey, authority.publicKey)],
+      '  TWAMM propose_authority (restore)',
+      [await twammProposeAuthority(pools.twamm, temp.publicKey, authority.publicKey, 0n)],
       [temp],
     )
+    await send('  TWAMM accept_authority (restore)', [
+      await twammAcceptAuthority(pools.twamm, authority.publicKey),
+    ])
     if (!decodeTwammPool(await readRow(pools.twamm)).authority.equals(authority.publicKey)) {
       throw new Error('authority was not restored')
+    }
+    // Cancelling before the successor accepts is the whole point of the
+    // handshake: a wrong-but-valid address must not strand the role.
+    await send('  TWAMM propose_authority (cancel)', [
+      await twammProposeAuthority(pools.twamm, authority.publicKey, temp.publicKey, 0n),
+    ])
+    await send('  TWAMM cancel_authority_proposal', [
+      await twammCancelAuthorityProposal(pools.twamm, authority.publicKey),
+    ])
+    if (decodeTwammPool(await readRow(pools.twamm)).authority.equals(temp.publicKey)) {
+      throw new Error('a cancelled proposal moved the authority')
     }
     return 'rotated and restored'
   })
@@ -2029,29 +2129,37 @@ async function exerciseAll(context: Context, pools: PoolAddresses) {
     return 'proposed, accepted, and restored'
   })
 
+  // The whitelist is per mint, so the rotation probes below run against the seeded
+  // RWA mint and leave any other mint's whitelist untouched.
+  const hookMint = new PublicKey(created.mints.rwa)
+
   await attempt('transfer_hook set_paused true → false', async () => {
-    await send('  transfer_hook set_paused (true)', [await transferHookSetPaused(authority.publicKey, true)])
-    await send('  transfer_hook set_paused (false)', [await transferHookSetPaused(authority.publicKey, false)])
+    await send('  transfer_hook set_paused (true)', [
+      await transferHookSetPaused(authority.publicKey, hookMint, true),
+    ])
+    await send('  transfer_hook set_paused (false)', [
+      await transferHookSetPaused(authority.publicKey, hookMint, false),
+    ])
     return 'paused true → false'
   })
 
   await attempt('transfer_hook propose → accept authority → restore', async () => {
     const temp = Keypair.generate()
     await send('  transfer_hook propose_authority (temp)', [
-      await transferHookProposeAuthority(authority.publicKey, temp.publicKey, 0n),
+      await transferHookProposeAuthority(authority.publicKey, hookMint, temp.publicKey, 0n),
     ])
     await send(
       '  transfer_hook accept_authority (temp)',
-      [await transferHookAcceptAuthority(temp.publicKey)],
+      [await transferHookAcceptAuthority(temp.publicKey, hookMint)],
       [temp],
     )
     await send(
       '  transfer_hook propose_authority (restore)',
-      [await transferHookProposeAuthority(temp.publicKey, authority.publicKey, 0n)],
+      [await transferHookProposeAuthority(temp.publicKey, hookMint, authority.publicKey, 0n)],
       [temp],
     )
     await send('  transfer_hook accept_authority (restore)', [
-      await transferHookAcceptAuthority(authority.publicKey),
+      await transferHookAcceptAuthority(authority.publicKey, hookMint),
     ])
     return 'proposed, accepted, and restored'
   })
@@ -2295,7 +2403,7 @@ async function main() {
   // the whole point of it being one fixed PDA: the hook checks both sides of
   // every transfer, so an escrow needs an entry too - but this one entry covers
   // every trade ID, instead of one entry (and one root rotation) per trade.
-  await seedTransferHook([
+  await seedTransferHook(new PublicKey(created.mints.rwa), [
     authority.publicKey,
     context.user,
     context.counterparty,

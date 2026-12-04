@@ -34,6 +34,8 @@ default = []
 [dependencies]
 anchor-lang = { version = "1.2", features = ["init-if-needed"] }
 math_core = { path = "../../libs/math_core" }
+# The shared two-step authority handshake constants and delay bound.
+program_governance = { path = "../../libs/program_governance" }
 anchor-spl = "1.2"
 solana-program = "5.0"
 # The pool-level wiring: order creation CPIs the KYC gate, every instruction

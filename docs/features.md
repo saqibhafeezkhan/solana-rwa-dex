@@ -286,19 +286,25 @@ that this closed).
 
 | Account | Seeds |
 | :--- | :--- |
-| `Config` | `[b"config"]` |
+| `Config` | `[b"config", mint]` |
 | `ExtraAccountMetaList` | `[b"extra-account-metas", mint]` |
-| `WhitelistEntry` | `[b"whitelist", owner]` |
+| `WhitelistEntry` | `[b"whitelist", mint, owner]` |
 
-`Config` is 74 bytes: `authority (32) · merkle_root (32) · bump (1) · paused (1)`.
-`WhitelistEntry` is 681 bytes: `owner (32) · depth (1) · proof (20 × 32)`.
+`Config` is 106 bytes: `authority (32) · mint (32) · merkle_root (32) · bump (1) · paused (1)`.
+`WhitelistEntry` is 713 bytes: `mint (32) · owner (32) · depth (1) · proof (20 × 32)`.
 
-**Verification.** 19 unit tests in `cargo test -p transfer_hook` (the meta list
+**Multi-tenant by mint.** The config is keyed per mint, not per program: one hook
+deployment serves many issuers, each with its own root, pause flag and authority.
+`execute` can only read the config resolved from the mint being transferred, so
+pausing or re-rooting one asset cannot touch another (`one_mints_pause_and_root_do_not_touch_another`
+in the e2e suite pins that).
+
+**Verification.** 21 unit tests in `cargo test -p transfer_hook` (the meta list
 resolving to each side's entry PDA and the config, dual-approval,
 source-only failure, destination-only failure, entry bound to the wrong wallet,
 uninitialized root, paused, un-prefixed proof rejection, duplicate-node tree, tag
 dispatch, zero root, pause, rotation, the write-time gate on
-`set_whitelist_entry`, and the mint check), plus the LiteSVM batch test (`tests/e2e/tests/transfer_hook.rs`) for batch create/refresh, duplicate refusal and batch close.
+`set_whitelist_entry`, and the mint check), plus the LiteSVM tests in `tests/e2e/tests/transfer_hook.rs`: batch create/refresh, duplicate refusal, batch close, and the two-mint isolation case.
 
 **Closed gap — the proofs could not reach `execute`.** Token-2022 builds the
 hook's instruction data itself in
@@ -1379,7 +1385,7 @@ and L-1…L-8, plus positive findings; findings are fixed or explicitly accepted
 | Testing | E2E for all 11 programs | ✅ |
 | Observability | Typed Anchor events across all 11 programs | ✅ |
 | Ops | Batches: `cancel_settlement_batch`, `settle_batch`, `issue_kyc_batch` / `revoke_kyc_batch`, whitelist set/close batches, `mint_to_batch`, `execute_virtual_orders_batch` | ✅ |
-| Safety | Two-step authority handshake + timelock (`transfer_hook`, `kyc_gate`, `settlement`) | ✅ |
+| Safety | Two-step authority handshake + timelock (all eleven programs: program-wide for `transfer_hook`, `kyc_gate`, `settlement`; per pool/book for the four AMMs and `order_book`) | ✅ |
 | Safety | Atomic root + pause publication (`transfer_hook::publish_root`) | ✅ |
 
 ---
@@ -1421,11 +1427,12 @@ a feature:
   afterwards — a live vault keeps the `expiry_slot` it was created with — and it
   is program-wide rather than per trade, because a per-trade window would add an
   argument to every AMM/hooks CPI.
-- **The AMM and order-book authorities still rotate in one step.** The handshake
-  shipped for `transfer_hook`, `kyc_gate` and `settlement`; `clmm`, `dlmm`,
-  `maverick`, `twamm` and `order_book` keep `set_authority` (with the default
-  pubkey rejected). Their authority is pool- or book-local, but the same
-  handshake should be adopted there before a mainnet deployment.
+- **Authority rotation is two-step everywhere, but the pending account is
+  scoped differently.** `transfer_hook`, `kyc_gate` and `settlement` rotate one
+  program-wide role and keep it at `[b"pending-authority"]`; the four AMMs and
+  `order_book` rotate a per-pool (or per-book) role and key the account by that
+  pool or book (`[b"pending-authority", pool]`), so two pools can rotate to
+  different successors at once. `set_authority` is gone from every program.
 - **`hooks` uses a single global hook authority**; production would namespace it
   per pool.
 - **No protocol fee / treasury cut** in the AMM engines or the order book.

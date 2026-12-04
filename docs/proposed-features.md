@@ -45,7 +45,6 @@ The numbering is historical — ids were assigned when the list was first drafte
 | P12 | Maverick keeper bounty for `move_bins` | `maverick` | Med | Low | Low |
 | P13 | `close_position` — AMM position rent reclamation | AMMs | Low | Low | Low |
 | P14 | On-chain swap router (`swap_split`) | new program | Med | High | High |
-| P16 | Two-step authority handshake for the AMMs and `order_book` | AMMs + `order_book` | Med | Med | Low |
 
 ---
 
@@ -105,34 +104,15 @@ at which point the account-count ceiling is the design constraint.
 
 ## 4. Governance hardening
 
-### P16 — Two-step authority handshake for the AMMs and `order_book`
-
-`clmm`, `dlmm`, `maverick`, `twamm` and `order_book` still expose the
-single-step `set_authority`, which takes a plain key (so a multisig vault can be
-the successor) but makes a wrong-but-valid address unrecoverable. The
-`transfer_hook`, `kyc_gate` and `settlement` programs already use the two-step
-handshake (`propose_authority` → `accept_authority`, with
-`cancel_authority_proposal` and a bounded timelock); porting the same state
-account and instructions to the remaining five programs closes the gap without
-changing their config layouts.
-
-The AMM variant also has to preserve the existing oracle side effect: a wired
-pool's rotation CPIs `oracle::set_owner` so the unpause owner follows the new
-authority. That CPI belongs in `accept_authority`, after the successor is known,
-not in the proposal.
-
 ---
 
 ## 5. If I were sequencing this
 
-1. **P16 governance handshake for the AMMs and `order_book`** — the three
-   compliance programs already use it; this is the remaining operational-safety
-   gap.
-2. **P13 `close_position` and the per-mint whitelist config** (see §6) — low
+1. **P13 `close_position` and the per-mint whitelist config** (see §6) — low
    effort, each removes a concrete operator or LP annoyance.
-3. **P12 and order-book matching** — as asset classes and volumes justify
+2. **P12 and order-book matching** — as asset classes and volumes justify
    them.
-4. Everything else as the product demands it.
+3. Everything else as the product demands it.
 
 **Deferred on purpose:** on-chain routing (P14) is a good idea whose cost lands
 before its value; a client-side router gets further per unit of risk.

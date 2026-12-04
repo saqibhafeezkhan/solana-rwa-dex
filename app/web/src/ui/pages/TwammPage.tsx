@@ -39,7 +39,8 @@ import {
   twammExecuteVirtualOrders,
   twammInitializePool,
   twammRemoveLiquidity,
-  twammSetAuthority,
+  twammAcceptAuthority,
+  twammProposeAuthority,
   twammSetPaused,
   twammSetProtocolFee,
   twammTransferPosition,
@@ -550,10 +551,25 @@ export function TwammPage() {
                     <TextInput value={newAuthority} onChange={(e) => setNewAuthority(e.target.value)} placeholder="Base58 pubkey" />
                   </Field>
                   <ActionButton
-                    label="Rotate authority"
+                    label="Propose authority rotation"
                     variant="secondary"
-                    onClick={() => void send('TWAMM set authority', [twammSetAuthority(pool.state!.address, publicKey!, new PublicKey(newAuthority))])}
+                    onClick={() =>
+                      void send('TWAMM propose authority', [
+                        twammProposeAuthority(pool.state!.address, publicKey!, new PublicKey(newAuthority), 0n),
+                      ])
+                    }
                     disabled={!publicKey || !newAuthority}
+                  />
+                  {/* Two-step: the role only moves once the successor signs. */}
+                  <ActionButton
+                    label="Accept rotation (successor)"
+                    variant="secondary"
+                    onClick={() =>
+                      void send('TWAMM accept authority', [
+                        twammAcceptAuthority(pool.state!.address, publicKey!),
+                      ])
+                    }
+                    disabled={!publicKey}
                   />
                 </FormRow>
               </div>

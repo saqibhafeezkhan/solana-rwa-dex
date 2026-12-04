@@ -36,7 +36,8 @@ import {
   dlmmInitializeBinArray,
   dlmmInitializePool,
   dlmmRemoveLiquidity,
-  dlmmSetAuthority,
+  dlmmAcceptAuthority,
+  dlmmProposeAuthority,
   dlmmSetPaused,
   dlmmSetProtocolFee,
   dlmmSwap,
@@ -498,10 +499,25 @@ export function DlmmPage() {
                   disabled={!publicKey}
                 />
                 <ActionButton
-                  label="Rotate authority"
+                  label="Propose authority rotation"
                   variant="secondary"
-                  onClick={() => void send('DLMM set authority', [dlmmSetAuthority(pool.state!.address, publicKey!, new PublicKey(newAuthority))])}
+                  onClick={() =>
+                    void send('DLMM propose authority', [
+                      dlmmProposeAuthority(pool.state!.address, publicKey!, new PublicKey(newAuthority), 0n),
+                    ])
+                  }
                   disabled={!publicKey || !newAuthority}
+                />
+                {/* Two-step: the role only moves once the successor signs. */}
+                <ActionButton
+                  label="Accept rotation (successor)"
+                  variant="secondary"
+                  onClick={() =>
+                    void send('DLMM accept authority', [
+                      dlmmAcceptAuthority(pool.state!.address, publicKey!),
+                    ])
+                  }
+                  disabled={!publicKey}
                 />
                 <ActionButton
                   label="Trip circuit breaker"

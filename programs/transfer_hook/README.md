@@ -56,11 +56,11 @@ In institutional Real World Asset (RWA) tokenization, regulatory frameworks (suc
 
 ### Why Merkle Trees?
 
-- **One commitment, not a list**: the whitelist is a single **32-byte root** in the hook config, so a rotation is one `update_root` write and the hook never has to iterate a list of institutions.
+- **One commitment, not a list**: each mint's whitelist is a single **32-byte root** in that mint's config, so a rotation is one `update_root` write and the hook never has to iterate a list of institutions.
 - **Scalability**: millions of addresses are supported at logarithmic verification cost ($O(\log N)$ Keccak-256 hashes on-chain).
 - **Auditability**: membership is proved from public inputs (a leaf and the sibling path) rather than asserted by a lookup. An auditor can rebuild the tree off-chain and check that the published root commits to exactly the institutions they expect.
 
-What that costs is one small account per institution: the path has to be *stored* on chain to reach `execute` (see [How the Proof Reaches the Hook](#how-the-proof-reaches-the-hook)), and each `WhitelistEntry` is 681 bytes — about 0.0048 SOL of rent-exempt deposit, refunded by `close_whitelist_entry` when an institution is delisted.
+What that costs is one small account per institution: the path has to be *stored* on chain to reach `execute` (see [How the Proof Reaches the Hook](#how-the-proof-reaches-the-hook)), and each `WhitelistEntry` is 713 bytes — about 0.0050 SOL of rent-exempt deposit, refunded by `close_whitelist_entry` when an institution is delisted.
 
 ---
 
@@ -121,8 +121,9 @@ Verification costs one Keccak syscall per level, $O(\log N)$. A proof no longer 
                                          v
                              +------------------------+
                              |       Config PDA       |
-                             |   [b"config"]          |
+                             |  [b"config", mint]     |
                              | - authority            |
+                             | - mint                 |
                              | - merkle_root (32B)    |
                              | - paused (bool)        |
                              +------------------------+
@@ -160,17 +161,18 @@ Verification costs one Keccak syscall per level, $O(\log N)$. A proof no longer 
 ## Accounts & PDAs
 
 ### 1. `Config` Account
-Holds protocol-wide authority, the current Merkle root of whitelisted institutional addresses, and the halt flag.
+Holds one mint's whitelist: its authority, the current Merkle root, and the halt flag.
 
-- **Seeds**: `[b"config"]`
+- **Seeds**: `[b"config", mint.key().as_ref()]` — **one config per mint**. A single hook deployment therefore serves many issuers: each mint has its own root, pause flag and authority, and `execute` can only ever read the config belonging to the mint it was invoked for, so pausing or re-rooting one asset cannot touch another.
 - **Fields**:
-  - `authority: Pubkey` (32 bytes) – The admin or multisig that can update the root, rotate itself, and pause.
+  - `authority: Pubkey` (32 bytes) – The admin or multisig that can update this mint's root, rotate itself, and pause.
+  - `mint: Pubkey` (32 bytes) – The RWA mint this config governs. Read from the account rather than trusted from the instruction list, and re-checked by `execute`.
   - `merkle_root: [u8; 32]` (32 bytes) – Current Keccak-256 Merkle root. All zeros means no whitelist has been published yet, and it is not a state `update_root` will write.
   - `bump: u8` (1 byte) – Canonical bump seed.
   - `paused: bool` (1 byte) – While true, `execute` refuses every transfer.
-- **Size**: `8 + 32 + 32 + 1 + 1 = 74 bytes`
+- **Size**: `8 + 32 + 32 + 32 + 1 + 1 = 106 bytes`
 
-Lifecycle: `initialize` creates it with an empty root and `paused = false`; `update_root` publishes a root; `set_paused` takes transfers out of service without touching the root, which is how the whitelist is "cleared" - a zero root would be indistinguishable from "never initialized", so it is rejected instead.
+Lifecycle: `initialize` creates it per mint with an empty root and `paused = false`; `update_root` publishes a root; `set_paused` takes transfers out of service without touching the root, which is how the whitelist is "cleared" - a zero root would be indistinguishable from "never initialized", so it is rejected instead.
 
 ### 2. `ExtraAccountMetaList` Account
 SPL TLV-encoded account required by the Token-2022 standard. For each Token-2022 mint using this hook, this PDA specifies which additional accounts must be resolved and passed to `execute`.
@@ -178,19 +180,21 @@ SPL TLV-encoded account required by the Token-2022 standard. For each Token-2022
 - **Seeds**: `[b"extra-account-metas", mint.key().as_ref()]`
 - **Program Owner**: `transfer_hook` program.
 - **Configured Extra Accounts** (resolved by Token-2022 on every transfer, in this order):
-  1. `WhitelistEntry` (`[b"whitelist", <index 0>.owner]`, writable: `false`, signer: `false`) — the sender's entry. Index 0 is the transfer's source token account; the owner is read from its data at offset 32 (`Seed::AccountData`).
-  2. `WhitelistEntry` (`[b"whitelist", <index 2>.owner]`, writable: `false`, signer: `false`) — the recipient's entry, from the destination token account.
-  3. `Config` PDA (`[b"config"]`, writable: `false`, signer: `false`) - read-only, matching how `execute` takes the account.
+  1. `WhitelistEntry` (`[b"whitelist", <mint>, <index 0>.owner]`, writable: `false`, signer: `false`) — the sender's entry. The mint is index 1 of the transfer's account list (the mint account), and index 0 is the source token account whose `owner` is read from its data at offset 32 (`Seed::AccountData`).
+  2. `WhitelistEntry` (`[b"whitelist", <mint>, <index 2>.owner]`, writable: `false`, signer: `false`) — the recipient's entry, from the destination token account.
+  3. `Config` PDA (`[b"config", <mint>]`, writable: `false`, signer: `false`) - read-only, matching how `execute` takes the account.
+
+  Because the mint is part of every seed, Token-2022 resolves the entries and config of *the mint being transferred*: a hook account list copied from one asset resolves to PDAs that do not exist (or belong to another asset) under another.
 
 ---
 
 ### 3. `WhitelistEntry` Account
 One institution's membership: the Merkle path from its leaf up to the published root, stored where Token-2022 can hand it to `execute`.
 
-- **Seeds**: `[b"whitelist", owner.key().as_ref()]`
+- **Seeds**: `[b"whitelist", mint.key().as_ref(), owner.key().as_ref()]` — per mint, so the same wallet can hold one entry per asset with a different path in each.
 - **Program Owner**: `transfer_hook` program.
-- **Size**: 681 bytes (8 discriminator + 32 `owner` + 1 `depth` + 32 × 20 proof slots).
-- **Fields**: `owner` (the wallet this entry admits — `execute` requires it to equal the token account's owner), `depth` (how many slots hold a path; `0` for a single-member tree), `proof` (siblings leaf-adjacent first, zero-padded past `depth`).
+- **Size**: 713 bytes (8 discriminator + 32 `mint` + 32 `owner` + 1 `depth` + 32 × 20 proof slots).
+- **Fields**: `mint` (the asset this entry admits, re-checked by `execute`), `owner` (the wallet this entry admits — `execute` requires it to equal the token account's owner), `depth` (how many slots hold a path; `0` for a single-member tree), `proof` (siblings leaf-adjacent first, zero-padded past `depth`).
 - **Rent**: ~0.0048 SOL, paid by the authority on `set_whitelist_entry` and refunded on `close_whitelist_entry`.
 - **Zero-copy**: declared `#[account(zero_copy)] #[repr(C, packed)]` and read through `AccountLoader`, because `execute` holds two entries at once and a by-value deserialization of the 673-byte structs overflows the 4 KiB SBF stack frame (`Account<WhitelistEntry>` measured a 4 160-byte `execute` frame and refused to build). Packing keeps the pod layout byte-identical to the borsh layout, and Anchor writes the discriminator at instruction exit — so `set_whitelist_entry` writes it itself before `load_mut`, since `init_if_needed` leaves a new account zeroed.
 
@@ -199,7 +203,7 @@ One institution's membership: the Merkle path from its leaf up to the published 
 ## Program Instructions
 
 ### 1. `initialize`
-Initializes the global `Config` account: sets the authority, leaves the root empty (`[0u8; 32]`, i.e. *no whitelist yet*) and `paused = false`.
+Initializes **one mint's** `Config` account: sets the authority, records the mint, leaves the root empty (`[0u8; 32]`, i.e. *no whitelist yet*) and `paused = false`.
 
 Restricted to the program's **upgrade authority**. `initialize` decides who the whitelist authority is, so a permissionless `initialize` would let the first caller — anyone watching the program id — own the compliance gate before its deployer did. The handler therefore reads the canonical `ProgramData` account (address-pinned to `[program]` under the BPF upgradeable loader, owner-pinned to the loader) and requires the signer to be the authority recorded there (`UnauthorizedInitializer`). Once initialized, the recorded authority rotates itself in two steps with `propose_authority` / `accept_authority`.
 
@@ -210,8 +214,9 @@ pub fn initialize(ctx: Context<Initialize>) -> Result<()>
 **Accounts:**
 | Name | Type | Description |
 |------|------|-------------|
-| `config` | `Account<'info, Config>` | PDA initialized with seeds `[b"config"]`. |
-| `authority` | `Signer<'info>` | Payer and admin authority for the hook. Must be the program's upgrade authority. |
+| `authority` | `Signer<'info>` | Payer and admin authority for this mint's whitelist. Must be the program's upgrade authority. |
+| `mint` | `InterfaceAccount<'info, Mint>` | The RWA mint whose whitelist is being created. Must carry a `TransferHook` extension pointing at this program. |
+| `config` | `Account<'info, Config>` | PDA initialized with seeds `[b"config", mint]`. |
 | `program_data` | `UncheckedAccount<'info>` | This program's `ProgramData` PDA (`[program]` under the BPF upgradeable loader), where the upgrade authority is read from. |
 | `system_program` | `Program<'info, System>` | Solana System Program. |
 
@@ -232,7 +237,8 @@ pub fn update_root(ctx: Context<UpdateRoot>, new_root: [u8; 32]) -> Result<()>
 **Accounts:**
 | Name | Type | Description |
 |------|------|-------------|
-| `config` | `Account<'info, Config>` | Writable `Config` PDA (`[b"config"]`). |
+| `mint` | `InterfaceAccount<'info, Mint>` | The asset whose whitelist is being changed. |
+| `config` | `Account<'info, Config>` | Writable `Config` PDA (`[b"config", mint]`). |
 | `authority` | `Signer<'info>` | Must match `config.authority`. |
 
 ---
@@ -255,7 +261,8 @@ pub fn publish_root(
 **Accounts:**
 | Name | Type | Description |
 |------|------|-------------|
-| `config` | `Account<'info, Config>` | Writable `Config` PDA (`[b"config"]`). |
+| `mint` | `InterfaceAccount<'info, Mint>` | The asset whose whitelist is being changed. |
+| `config` | `Account<'info, Config>` | Writable `Config` PDA (`[b"config", mint]`). |
 | `authority` | `Signer<'info>` | Must match `config.authority`. |
 
 **When to use it.** The safe rotation is "clear off-chain → pause → publish → resume". `update_root` + `set_paused` still works, but it is two transactions; `publish_root(root, true)` and `publish_root(root, false)` each apply both effects atomically.
@@ -275,7 +282,8 @@ pub fn set_paused(ctx: Context<SetPaused>, paused: bool) -> Result<()>
 **Accounts:**
 | Name | Type | Description |
 |------|------|-------------|
-| `config` | `Account<'info, Config>` | Writable `Config` PDA (`[b"config"]`). |
+| `mint` | `InterfaceAccount<'info, Mint>` | The asset whose whitelist is being changed. |
+| `config` | `Account<'info, Config>` | Writable `Config` PDA (`[b"config", mint]`). |
 | `authority` | `Signer<'info>` | Must match `config.authority`. |
 
 ---
@@ -301,11 +309,11 @@ pub fn cancel_authority_proposal(ctx: Context<CancelAuthorityProposal>) -> Resul
 
 **Accounts:**
 
-`propose_authority`: `config` (read-only, `[b"config"]`), `authority` (writable signer, must match `config.authority`, pays rent), `pending_authority` (`init` at `[b"pending-authority"]`), `system_program`.
+`propose_authority`: `mint`, `config` (read-only, `[b"config", mint]`), `authority` (writable signer, must match `config.authority`, pays rent), `pending_authority` (`init` at `[b"pending-authority", mint]`), `system_program`. The proposal is namespaced per mint, so an issuer rotating one asset's authority cannot disturb another's pending successor.
 
-`accept_authority`: writable `config`, writable `pending_authority` (closed to the successor), and the `authority` signer — which must be the pending successor and accepts at or after `effective_slot`.
+`accept_authority`: `mint`, writable `config`, writable `pending_authority` (closed to the successor), and the `authority` signer — which must be the pending successor and accepts at or after `effective_slot`.
 
-`cancel_authority_proposal`: read-only `config`, writable `authority` signer (must match `config.authority`, receives the closed account's rent), writable `pending_authority`.
+`cancel_authority_proposal`: `mint`, read-only `config`, writable `authority` signer (must match `config.authority`, receives the closed account's rent), writable `pending_authority`.
 
 **Semantics.** Only one proposal can exist at a time: a second `propose_authority` fails while the PDA exists, so the current authority must cancel first (an overwrite would silently reset an agreed delay). The default pubkey is refused. The handshake is the only rotation path — there is no single-step escape hatch.
 
@@ -349,7 +357,8 @@ pub fn set_whitelist_entry(ctx: Context<SetWhitelistEntry>, proof: Vec<[u8; 32]>
 **Accounts:**
 | Name | Type | Description |
 |------|------|-------------|
-| `config` | `Account<'info, Config>` | `Config` PDA (`[b"config"]`) — read for the authority and the root. |
+| `mint` | `InterfaceAccount<'info, Mint>` | The asset whose whitelist is being edited. |
+| `config` | `Account<'info, Config>` | `Config` PDA (`[b"config", mint]`) — read for the authority and the root. |
 | `authority` | `Signer<'info>` | Must match `config.authority`; also pays the entry's rent. |
 | `owner` | `UncheckedAccount<'info>` | The institution's wallet. Used as the PDA seed and as the hashed leaf; never read. |
 | `whitelist_entry` | `Account<'info, WhitelistEntry>` | `init_if_needed`: created on first registration, overwritten on a refresh. |
@@ -369,7 +378,8 @@ pub fn close_whitelist_entry(ctx: Context<CloseWhitelistEntry>) -> Result<()>
 **Accounts:**
 | Name | Type | Description |
 |------|------|-------------|
-| `config` | `Account<'info, Config>` | `Config` PDA (`[b"config"]`). |
+| `mint` | `InterfaceAccount<'info, Mint>` | The asset whose entry is being closed. |
+| `config` | `Account<'info, Config>` | `Config` PDA (`[b"config", mint]`). |
 | `authority` | `Signer<'info>` | Must match `config.authority`; receives the refund. |
 | `owner` | `UncheckedAccount<'info>` | The institution's wallet. Seed source only. |
 | `whitelist_entry` | `Account<'info, WhitelistEntry>` | Closed (`close = authority`). |
@@ -452,7 +462,7 @@ The only argument is the amount: Token-2022 writes the hook's data itself, as th
 5. `extra_account_meta_list`: `UncheckedAccount<'info>` – PDA for extra account metadata.
 6. `source_entry`: `Account<'info, WhitelistEntry>` – The sender's entry, resolved from `source_token.owner`.
 7. `destination_entry`: `Account<'info, WhitelistEntry>` – The recipient's entry, resolved from `destination_token.owner`.
-8. `config`: `Account<'info, Config>` – Hook configuration containing the Merkle root.
+8. `config`: `Account<'info, Config>` – The transferring mint's hook configuration, containing its Merkle root and pause flag. It must be the config for `mint`: the account is pinned to the seeds `[b"config", mint]`, so a config belonging to another asset fails the PDA constraint before the body runs.
 
 ---
 
@@ -470,7 +480,7 @@ npm install @coral-xyz/anchor @solana/web3.js @solana/spl-token merkletreejs kec
 
 ### Step 1: Initialize Hook Config
 
-Run once after deploying the hook program to establish the `authority` and `Config` PDA.
+Run once per RWA mint after deploying the hook program, and after the mint exists, to establish that mint's `authority` and `Config` PDA. Two mints get two configs; there is no program-wide one.
 
 ```typescript
 import * as anchor from "@coral-xyz/anchor";
@@ -483,8 +493,11 @@ anchor.setProvider(provider);
 
 const program = anchor.workspace.TransferHook as Program<TransferHook>;
 
+// One config per mint.
+const rwaMint = new PublicKey("<mint address>");
+
 const [configPda] = PublicKey.findProgramAddressSync(
-  [Buffer.from("config")],
+  [Buffer.from("config"), rwaMint.toBuffer()],
   program.programId
 );
 
@@ -492,8 +505,10 @@ async function initializeHook() {
   const tx = await program.methods
     .initialize()
     .accounts({
-      config: configPda,
       authority: provider.wallet.publicKey,
+      mint: rwaMint,
+      config: configPda,
+      programData,
       systemProgram: SystemProgram.programId,
     })
     .rpc();
@@ -786,7 +801,7 @@ function assertWhitelisted(wallet: PublicKey) {
 }
 ```
 
-Reading the root back from the `Config` PDA is the check that catches a stale client: the whitelist is authoritative on-chain, so compare `config.merkleRoot` with your root before building the transfer. A zero root means no whitelist has been published yet, and a `paused` config means transfers are deliberately halted.
+Reading the root back from the mint's `Config` PDA is the check that catches a stale client: the whitelist is authoritative on-chain, so compare `config.merkleRoot` with your root before building the transfer. A zero root means no whitelist has been published yet, and a `paused` config means transfers of *that* mint are deliberately halted while every other mint keeps trading.
 
 > **Keccak, not SHA3.** The npm `keccak256` package and `solana_keccak_hasher::hash`/`hashv` are both Keccak-256. `crypto.createHash("sha3-256")` is a different padding and produces different hashes, so every proof would fail. If you use `ethers`, `ethers.keccak256` is the correct one.
 

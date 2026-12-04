@@ -179,6 +179,18 @@ export const settlementConfig = () => findPda([seedOf('config')], SETTLEMENT_PRO
 export const pendingAuthority = (programId: PublicKey) =>
   findPda([seedOf('pending-authority')], programId)
 
+/**
+ * A pool's (or book's) in-flight authority rotation, at
+ * `[b"pending-authority", pool]`.
+ *
+ * The four AMMs and the order book key the rotation by the pool or book
+ * account rather than by the program, so two pools can rotate to different
+ * successors at the same time. The three compliance programs rotate a single
+ * program-wide role and keep the unscoped `pendingAuthority` above.
+ */
+export const poolPendingAuthority = (owner: PublicKey, programId: PublicKey) =>
+  findPda([seedOf('pending-authority'), owner], programId)
+
 export const settlementVault = (tradeId: number | bigint) =>
   findPda([seedOf('settlement'), u64Seed(tradeId)], SETTLEMENT_PROGRAM_ID)
 
@@ -211,7 +223,15 @@ export const settlementEscrowToken = (tradeId: number | bigint) =>
 export const settlementMintAgent = (mint: PublicKey) =>
   findPda([seedOf('agent'), mint], SETTLEMENT_PROGRAM_ID)
 
-export const transferHookConfig = () => findPda([seedOf('config')], TRANSFER_HOOK_PROGRAM_ID)
+/**
+ * A mint's whitelist config: `[b"config", mint]`.
+ *
+ * Per mint, not per program: each issuer gets its own Merkle root, pause flag and
+ * authority from one hook deployment, so pausing one asset does not freeze the
+ * others.
+ */
+export const transferHookConfig = (mint: PublicKey) =>
+  findPda([seedOf('config'), mint], TRANSFER_HOOK_PROGRAM_ID)
 
 export const transferHookExtraAccountMetaList = (mint: PublicKey) =>
   findPda([seedOf('extra-account-metas'), mint], TRANSFER_HOOK_PROGRAM_ID)
@@ -224,8 +244,8 @@ export const transferHookExtraAccountMetaList = (mint: PublicKey) =>
  * pass the two entries in the transfer's remaining accounts — there is no way to
  * forward a proof in the instruction data.
  */
-export const transferHookWhitelistEntry = (owner: PublicKey) =>
-  findPda([seedOf('whitelist'), owner], TRANSFER_HOOK_PROGRAM_ID)
+export const transferHookWhitelistEntry = (mint: PublicKey, owner: PublicKey) =>
+  findPda([seedOf('whitelist'), mint, owner], TRANSFER_HOOK_PROGRAM_ID)
 
 export const programData = (program: PublicKey) =>
   findPda([program.toBytes()], BPF_LOADER_UPGRADEABLE_ID)

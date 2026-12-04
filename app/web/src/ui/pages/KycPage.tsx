@@ -120,6 +120,17 @@ export function KycPage() {
   const [newAuthority, setNewAuthority] = useState('')
 
   // ---- Transfer hook whitelist ----
+  // The whitelist config is per mint, so every hook action below needs the mint
+  // being administered; an unparseable entry leaves the buttons disabled.
+  const [hookMint, setHookMint] = useState('')
+  const hookMintKey = (() => {
+    if (!hookMint) return null
+    try {
+      return new PublicKey(hookMint)
+    } catch {
+      return null
+    }
+  })()
   const [rootHex, setRootHex] = useState('')
   const [whitelistInput, setWhitelistInput] = useState('')
   const [sourceWallet, setSourceWallet] = useState('')
@@ -418,7 +429,19 @@ export function KycPage() {
           title="Transfer-hook whitelist"
           subtitle="RWA mints route transfers through this hook: both sender and receiver must hold a whitelist entry whose Merkle path folds to the published root, and the transfer carries those two entries as accounts."
         >
-          <KeyValue rows={[['Config PDA', transferHookConfig().toBase58()]]} />
+          <FormRow>
+            <Field
+              label="RWA mint"
+              hint="The whitelist is per mint: each issuer has its own root, pause flag and authority. Paste the mint you are administering."
+            >
+              <TextInput value={hookMint} onChange={(e) => setHookMint(e.target.value)} placeholder="Base58 mint address" />
+            </Field>
+          </FormRow>
+          <KeyValue
+            rows={[
+              ['Config PDA', hookMintKey ? transferHookConfig(hookMintKey).toBase58() : '—'],
+            ]}
+          />
 
           <MerkleTreeVisualizer owners={whitelist} />
 
@@ -445,15 +468,15 @@ export function KycPage() {
               </Field>
               <ActionButton
                 label="Update root"
-                onClick={() => void send('Hook update root', [transferHookUpdateRoot(publicKey!, hexToBytes(rootHex))])}
-                disabled={!publicKey || rootHex.replace(/[^0-9a-fA-F]/g, '').length !== 64}
+                onClick={() => void send('Hook update root', [transferHookUpdateRoot(publicKey!, hookMintKey!, hexToBytes(rootHex))])}
+                disabled={!publicKey || !hookMintKey || rootHex.replace(/[^0-9a-fA-F]/g, '').length !== 64}
               />
             </FormRow>
 
             <FormRow>
               <Field
                 label="Institution wallet (entry)"
-                hint={`Entry PDA ${entryOwner ? transferHookWhitelistEntry(entryOwner).toBase58() : '—'}`}
+                hint={`Entry PDA ${entryOwner && hookMintKey ? transferHookWhitelistEntry(hookMintKey, entryOwner).toBase58() : '—'}`}
               >
                 <TextInput
                   value={entryWallet}
@@ -478,7 +501,7 @@ export function KycPage() {
                 variant="secondary"
                 onClick={() =>
                   void send('Hook set whitelist entry', [
-                    transferHookSetWhitelistEntry(publicKey!, entryOwner!, entryProof!),
+                    transferHookSetWhitelistEntry(publicKey!, hookMintKey!, entryOwner!, entryProof!),
                   ])
                 }
                 disabled={!publicKey || !entryOwner || entryProof === null}
@@ -488,7 +511,7 @@ export function KycPage() {
                 variant="danger"
                 onClick={() =>
                   void send('Hook close whitelist entry', [
-                    transferHookCloseWhitelistEntry(publicKey!, entryOwner!),
+                    transferHookCloseWhitelistEntry(publicKey!, hookMintKey!, entryOwner!),
                   ])
                 }
                 disabled={!publicKey || !entryOwner}
@@ -516,7 +539,7 @@ export function KycPage() {
                 onClick={() => {
                   if (!publicKey || !batchEntries) return
                   void send('Hook set whitelist entries batch', [
-                    transferHookSetWhitelistEntriesBatch(publicKey, batchEntries),
+                    transferHookSetWhitelistEntriesBatch(publicKey, hookMintKey!, batchEntries),
                   ])
                 }}
                 disabled={!publicKey || !batchEntries}
@@ -536,7 +559,7 @@ export function KycPage() {
                 onClick={() => {
                   if (!publicKey || !batchDelist) return
                   void send('Hook close whitelist entries batch', [
-                    transferHookCloseWhitelistEntriesBatch(publicKey, batchDelist),
+                    transferHookCloseWhitelistEntriesBatch(publicKey, hookMintKey!, batchDelist),
                   ])
                 }}
                 disabled={!publicKey || !batchDelist}
@@ -552,19 +575,19 @@ export function KycPage() {
               <ActionButton
                 label="Pause transfers"
                 variant="danger"
-                onClick={() => void send('Hook pause', [transferHookSetPaused(publicKey!, true)])}
+                onClick={() => void send('Hook pause', [transferHookSetPaused(publicKey!, hookMintKey!, true)])}
                 disabled={!publicKey}
               />
               <ActionButton
                 label="Resume transfers"
                 variant="secondary"
-                onClick={() => void send('Hook resume', [transferHookSetPaused(publicKey!, false)])}
+                onClick={() => void send('Hook resume', [transferHookSetPaused(publicKey!, hookMintKey!, false)])}
                 disabled={!publicKey}
               />
               <ActionButton
                 label="Initialize hook"
                 variant="secondary"
-                onClick={() => void send('Hook initialize', [transferHookInitialize(publicKey!)])}
+                onClick={() => void send('Hook initialize', [transferHookInitialize(publicKey!, hookMintKey!)])}
                 disabled={!publicKey}
               />
             </FormRow>
@@ -578,7 +601,7 @@ export function KycPage() {
                 variant="secondary"
                 onClick={() =>
                   void send('Hook propose authority', [
-                    transferHookProposeAuthority(publicKey!, new PublicKey(newAuthority), 0n),
+                    transferHookProposeAuthority(publicKey!, hookMintKey!, new PublicKey(newAuthority), 0n),
                   ])
                 }
                 disabled={!publicKey || !newAuthority}
@@ -586,13 +609,13 @@ export function KycPage() {
               <ActionButton
                 label="Accept pending rotation"
                 variant="secondary"
-                onClick={() => void send('Hook accept authority', [transferHookAcceptAuthority(publicKey!)])}
+                onClick={() => void send('Hook accept authority', [transferHookAcceptAuthority(publicKey!, hookMintKey!)])}
                 disabled={!publicKey}
               />
               <ActionButton
                 label="Cancel rotation"
                 variant="danger"
-                onClick={() => void send('Hook cancel authority proposal', [transferHookCancelAuthorityProposal(publicKey!)])}
+                onClick={() => void send('Hook cancel authority proposal', [transferHookCancelAuthorityProposal(publicKey!, hookMintKey!)])}
                 disabled={!publicKey}
               />
             </FormRow>

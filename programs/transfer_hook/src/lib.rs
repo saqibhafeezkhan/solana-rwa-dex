@@ -102,13 +102,23 @@ pub mod transfer_hook {
         // hook.
         require_upgrade_authority(&ctx.accounts.program_data, &ctx.accounts.authority.key())?;
 
+        // Deliberately *not* gated on the mint pointing at this program yet: a
+        // config can be prepared before the mint is wired, and it stays inert
+        // until Token-2022 resolves it. The `ExtraAccountMetaList` setup is the
+        // step that does require the pointer, because that is the step that
+        // makes the hook reachable.
         let config = &mut ctx.accounts.config;
         config.authority = ctx.accounts.authority.key();
+        config.mint = ctx.accounts.mint.key();
         config.merkle_root = ZERO_ROOT; // No whitelist until `update_root`
         config.paused = false;
         config.bump = ctx.bumps.config;
 
-        msg!("Transfer Hook initialized. Authority: {}", config.authority);
+        msg!(
+            "Transfer Hook initialized for mint {}. Authority: {}",
+            config.mint,
+            config.authority
+        );
         emit!(WhitelistInitialized {
             authority: config.authority,
         });
@@ -419,7 +429,7 @@ pub mod transfer_hook {
         }
 
         let mut entry = ctx.accounts.whitelist_entry.load_mut()?;
-        store_entry(&mut entry, &owner_key, &proof);
+        store_entry(&mut entry, &ctx.accounts.mint.key(), &owner_key, &proof);
 
         msg!(
             "Whitelist entry set for {} ({} proof node(s))",
@@ -469,6 +479,7 @@ pub mod transfer_hook {
         );
 
         let config = &ctx.accounts.config;
+        let mint_key = ctx.accounts.mint.key();
         let authority_key = ctx.accounts.authority.key();
         let rent = Rent::get()?.minimum_balance(WhitelistEntry::LEN);
 
@@ -484,8 +495,10 @@ pub mod transfer_hook {
             );
             require!(entry_info.is_writable, ErrorCode::BatchAccountNotWritable);
 
-            let (expected_entry, entry_bump) =
-                Pubkey::find_program_address(&[b"whitelist", input.owner.as_ref()], &crate::ID);
+            let (expected_entry, entry_bump) = Pubkey::find_program_address(
+                &[b"whitelist", mint_key.as_ref(), input.owner.as_ref()],
+                &crate::ID,
+            );
             require_keys_eq!(
                 entry_info.key(),
                 expected_entry,
@@ -493,8 +506,12 @@ pub mod transfer_hook {
             );
 
             if entry_info.lamports() == 0 {
-                let signer_seeds: &[&[&[u8]]] =
-                    &[&[b"whitelist", input.owner.as_ref(), &[entry_bump]]];
+                let signer_seeds: &[&[&[u8]]] = &[&[
+                    b"whitelist",
+                    mint_key.as_ref(),
+                    input.owner.as_ref(),
+                    &[entry_bump],
+                ]];
                 create_account(
                     CpiContext::new(
                         ctx.accounts.system_program.key(),
@@ -524,7 +541,7 @@ pub mod transfer_hook {
 
             let loader = AccountLoader::<WhitelistEntry>::try_from(entry_info)?;
             let mut entry = loader.load_mut()?;
-            store_entry(&mut entry, &input.owner, &input.proof);
+            store_entry(&mut entry, &mint_key, &input.owner, &input.proof);
 
             msg!(
                 "Whitelist entry set for {} ({} proof node(s))",
@@ -562,6 +579,7 @@ pub mod transfer_hook {
         );
 
         let mut seen = [Pubkey::default(); MAX_WHITELIST_BATCH];
+        let mint_key = ctx.accounts.mint.key();
         let authority_info = ctx.accounts.authority.to_account_info();
 
         for (index, entry_info) in entries.iter().enumerate() {
@@ -569,12 +587,16 @@ pub mod transfer_hook {
 
             let owner = {
                 let loader = AccountLoader::<WhitelistEntry>::try_from(entry_info)?;
-                let stored_owner = loader.load()?.owner;
-                stored_owner
+                let entry = loader.load()?;
+                // An entry for another mint is not this mint's delisting target.
+                require_keys_eq!(entry.mint, mint_key, ErrorCode::InvalidBatchAccount);
+                entry.owner
             };
 
-            let (expected_entry, _) =
-                Pubkey::find_program_address(&[b"whitelist", owner.as_ref()], &crate::ID);
+            let (expected_entry, _) = Pubkey::find_program_address(
+                &[b"whitelist", mint_key.as_ref(), owner.as_ref()],
+                &crate::ID,
+            );
             require_keys_eq!(
                 entry_info.key(),
                 expected_entry,
@@ -658,6 +680,21 @@ pub mod transfer_hook {
         require_keys_eq!(
             destination_entry.owner,
             destination_owner_key,
+            ErrorCode::InvalidWhitelistEntry
+        );
+
+        // 3b. And each entry must belong to the mint being transferred: the
+        //     entry PDA is `[b"whitelist", mint, owner]`, so a direct call that
+        //     swaps in another mint's entry would otherwise fold a foreign proof
+        //     against this mint's root.
+        require_keys_eq!(
+            source_entry.mint,
+            ctx.accounts.mint.key(),
+            ErrorCode::InvalidWhitelistEntry
+        );
+        require_keys_eq!(
+            destination_entry.mint,
+            ctx.accounts.mint.key(),
             ErrorCode::InvalidWhitelistEntry
         );
 
@@ -772,6 +809,7 @@ fn hook_extra_account_metas() -> Result<Vec<ExtraAccountMeta>> {
                 Seed::Literal {
                     bytes: b"whitelist".to_vec(),
                 },
+                Seed::AccountKey { index: 1 }, // the mint, always account 1
                 Seed::AccountData {
                     account_index: 0, // source token account
                     data_index: 32,   // its `owner` field
@@ -786,6 +824,7 @@ fn hook_extra_account_metas() -> Result<Vec<ExtraAccountMeta>> {
                 Seed::Literal {
                     bytes: b"whitelist".to_vec(),
                 },
+                Seed::AccountKey { index: 1 }, // the mint, always account 1
                 Seed::AccountData {
                     account_index: 2, // destination token account
                     data_index: 32,   // its `owner` field
@@ -796,9 +835,12 @@ fn hook_extra_account_metas() -> Result<Vec<ExtraAccountMeta>> {
             false, // is_writable
         )?,
         ExtraAccountMeta::new_with_seeds(
-            &[Seed::Literal {
-                bytes: b"config".to_vec(),
-            }],
+            &[
+                Seed::Literal {
+                    bytes: b"config".to_vec(),
+                },
+                Seed::AccountKey { index: 1 }, // the mint, always account 1
+            ],
             false, // is_signer
             false, // is_writable
         )?,
@@ -867,8 +909,9 @@ fn apply_authority_proposal(
 /// Writes `owner`'s path into its entry, clearing the unused tail so a shorter
 /// path cannot leave a longer one's bytes behind: `depth` governs the fold, but a
 /// reviewer should never have to wonder what is in the slots past it.
-fn store_entry(entry: &mut WhitelistEntry, owner: &Pubkey, proof: &[[u8; 32]]) {
+fn store_entry(entry: &mut WhitelistEntry, mint: &Pubkey, owner: &Pubkey, proof: &[[u8; 32]]) {
     entry.owner = *owner;
+    entry.mint = *mint;
     entry.depth = proof.len() as u8;
     entry.proof = [[0u8; 32]; MAX_PROOF_DEPTH];
     entry.proof[..proof.len()].copy_from_slice(proof);
@@ -986,18 +1029,26 @@ impl PendingAuthority {
     pub const LEN: usize = 8 + program_governance::PENDING_AUTHORITY_BODY_LEN;
 }
 
+/// One mint's whitelist settings. The PDA is `[b"config", mint]`, so a single
+/// hook deployment serves many issuers: each mint carries its own root, its own
+/// pause flag and its own authority, and pausing one asset no longer freezes
+/// every other mint that points at this program.
 #[account]
 pub struct Config {
     pub authority: Pubkey,
+    /// The mint this config governs. Stored as well as seeded so `execute` can
+    /// prove the config it was handed belongs to the mint being transferred.
+    pub mint: Pubkey,
     pub merkle_root: [u8; 32],
     pub bump: u8,
-    /// While true, `execute` refuses every transfer. Set with `set_paused`.
+    /// While true, `execute` refuses every transfer of this mint. Set with
+    /// `set_paused`.
     pub paused: bool,
 }
 
 impl Config {
-    // discriminator + authority + root + bump + paused
-    pub const LEN: usize = 8 + 32 + 32 + 1 + 1;
+    // discriminator + authority + mint + root + bump + paused
+    pub const LEN: usize = 8 + 32 + 32 + 32 + 1 + 1;
 }
 
 /// One institution's membership: the Merkle path from its leaf
@@ -1022,6 +1073,11 @@ pub struct WhitelistEntry {
     /// The wallet this entry admits. A token account whose `owner` is this key
     /// passes the whitelist (given the proof still folds to the live root).
     pub owner: Pubkey,
+    /// The mint this entry was written for. The PDA is
+    /// `[b"whitelist", mint, owner]`, so the same wallet can be admitted for one
+    /// issuer and refused for another, and a proof is never checked against
+    /// another mint's root.
+    pub mint: Pubkey,
     /// How many of `proof`'s slots are meaningful. `0` is a single-member tree
     /// (a bare leaf is the root); the four-byte-per-node budget of an
     /// `ExtraAccountMeta` seed is unaffected, since the depth lives here.
@@ -1031,25 +1087,30 @@ pub struct WhitelistEntry {
 }
 
 impl WhitelistEntry {
-    // 8 (discriminator) + 32 (owner) + 1 (depth) + 20 * 32 (proof) = 681, the
-    // same total the borsh layout would be: every field is byte-aligned, so
-    // packing adds no padding.
-    pub const LEN: usize = 8 + 32 + 1 + 32 * MAX_PROOF_DEPTH;
+    // 8 (discriminator) + 32 (owner) + 32 (mint) + 1 (depth) + 20 * 32 (proof)
+    // = 713, the same total the borsh layout would be: every field is
+    // byte-aligned, so packing adds no padding.
+    pub const LEN: usize = 8 + 32 + 32 + 1 + 32 * MAX_PROOF_DEPTH;
 }
 
 #[derive(Accounts)]
 pub struct Initialize<'info> {
+    /// Pays the config PDA's rent.
+    #[account(mut)]
+    pub authority: Signer<'info>,
+
+    /// The mint this config governs: one config per mint, so an issuer's pause
+    /// flag and Merkle root are its own.
+    pub mint: InterfaceAccount<'info, Mint>,
+
     #[account(
         init,
         payer = authority,
         space = Config::LEN,
-        seeds = [b"config"],
+        seeds = [b"config", mint.key().as_ref()],
         bump
     )]
     pub config: Account<'info, Config>,
-
-    #[account(mut)]
-    pub authority: Signer<'info>,
 
     /// This program's `ProgramData` account, which carries the upgrade
     /// authority that is allowed to initialize.
@@ -1063,9 +1124,12 @@ pub struct Initialize<'info> {
 
 #[derive(Accounts)]
 pub struct UpdateRoot<'info> {
+    /// The mint whose root is being published; it names the config PDA.
+    pub mint: InterfaceAccount<'info, Mint>,
+
     #[account(
         mut,
-        seeds = [b"config"],
+        seeds = [b"config", mint.key().as_ref()],
         bump = config.bump
     )]
     pub config: Account<'info, Config>,
@@ -1075,9 +1139,12 @@ pub struct UpdateRoot<'info> {
 
 #[derive(Accounts)]
 pub struct SetPaused<'info> {
+    /// The mint whose transfers are being halted or resumed.
+    pub mint: InterfaceAccount<'info, Mint>,
+
     #[account(
         mut,
-        seeds = [b"config"],
+        seeds = [b"config", mint.key().as_ref()],
         bump = config.bump
     )]
     pub config: Account<'info, Config>,
@@ -1087,7 +1154,10 @@ pub struct SetPaused<'info> {
 
 #[derive(Accounts)]
 pub struct ProposeAuthority<'info> {
-    #[account(seeds = [b"config"], bump = config.bump)]
+    /// The mint whose authority is rotating.
+    pub mint: InterfaceAccount<'info, Mint>,
+
+    #[account(seeds = [b"config", mint.key().as_ref()], bump = config.bump)]
     pub config: Account<'info, Config>,
 
     /// Pays the rent for the pending-authority PDA.
@@ -1098,7 +1168,7 @@ pub struct ProposeAuthority<'info> {
         init,
         payer = authority,
         space = PendingAuthority::LEN,
-        seeds = [program_governance::PENDING_AUTHORITY_SEED],
+        seeds = [program_governance::PENDING_AUTHORITY_SEED, mint.key().as_ref()],
         bump
     )]
     pub pending_authority: Account<'info, PendingAuthority>,
@@ -1108,14 +1178,17 @@ pub struct ProposeAuthority<'info> {
 
 #[derive(Accounts)]
 pub struct AcceptAuthority<'info> {
-    #[account(mut, seeds = [b"config"], bump = config.bump)]
+    /// The mint whose authority is rotating.
+    pub mint: InterfaceAccount<'info, Mint>,
+
+    #[account(mut, seeds = [b"config", mint.key().as_ref()], bump = config.bump)]
     pub config: Account<'info, Config>,
 
     /// Closed on acceptance; the successor receives the rent.
     #[account(
         mut,
         close = authority,
-        seeds = [program_governance::PENDING_AUTHORITY_SEED],
+        seeds = [program_governance::PENDING_AUTHORITY_SEED, mint.key().as_ref()],
         bump = pending_authority.bump
     )]
     pub pending_authority: Account<'info, PendingAuthority>,
@@ -1127,7 +1200,10 @@ pub struct AcceptAuthority<'info> {
 
 #[derive(Accounts)]
 pub struct CancelAuthorityProposal<'info> {
-    #[account(seeds = [b"config"], bump = config.bump)]
+    /// The mint whose authority is rotating.
+    pub mint: InterfaceAccount<'info, Mint>,
+
+    #[account(seeds = [b"config", mint.key().as_ref()], bump = config.bump)]
     pub config: Account<'info, Config>,
 
     /// Receives the closed proposal's rent.
@@ -1137,7 +1213,7 @@ pub struct CancelAuthorityProposal<'info> {
     #[account(
         mut,
         close = authority,
-        seeds = [program_governance::PENDING_AUTHORITY_SEED],
+        seeds = [program_governance::PENDING_AUTHORITY_SEED, mint.key().as_ref()],
         bump = pending_authority.bump
     )]
     pub pending_authority: Account<'info, PendingAuthority>,
@@ -1145,7 +1221,10 @@ pub struct CancelAuthorityProposal<'info> {
 
 #[derive(Accounts)]
 pub struct SetWhitelistEntry<'info> {
-    #[account(seeds = [b"config"], bump = config.bump)]
+    /// The mint this entry is for; it names both the config and the entry PDA.
+    pub mint: InterfaceAccount<'info, Mint>,
+
+    #[account(seeds = [b"config", mint.key().as_ref()], bump = config.bump)]
     pub config: Account<'info, Config>,
 
     #[account(mut)]
@@ -1163,7 +1242,7 @@ pub struct SetWhitelistEntry<'info> {
         init_if_needed,
         payer = authority,
         space = WhitelistEntry::LEN,
-        seeds = [b"whitelist", owner.key().as_ref()],
+        seeds = [b"whitelist", mint.key().as_ref(), owner.key().as_ref()],
         bump
     )]
     pub whitelist_entry: AccountLoader<'info, WhitelistEntry>,
@@ -1173,7 +1252,10 @@ pub struct SetWhitelistEntry<'info> {
 
 #[derive(Accounts)]
 pub struct SetWhitelistEntriesBatch<'info> {
-    #[account(seeds = [b"config"], bump = config.bump)]
+    /// The one mint every entry in the batch belongs to.
+    pub mint: InterfaceAccount<'info, Mint>,
+
+    #[account(seeds = [b"config", mint.key().as_ref()], bump = config.bump)]
     pub config: Account<'info, Config>,
 
     /// Pays the rent for entries that do not exist yet.
@@ -1185,7 +1267,10 @@ pub struct SetWhitelistEntriesBatch<'info> {
 
 #[derive(Accounts)]
 pub struct CloseWhitelistEntriesBatch<'info> {
-    #[account(seeds = [b"config"], bump = config.bump)]
+    /// The one mint every entry in the batch belongs to.
+    pub mint: InterfaceAccount<'info, Mint>,
+
+    #[account(seeds = [b"config", mint.key().as_ref()], bump = config.bump)]
     pub config: Account<'info, Config>,
 
     /// Receives the rent of every closed entry.
@@ -1195,7 +1280,10 @@ pub struct CloseWhitelistEntriesBatch<'info> {
 
 #[derive(Accounts)]
 pub struct CloseWhitelistEntry<'info> {
-    #[account(seeds = [b"config"], bump = config.bump)]
+    /// The mint whose entry is being closed.
+    pub mint: InterfaceAccount<'info, Mint>,
+
+    #[account(seeds = [b"config", mint.key().as_ref()], bump = config.bump)]
     pub config: Account<'info, Config>,
 
     /// Rent for the closed entry is refunded here.
@@ -1208,7 +1296,7 @@ pub struct CloseWhitelistEntry<'info> {
     #[account(
         mut,
         close = authority,
-        seeds = [b"whitelist", owner.key().as_ref()],
+        seeds = [b"whitelist", mint.key().as_ref(), owner.key().as_ref()],
         bump
     )]
     pub whitelist_entry: AccountLoader<'info, WhitelistEntry>,
@@ -1271,8 +1359,9 @@ pub struct Execute<'info> {
     /// `destination_token.owner`.
     pub destination_entry: AccountLoader<'info, WhitelistEntry>,
 
-    /// Config PDA - automatically resolved and appended by Token-2022
-    #[account(seeds = [b"config"], bump)]
+    /// This mint's config PDA, automatically resolved and appended by
+    /// Token-2022: `[b"config", mint]`.
+    #[account(seeds = [b"config", mint.key().as_ref()], bump)]
     pub config: Account<'info, Config>,
 }
 
@@ -1419,14 +1508,15 @@ mod tests {
     /// Token-2022 resolves and hands to `execute`. Passing a proof the tree does
     /// not actually produce is how the tests below model a forged or stale
     /// entry; the fold in `execute` is what has to reject it.
-    fn entry_data(owner: &Pubkey, proof: &[[u8; 32]]) -> Vec<u8> {
+    fn entry_data(mint: &Pubkey, owner: &Pubkey, proof: &[[u8; 32]]) -> Vec<u8> {
         // Written by hand rather than through `AnchorSerialize`: a zero-copy
         // account is not serialized by value, and the layout is exactly
-        // `owner ‖ depth ‖ proof` (the packed repr adds no padding).
+        // `owner ‖ mint ‖ depth ‖ proof` (the packed repr adds no padding).
         assert!(proof.len() <= MAX_PROOF_DEPTH);
 
         let mut data = WhitelistEntry::DISCRIMINATOR.to_vec();
         data.extend_from_slice(owner.as_ref());
+        data.extend_from_slice(mint.as_ref());
         data.push(proof.len() as u8);
         for slot in 0..MAX_PROOF_DEPTH {
             data.extend_from_slice(proof.get(slot).unwrap_or(&[0u8; 32]));
@@ -1496,19 +1586,27 @@ mod tests {
 
         // The PDAs Token-2022 resolves through the ExtraAccountMetaList: the
         // config, the meta list, and one entry per side.
-        let (config_key, config_bump) = Pubkey::find_program_address(&[b"config"], &program_id);
+        let (config_key, config_bump) =
+            Pubkey::find_program_address(&[b"config", mint_key.as_ref()], &program_id);
         let (metas_key, _) =
             Pubkey::find_program_address(&[b"extra-account-metas", mint_key.as_ref()], &program_id);
-        let (source_entry_key, _) =
-            Pubkey::find_program_address(&[b"whitelist", source_token_owner.as_ref()], &program_id);
+        let (source_entry_key, _) = Pubkey::find_program_address(
+            &[b"whitelist", mint_key.as_ref(), source_token_owner.as_ref()],
+            &program_id,
+        );
         let (destination_entry_key, _) = Pubkey::find_program_address(
-            &[b"whitelist", destination_token_owner.as_ref()],
+            &[
+                b"whitelist",
+                mint_key.as_ref(),
+                destination_token_owner.as_ref(),
+            ],
             &program_id,
         );
 
         let mut config_data = Config::DISCRIMINATOR.to_vec();
         Config {
             authority: Pubkey::new_unique(),
+            mint: mint_key,
             merkle_root: root,
             bump: config_bump,
             paused,
@@ -1527,8 +1625,9 @@ mod tests {
         // The two proofs now arrive as accounts rather than instruction data:
         // Token-2022 resolves them from the meta list, so the harness has to
         // build the entries Token-2022 would have appended.
-        let mut source_entry_data = entry_data(source_entry_owner, source_proof);
-        let mut destination_entry_data = entry_data(destination_entry_owner, destination_proof);
+        let mut source_entry_data = entry_data(&mint_key, source_entry_owner, source_proof);
+        let mut destination_entry_data =
+            entry_data(&mint_key, destination_entry_owner, destination_proof);
 
         // Token-2022's hook account order, then the ExtraAccountMetas it
         // resolves from the list: source, mint, destination, owner, list, then
@@ -1839,6 +1938,7 @@ mod tests {
     fn config_with(root: [u8; 32], authority: Pubkey) -> Config {
         Config {
             authority,
+            mint: Pubkey::new_unique(),
             merkle_root: root,
             bump: 0,
             paused: false,
@@ -1859,14 +1959,17 @@ mod tests {
 
         assert!(require_acceptable_entry(&config, &authority, &member, &[sibling]).is_ok());
 
+        let mint = Pubkey::new_unique();
         let mut entry = WhitelistEntry {
             owner: Pubkey::new_unique(),
+            mint: Pubkey::default(),
             depth: 9,
             proof: [[1u8; 32]; MAX_PROOF_DEPTH],
         };
-        store_entry(&mut entry, &member, &[sibling]);
+        store_entry(&mut entry, &mint, &member, &[sibling]);
 
         assert_eq!(entry.owner, member);
+        assert_eq!(entry.mint, mint);
         assert_eq!(entry.depth, 1);
         assert_eq!(entry.proof[0], sibling);
         // The tail past `depth` is cleared, so nothing stale is left behind...
@@ -1921,11 +2024,14 @@ mod tests {
         caller_is_authority: bool,
     ) -> (Result<()>, Config) {
         let program_id = crate::ID;
-        let (config_key, config_bump) = Pubkey::find_program_address(&[b"config"], &program_id);
+        let mint_key = Pubkey::new_unique();
+        let (config_key, config_bump) =
+            Pubkey::find_program_address(&[b"config", mint_key.as_ref()], &program_id);
 
         let mut config_data = Config::DISCRIMINATOR.to_vec();
         Config {
             authority,
+            mint: mint_key,
             merkle_root: [3u8; 32],
             bump: config_bump,
             paused: false,
@@ -1939,16 +2045,24 @@ mod tests {
             Pubkey::new_unique()
         };
 
-        let (mut l0, mut l1) = (0u64, 0u64);
+        let mut mint_data = mint_data(6);
+        let (mut l0, mut l1, mut l2) = (0u64, 0u64, 0u64);
         let accounts = vec![
-            account_info(&config_key, &program_id, &mut config_data, &mut l0, true),
-            signer_account_info(&caller, &program_id, &mut [], &mut l1, false),
+            account_info(
+                &mint_key,
+                &anchor_spl::token_2022::ID,
+                &mut mint_data,
+                &mut l0,
+                false,
+            ),
+            account_info(&config_key, &program_id, &mut config_data, &mut l1, true),
+            signer_account_info(&caller, &program_id, &mut [], &mut l2, false),
         ];
 
         let result = crate::entry(&program_id, &accounts, &data).map_err(Into::into);
 
         let stored = {
-            let bytes = accounts[0].data.borrow().to_vec();
+            let bytes = accounts[1].data.borrow().to_vec();
             let mut slice = bytes.as_slice();
             Config::try_deserialize(&mut slice).unwrap()
         };
@@ -2236,10 +2350,17 @@ mod tests {
             .collect::<Vec<_>>();
 
         let expected = [
-            Pubkey::find_program_address(&[b"whitelist", source_owner.as_ref()], &program_id).0,
-            Pubkey::find_program_address(&[b"whitelist", destination_owner.as_ref()], &program_id)
-                .0,
-            Pubkey::find_program_address(&[b"config"], &program_id).0,
+            Pubkey::find_program_address(
+                &[b"whitelist", mint_key.as_ref(), source_owner.as_ref()],
+                &program_id,
+            )
+            .0,
+            Pubkey::find_program_address(
+                &[b"whitelist", mint_key.as_ref(), destination_owner.as_ref()],
+                &program_id,
+            )
+            .0,
+            Pubkey::find_program_address(&[b"config", mint_key.as_ref()], &program_id).0,
         ];
 
         assert_eq!(resolved.len(), expected.len());

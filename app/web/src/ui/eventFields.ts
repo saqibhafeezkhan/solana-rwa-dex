@@ -308,6 +308,20 @@ const SCHEMAS: Record<string, FieldSpec[]> = {
   'settlement:MintAgentSet': [pk('token_mint'), f('transfer_agent', 'bytes64')],
   'settlement:MintAgentCleared': [pk('token_mint')],
 
+  // ------------------------------------------------ AMM authority rotation
+  // Pool-scoped, unlike the compliance programs: the pool is part of the event
+  // and part of the pending-proposal PDA, so two pools can rotate independently.
+  'clmm:AuthorityProposed': [pk('pool'), pk('current'), pk('pending'), f('effective_slot')],
+  'clmm:AuthorityProposalCancelled': [pk('pool'), pk('pending')],
+  'dlmm:AuthorityProposed': [pk('pool'), pk('current'), pk('pending'), f('effective_slot')],
+  'dlmm:AuthorityProposalCancelled': [pk('pool'), pk('pending')],
+  'maverick:AuthorityProposed': [pk('pool'), pk('current'), pk('pending'), f('effective_slot')],
+  'maverick:AuthorityProposalCancelled': [pk('pool'), pk('pending')],
+  'twamm:AuthorityProposed': [pk('pool'), pk('current'), pk('pending'), f('effective_slot')],
+  'twamm:AuthorityProposalCancelled': [pk('pool'), pk('pending')],
+  'order_book:AuthorityProposed': [pk('book'), pk('current'), pk('pending'), f('effective_slot')],
+  'order_book:AuthorityProposalCancelled': [pk('book'), pk('pending')],
+
   // --------------------------------------------------------------- hooks
   'hooks:SwapRouted': [
     f('trade_id'),
