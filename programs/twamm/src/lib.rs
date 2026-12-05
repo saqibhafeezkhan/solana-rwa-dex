@@ -4294,4 +4294,150 @@ mod tests {
         // ...and at the effective slot it is accepted.
         assert!(apply_authority_proposal(&pending, &test_key(3), 15).is_ok());
     }
+
+    // -- randomized invariants ------------------------------------------
+    //
+    // Deterministic, dependency-free property tests over the segment math and
+    // the order books. `docs/security-review.md` names the TWAMM's order walk as
+    // the surface where a fuzzer would earn its runtime; `walk_order_list`
+    // itself needs a VM (it takes `AccountInfo`s), so these cover the pure half
+    // it calls into - the segment/accumulator math and the per-order claim - and
+    // the tests/e2e suite covers the walk through real accounts.
+
+    /// xorshift64*, so the corpus is reproducible from the seed alone.
+    struct Rng(u64);
+
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Self(seed | 1)
+        }
+
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        /// Uniform in `lo..=hi`.
+        fn range(&mut self, lo: u64, hi: u64) -> u64 {
+            debug_assert!(lo <= hi);
+            lo + self.next() % (hi - lo + 1)
+        }
+    }
+
+    #[test]
+    fn a_segment_never_lowers_k_and_never_drains_a_reserve() {
+        let mut rng = Rng::new(0xC0FF_EE00_1234_5678);
+        for _ in 0..2_000 {
+            let reserve_a = rng.range(1_000, 1_000_000_000);
+            let reserve_b = rng.range(1_000, 1_000_000_000);
+            let mut pool = pool_with(reserve_a, reserve_b);
+            // At most 1% of the reserve per second, so the offer is plausible
+            // for the reserve rather than guaranteed to saturate.
+            pool.sell_rate_a = rng.range(0, (reserve_a / 100).max(1));
+            pool.sell_rate_b = rng.range(0, (reserve_b / 100).max(1));
+            let dt = rng.range(0, 3_600) as i64;
+            let before = k(&pool);
+
+            execute_segment(&mut pool, dt).expect("a plausible segment executes");
+
+            assert!(
+                pool.reserve_a > 0 && pool.reserve_b > 0,
+                "reserves stay live"
+            );
+            if dt > 0 && (pool.sell_rate_a > 0 || pool.sell_rate_b > 0) {
+                assert!(k(&pool) >= before, "fees and rounding only lift k");
+            }
+        }
+    }
+
+    #[test]
+    fn splitting_a_stretch_of_time_never_pays_more_than_one_lump() {
+        let mut rng = Rng::new(0xDEAD_BEEF_0BAD_F00D);
+        for _ in 0..500 {
+            let reserve_a = rng.range(10_000, 10_000_000);
+            let reserve_b = rng.range(10_000, 10_000_000);
+            let rate_a = rng.range(1, (reserve_a / 1_000).max(1));
+            let rate_b = rng.range(0, (reserve_b / 1_000).max(1));
+            let total = rng.range(2, 3_600) as i64;
+
+            let mut lump = pool_with(reserve_a, reserve_b);
+            lump.sell_rate_a = rate_a;
+            lump.sell_rate_b = rate_b;
+            execute_segment(&mut lump, total).expect("lump executes");
+
+            let mut split = pool_with(reserve_a, reserve_b);
+            split.sell_rate_a = rate_a;
+            split.sell_rate_b = rate_b;
+            let mut remaining = total;
+            while remaining > 0 {
+                let step = rng.range(1, remaining as u64) as i64;
+                execute_segment(&mut split, step).expect("step executes");
+                remaining -= step;
+            }
+
+            // Splitting a sale across segments is never *worse* for the seller:
+            // each segment prices against the curve after the previous one, and
+            // a constant-product curve charges a lump a worse average price than
+            // the same flow chopped up. Per-segment truncation can shave a unit,
+            // so allow a small absolute slack on the accumulator.
+            assert!(split.acc_b_per_a + 1_000 >= lump.acc_b_per_a);
+            assert!(split.acc_a_per_b + 1_000 >= lump.acc_a_per_b);
+            // Whichever way it is sliced, the pool can only pay out what it holds.
+            assert!(split.reserve_a > 0 && split.reserve_b > 0);
+            assert!(lump.reserve_a > 0 && lump.reserve_b > 0);
+        }
+    }
+
+    #[test]
+    fn a_books_closing_never_claims_more_than_the_flow_it_took_part_in() {
+        let mut rng = Rng::new(0x5EED_0000_ABCD_1234);
+        for _ in 0..500 {
+            let mut pool = pool_with(1_000_000, 2_000_000);
+            pool.sell_rate_a = rng.range(1, 1_000);
+            let dt = rng.range(1, 3_600) as i64;
+            let reserve_b_before = pool.reserve_b;
+            execute_segment(&mut pool, dt).expect("segment executes");
+
+            let created = 0i64;
+            let expiry = dt;
+            let mut order = order_selling_a(pool.sell_rate_a, created, expiry, 0);
+            let sold = pool.sell_rate_a * dt as u64;
+            close_order_books(&mut order, &pool, sold).expect("books close");
+
+            // The only A seller, so its claim is the B the pool just paid out:
+            // it cannot exceed the reserve that funded it, and it cannot exceed
+            // the input it escrowed (a claim is priced per unit sold).
+            assert!(order.settled);
+            assert!(order.proceeds_out <= reserve_b_before);
+            assert!(order.sold == sold);
+            assert!(order.sold <= order.amount_in);
+        }
+    }
+
+    #[test]
+    fn an_empty_or_backwards_segment_is_a_no_op() {
+        let mut pool = pool_with(1_000_000, 1_000_000);
+        pool.sell_rate_a = 100;
+        let snapshot = (
+            pool.reserve_a,
+            pool.reserve_b,
+            pool.acc_b_per_a,
+            pool.acc_a_per_b,
+        );
+        execute_segment(&mut pool, 0).expect("zero dt is fine");
+        execute_segment(&mut pool, -5).expect("negative dt is fine");
+        assert_eq!(
+            snapshot,
+            (
+                pool.reserve_a,
+                pool.reserve_b,
+                pool.acc_b_per_a,
+                pool.acc_a_per_b
+            )
+        );
+    }
 }

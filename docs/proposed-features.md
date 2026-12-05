@@ -125,11 +125,12 @@ These limitations are documented in [`features.md`](features.md) or the program
 READMEs but are not yet written up as numbered proposals. They are recorded
 here so this list does not imply the rest of the protocol is complete.
 
-- **`transfer_hook` has one whitelist config per deployment, not per mint.**
-  `Config` is the single `[b"config"]` PDA, so every mint pointing at the same
-  hook deployment shares one Merkle root, one pause flag and one authority;
-  pausing one mint's compliance gate pauses them all. A per-mint config, or at
-  least a documented deployment-per-tree model, is missing.
+- ~~**`transfer_hook` has one whitelist config per deployment, not per mint.**~~
+  **Shipped.** `Config` is `[b"config", mint]` and whitelist entries are
+  `[b"whitelist", mint, owner]`, so each mint carries its own root, pause flag
+  and authority; `execute` can only read the config for the mint it was invoked
+  for. Pausing one asset no longer touches another. Kept here only as a record
+  of the gap, since it was the highest-value item on this list.
 - **`hooks` uses one global hook authority.** The custody ATA and the signer for
   the settlement CPI are the single `[b"hook_authority"]` PDA, so every
   settlement-routed pool shares one custody account per mint. Per-pool

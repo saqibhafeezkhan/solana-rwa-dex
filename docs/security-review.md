@@ -52,7 +52,7 @@ unguarded destinations.
 | M-8 | Medium | `maverick` | `add_liquidity` wrote `pool.has_static_baseline` on a read-only account, so the write was dropped | **Fixed** |
 | M-9 | Medium | `maverick` | `move_bins` exhausted the SBF heap (two live `Vec<Bin>`), so bin moves reverted on-chain | **Fixed** |
 | L-1 | Low | `oracle` | Accumulator overflow silently swallowed | **Fixed** |
-| L-2 | Low | `oracle` | Circuit breaker skipped until 2 observations exist | Open — inherent, alarm-logged |
+| L-2 | Low | `oracle` | Circuit breaker skipped until 2 observations exist, and skipped again whenever the ring buffer could not cover the 30-minute window | **Mitigated** — clipped-window TWAP + typed bypass events + opt-in fail-closed |
 | L-3 | Low | `clmm` | No admin/pause at all; only the oracle rail can halt swaps | **Fixed** |
 | L-4 | Low | `dlmm`, `maverick` | First-depositor share inflation (ERC-4626 pattern) | **Fixed** |
 | L-5 | Low | `transfer_hook` | `owner` account is unused by `execute` | **Documented** |
@@ -605,6 +605,28 @@ is quietly wrong is worse for a circuit breaker than one that stops.
 does), or emit an event when the fallback is taken.
 
 ### L-2 — the circuit breaker is inert until two observations exist
+
+> **Status: MITIGATED.** Two changes. (1) When the ring buffer cannot reach the
+> full 30-minute window — a pool swapping more than 100 times inside it, or one
+> coming back from a quiet period — the breaker now averages the **covered**
+> window (down to `MIN_BREAKER_COVERAGE_SECONDS = 60`) and emits
+> `BreakerCoveragePartial` instead of skipping. Skipping was the worse failure:
+> the breaker went quiet exactly when a pool was active enough to manipulate.
+> (2) The no-history case is now a typed `BreakerBypassed` event (not just a log
+> line), and a pool owner can opt into `strict_breaker`, which turns the same
+> case into a `TwapUnavailable` revert. The default stays permissive because
+> observations are written only by successful swaps: failing closed from genesis
+> would deadlock a new pool. The full-window contract of `get_twap` itself is
+> unchanged. The original text is kept below.
+>
+> **Layout note.** `strict_breaker` is appended after the observation array, so
+> the account grows by one byte (`OracleState::LEN` 4 078 → 4 079); every offset
+> a client or the e2e suite already reads is unchanged, but an oracle account
+> created by an earlier build is one byte short and will not load. `initialize`
+> writes the new `space`, so a fresh pool is fine; an existing one needs a
+> one-byte `realloc` in the upgrade, and the pools must not be mid-trade across
+> it. The three crates touched here rebuild clean and their e2e suites pass
+> (`oracle` 14, `transfer_hook` 3, `settlement` 9).
 
 `programs/oracle/src/lib.rs:143` (`check_deviation`) and `:178` (`trip_breaker`)
 both return `Ok(())` when the TWAP is unavailable. That is deliberate and
@@ -1713,7 +1735,7 @@ here.
 
 ## Verification this round
 
-* `cargo test --workspace` — **209 unit tests, exit 0**.
+* `cargo test --workspace` — **209 unit tests, exit 0** (superseded by Round 5).
 * `cargo test --manifest-path tests/e2e/Cargo.toml` — **85 cases, all green**
   (`clmm` 14, `dlmm` 8, `hooks` 4, `kyc_gate` 9, `maverick` 9, `oracle` 14,
   `order_book` 14, `rwa_mint` 1, `settlement` 7, `transfer_hook` 1, `twamm` 4).
@@ -1730,3 +1752,88 @@ here.
 and the AMMs' curve/fill internals, which are unchanged by this round. No
 fuzzing was added; `twamm::walk_order_list` remains the surface where a fuzzer
 would earn its runtime.
+
+---
+
+# Round 5 — breaker availability, and randomized invariants
+
+Scope: L-2 (the breaker going quiet), and randomized property coverage for the
+three surfaces earlier rounds left to inspection. No new externally reachable
+value path was added.
+
+## L-2 is mitigated, not just documented
+
+Two independent failure modes used to make the breaker return `Ok(())`:
+
+* **Cold start.** A pool has one genesis observation with price 0, so no TWAP
+  exists. This is unavoidable at creation: observations are written only by
+  successful swaps, and failing closed would deadlock the pool forever.
+* **Ring starvation.** With 100 slots and a 30-minute window, any pool swapping
+  more than ~100 times in 30 minutes has an oldest observation newer than the
+  window. The breaker used to skip — exactly when a pool is active enough to be
+  worth manipulating. This was the more serious half of the finding.
+
+`twap_at` now clips the window to the oldest observation held, and
+`breaker_price_at` uses that clipped average when it still covers at least
+`MIN_BREAKER_COVERAGE_SECONDS = 60`. `check_deviation` emits
+`BreakerCoveragePartial` with the coverage it actually averaged, so a shorter
+horizon is visible on chain rather than silent. `get_twap` keeps its old
+contract and still returns `None` for an uncovered window.
+
+The no-history case emits `BreakerBypassed` (typed, so a keeper does not have to
+scrape `ALARM:` logs), and `set_strict_breaker` lets the pool owner turn it into
+`TwapUnavailable` — a hard fail-closed mode. It is opt-in precisely because of
+the cold-start deadlock; a pool arms it once it has observations. Owner-only,
+using the same key as `unpause_pool` and the one `set_owner` keeps in sync.
+
+`strict_breaker` is appended after the observation array, so the offsets every
+client decoder already reads are unchanged and the account grows by one byte.
+An existing deployed oracle account is therefore one byte short and needs a
+one-byte `realloc` in the upgrade; `initialize` writes the new `space`, so fresh
+pools are unaffected.
+
+## Randomized invariant tests (stable, CI-covered)
+
+Added deterministic xorshift corpora to the existing unit suites:
+
+| Crate | Properties |
+| --- | --- |
+| `twamm` | Random segments never drain a reserve or lower `k`; splitting a sale is never worse for the seller than a lump (convexity, with rounding slack); a closed order's proceeds never exceed the reserve that funded them; zero/negative `dt` is a no-op. |
+| `transfer_hook` | A stored entry folds exactly like the proof it was built from; an out-of-range `depth` clamps instead of panicking; changing the owner, any sibling, the depth or the order changes the root; an empty proof is the leaf. |
+| `settlement` | For every non-zero scalar below the curve order, exactly one of `s` and `n-s` is low-s (the twin is refused); the predicate is monotone around the boundary. |
+
+These are property tests, not a coverage-guided campaign: no `libFuzzer` or
+Trident harness was added, because the repo's toolchain is stable-only and no
+fuzz runner is provisioned in CI. The account-level `twamm::walk_order_list`
+still needs a VM harness (or Trident) for a real campaign; the randomized tests
+above cover the pure math and proof code it depends on, and the e2e suite covers
+the walk through real accounts.
+
+## Also corrected
+
+`docs/proposed-features.md` §6 still described `transfer_hook` as having one
+config per deployment. It does not: the config is `[b"config", mint]` and
+entries are `[b"whitelist", mint, owner]`, enforced by seeds in every handler
+and covered by the e2e case `one_mints_pause_and_root_do_not_touch_another`.
+The proposal is marked shipped and the stale `[b"whitelist", owner]` references
+in the program docs and README are corrected.
+
+## Verification this round
+
+* `cargo fmt --all -- --check` — clean.
+* `cargo clippy --workspace --all-targets -- -D warnings` — clean.
+* `cargo test --workspace` — **242 unit tests across 13 targets, exit 0**.
+* `cargo-build-sbf --arch v1` for `oracle`, `transfer_hook`, `settlement`, then
+  `cargo test --manifest-path tests/e2e/Cargo.toml` — **109 cases, all green**
+  (`clmm` 18, `dlmm` 12, `hooks` 4, `kyc_gate` 10, `maverick` 13, `oracle` 16,
+  `order_book` 14, `rwa_mint` 2, `settlement` 9, `transfer_hook` 3, `twamm` 8).
+  The three rebuilt images are the ones the changed programs produced.
+
+Two of the new oracle cases are the ones this round needed: one proves only the
+owner can arm strict mode and that an unverifiable price is then refused
+(`TwapUnavailable`, 6012); the other seeds 300 seconds of history for the
+30-minute window and proves `check_deviation` reverts a 10x price on the clipped
+average instead of skipping (before the change it returned `Ok`).
+
+**Still not verified:** `tests/ts`, a live cluster, and a coverage-guided fuzz
+campaign.

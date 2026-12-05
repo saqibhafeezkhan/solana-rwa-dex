@@ -2483,6 +2483,137 @@ mod tests {
         assert!(!is_low_s(&signature_with_s([0xffu8; 32])));
     }
 
+    /// xorshift64*, so the corpus is reproducible from the seed alone.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        fn scalar(&mut self) -> [u8; 32] {
+            let mut out = [0u8; 32];
+            for chunk in out.chunks_mut(8) {
+                chunk.copy_from_slice(&self.next().to_le_bytes());
+            }
+            out
+        }
+    }
+
+    /// Little-endian byte-wise addition, for building `s + 1` in a test.
+    fn inc_be(mut v: [u8; 32]) -> [u8; 32] {
+        for byte in v.iter_mut().rev() {
+            let (sum, carry) = byte.overflowing_add(1);
+            *byte = sum;
+            if !carry {
+                break;
+            }
+        }
+        v
+    }
+
+    /// `v - 1`, big-endian. Only called on values the test knows are non-zero.
+    fn dec_be(mut v: [u8; 32]) -> [u8; 32] {
+        for byte in v.iter_mut().rev() {
+            let (diff, borrow) = byte.overflowing_sub(1);
+            *byte = diff;
+            if !borrow {
+                break;
+            }
+        }
+        v
+    }
+
+    /// `n - s` for the secp256k1 order `n = 2 * (n/2) + 1`, byte-wise.
+    fn twin_be(s: [u8; 32]) -> [u8; 32] {
+        let n = {
+            let mut n = [0u8; 32];
+            let mut carry = 0u16;
+            for i in (0..32).rev() {
+                let doubled = u16::from(HALF_CURVE_ORDER[i]) * 2 + carry;
+                n[i] = (doubled & 0xff) as u8;
+                carry = doubled >> 8;
+            }
+            assert_eq!(carry, 0, "the order fits in 256 bits");
+            inc_be(n)
+        };
+        let mut out = [0u8; 32];
+        let mut borrow = 0u16;
+        for i in (0..32).rev() {
+            let lhs = u16::from(n[i]);
+            let rhs = u16::from(s[i]) + borrow;
+            if lhs >= rhs {
+                out[i] = (lhs - rhs) as u8;
+                borrow = 0;
+            } else {
+                out[i] = (lhs + 256 - rhs) as u8;
+                borrow = 1;
+            }
+        }
+        out
+    }
+
+    /// The low-s rule is the only thing that stops a signature and its `(n-s)`
+    /// twin both being accepted as distinct authorizations, so it is the one
+    /// predicate here worth fuzzing: for every non-zero `s` below the order,
+    /// exactly one of the pair is accepted.
+    #[test]
+    fn exactly_one_of_a_signature_and_its_twin_is_low_s() {
+        let mut rng = Rng(0xFACE_B00C_1357_9BDF);
+        for _ in 0..2_000 {
+            let s = rng.scalar();
+            // Stay strictly inside (0, n/2] so the twin is a legal scalar.
+            let s = if is_low_s(&signature_with_s(s)) && s != [0u8; 32] {
+                s
+            } else {
+                [0u8; 32]
+            };
+            let s = if s == [0u8; 32] {
+                // A fixed non-zero, low half scalar.
+                let mut v = HALF_CURVE_ORDER;
+                v[31] = v[31].saturating_sub(1);
+                v
+            } else {
+                s
+            };
+
+            let twin = twin_be(s);
+            assert!(is_low_s(&signature_with_s(s)));
+            assert!(
+                !is_low_s(&signature_with_s(twin)),
+                "the (n-s) twin of a low signature must be refused"
+            );
+        }
+    }
+
+    /// Boundary and monotonicity: the predicate is a byte-wise comparison, so a
+    /// scalar below a low one is low and a scalar above a high one is high.
+    #[test]
+    fn low_s_is_monotone_around_the_boundary() {
+        let at_boundary = HALF_CURVE_ORDER;
+        assert!(is_low_s(&signature_with_s(at_boundary)));
+        let above = inc_be(at_boundary);
+        assert!(!is_low_s(&signature_with_s(above)));
+
+        let mut rng = Rng(0x0BAD_C0DE_DEAD_BEEF);
+        for _ in 0..500 {
+            let s = rng.scalar();
+            let low = is_low_s(&signature_with_s(s));
+            if s != [0u8; 32] {
+                assert_eq!(low, is_low_s(&signature_with_s(dec_be(s))));
+            }
+            // Saturating at 0xff..ff, the largest scalar stays high.
+            if s != [0xffu8; 32] {
+                assert_eq!(low, is_low_s(&signature_with_s(inc_be(s))));
+            }
+        }
+    }
+
     #[test]
     fn account_sizes_match_the_documented_layouts() {
         // 8 discriminator + 8 id + 32 taker + 32 mint + 8 amount +

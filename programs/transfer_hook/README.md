@@ -4,7 +4,7 @@ An Anchor-based implementation of the **SPL Transfer Hook Interface** for **SPL 
 
 This program enforces institutional compliance and regulatory whitelisting for Real World Asset (RWA) tokens. On every token transfer it cryptographically validates that **both** the sending and the receiving wallet belong to an authorized institution, each proved with a **Merkle Tree Proof** verified against an on-chain root. Gating both sides is the difference between "only whitelisted institutions may hold the token" and "a delisted holder may still sell out": a recipient-only check cannot stop an outflow.
 
-Each institution's proof lives in its own `WhitelistEntry` PDA (`[b"whitelist", owner]`). Token-2022 derives those two addresses for every transfer from the token accounts' `owner` fields and hands them to `execute` as accounts, because it gives the hook no way to receive instruction data of its own — see [How the Proof Reaches the Hook](#how-the-proof-reaches-the-hook).
+Each institution's proof lives in its own `WhitelistEntry` PDA (`[b"whitelist", mint, owner]`). Token-2022 derives those two addresses for every transfer from the token accounts' `owner` fields and hands them to `execute` as accounts, because it gives the hook no way to receive instruction data of its own — see [How the Proof Reaches the Hook](#how-the-proof-reaches-the-hook).
 
 ---
 
@@ -341,7 +341,7 @@ pub fn initialize_extra_account_meta_list(
 ---
 
 ### 7. `set_whitelist_entry`
-Creates or refreshes an institution's `WhitelistEntry` at `[b"whitelist", owner]`, which is where the hook reads that institution's Merkle path. Authority-only, and the supplied path is folded against the **live** root before it is stored (`ProofNotInWhitelist`), so a mistyped or already-rotated proof can never become an entry.
+Creates or refreshes an institution's `WhitelistEntry` at `[b"whitelist", mint, owner]`, which is where the hook reads that institution's Merkle path. Authority-only, and the supplied path is folded against the **live** root before it is stored (`ProofNotInWhitelist`), so a mistyped or already-rotated proof can never become an entry.
 
 The institution does not sign: the authority vouches for it, which is what lets an institution be onboarded from a cold vault or a custodian's account.
 
@@ -406,7 +406,7 @@ pub fn set_whitelist_entries_batch<'info>(
 
 **Accounts:** `config`, `authority` (signer, pays missing accounts' rent), and
 `system_program`, then **two remaining accounts per entry, in item order** — the
-`owner` wallet (seed/leaf only) and the `[b"whitelist", owner]` entry (mut).
+`owner` wallet (seed/leaf only) and the `[b"whitelist", mint, owner]` entry (mut).
 Missing entry accounts are created with a system CPI; existing ones are
 refreshed in place. The account list must be exactly `2 × entries.len()`
 (`BatchAccountsMismatch`).
@@ -428,7 +428,7 @@ pub fn close_whitelist_entries_batch<'info>(
 
 **Parameters:** none — `remaining_accounts` is one entry account per delisted
 wallet (1 to 8). The handler reads the owner from each entry, re-derives
-`[b"whitelist", owner]`, refuses duplicates (`DuplicateInBatch`) and closes the
+`[b"whitelist", mint, owner]`, refuses duplicates (`DuplicateInBatch`) and closes the
 account manually so a batch of manual closes stays within one transaction. Each
 entry emits `WhitelistEntryClosed { owner }`.
 
@@ -818,7 +818,7 @@ Reading the root back from the mint's `Config` PDA is the check that catches a s
 
 …and that is the whole payload. `invoke_execute` forwards **none** of the transfer instruction's trailing bytes, so a proof cannot be delivered as an argument. Appending one is not merely ignored: `transfer_checked` requires an exact data length, so extra bytes make Token-2022 reject the entire transfer with `InvalidInstructionData` before the hook is reached.
 
-**The proofs travel as accounts.** Each institution has a `WhitelistEntry` PDA at `[b"whitelist", owner]` holding its path, and the mint's `ExtraAccountMetaList` tells Token-2022 to resolve, for every transfer, the entries belonging to the two token accounts' `owner` fields:
+**The proofs travel as accounts.** Each institution has a `WhitelistEntry` PDA at `[b"whitelist", mint, owner]` holding its path, and the mint's `ExtraAccountMetaList` tells Token-2022 to resolve, for every transfer, the entries belonging to the two token accounts' `owner` fields:
 
 | Index in the transfer's accounts | Used as | Resolved entry |
 | ---: | :--- | :--- |

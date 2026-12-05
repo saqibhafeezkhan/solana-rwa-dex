@@ -15,7 +15,7 @@
 //! is ever called.
 //!
 //! The proofs travel as **accounts** instead. Each whitelisted institution has
-//! a `WhitelistEntry` PDA at `[b"whitelist", owner]` holding its Merkle path,
+//! a `WhitelistEntry` PDA at `[b"whitelist", mint, owner]` holding its Merkle path,
 //! and the `ExtraAccountMetaList` tells Token-2022 to derive - for every
 //! transfer - the two entries that belong to the sending and the receiving
 //! token account's `owner` field. Token-2022 then appends the caller-supplied
@@ -1056,8 +1056,9 @@ impl Config {
 ///
 /// Stored rather than passed, because Token-2022 gives the hook no way to
 /// receive instruction data it did not construct itself - and it constructs only
-/// the amount. The PDA is `[b"whitelist", owner]`, which is what makes the entry
-/// resolvable from a token account's `owner` field, and `owner` is stored so
+/// the amount. The PDA is `[b"whitelist", mint, owner]`, which is what makes the
+/// entry resolvable from the transfer's mint and a token account's `owner` field,
+/// and `owner` is stored so
 /// `execute` can prove the entry it was handed is the one for the wallet being
 /// checked.
 ///
@@ -1351,7 +1352,7 @@ pub struct Execute<'info> {
     pub extra_account_meta_list: UncheckedAccount<'info>,
 
     /// The sender's whitelist entry, resolved by Token-2022 from the
-    /// `ExtraAccountMetaList` as `[b"whitelist", source_token.owner]`.
+    /// `ExtraAccountMetaList` as `[b"whitelist", mint, source_token.owner]`.
     /// Zero-copy: two deserialized entries would not fit the SBF stack frame.
     pub source_entry: AccountLoader<'info, WhitelistEntry>,
 
@@ -1562,7 +1563,7 @@ mod tests {
     /// The same call, with the entries' stored `owner` fields settable
     /// separately from the token accounts' owners.
     ///
-    /// Token-2022 always derives `[b"whitelist", owner]` from the token account,
+    /// Token-2022 always derives `[b"whitelist", mint, owner]` from the transfer,
     /// so the two agree on every hook call it makes; differing values model the
     /// direct call the binding check in `execute` exists for.
     #[allow(clippy::too_many_arguments)]
@@ -2371,6 +2372,118 @@ mod tests {
             assert!(!meta.is_signer);
             assert!(!meta.is_writable);
         }
+    }
+
+    /// xorshift64*, so the corpus is reproducible from the seed alone.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        fn bytes32(&mut self) -> [u8; 32] {
+            let mut out = [0u8; 32];
+            for chunk in out.chunks_mut(8) {
+                chunk.copy_from_slice(&self.next().to_le_bytes());
+            }
+            out
+        }
+    }
+
+    // -- randomized Merkle invariants ------------------------------------
+    //
+    // The fold is the whole whitelist: two proofs must land on one root for a
+    // transfer to pass, so the properties below are the ones a forger would have
+    // to break. They are deterministic, dependency-free, and run in CI (the
+    // hook's own `execute` needs a VM, which the e2e suite supplies).
+
+    /// The stored entry and a direct proof must fold identically: `execute`
+    /// reads the entry, `set_whitelist_entry` validates a proof, and the two
+    /// must agree or an entry the authority accepted could never verify.
+    #[test]
+    fn a_stored_entry_folds_exactly_like_the_proof_it_was_built_from() {
+        let mut rng = Rng(0xABCD_EF01_2345_6789);
+        for _ in 0..500 {
+            let owner = Pubkey::new_unique();
+            let depth = (rng.next() % (MAX_PROOF_DEPTH as u64 + 1)) as usize;
+            let mut proof = [[0u8; 32]; MAX_PROOF_DEPTH];
+            for slot in proof.iter_mut().take(depth) {
+                *slot = rng.bytes32();
+            }
+
+            let entry = WhitelistEntry {
+                owner,
+                mint: Pubkey::new_unique(),
+                depth: depth as u8,
+                proof,
+            };
+
+            assert_eq!(
+                root_from_entry(&owner, &entry),
+                root_from_proof(&owner, &proof[..depth])
+            );
+        }
+    }
+
+    /// A `depth` that somehow exceeds the array is clamped, not panicked on.
+    /// The field is written under a length check, so this is defence in depth.
+    #[test]
+    fn an_over_long_depth_is_clamped_rather_than_panicking() {
+        let owner = Pubkey::new_unique();
+        let mut rng = Rng(0x1122_3344_5566_7788);
+        let mut proof = [[0u8; 32]; MAX_PROOF_DEPTH];
+        for slot in proof.iter_mut() {
+            *slot = rng.bytes32();
+        }
+        let mut entry = WhitelistEntry {
+            owner,
+            mint: Pubkey::new_unique(),
+            depth: MAX_PROOF_DEPTH as u8,
+            proof,
+        };
+        let full = root_from_entry(&owner, &entry);
+
+        entry.depth = u8::MAX;
+        assert_eq!(root_from_entry(&owner, &entry), full);
+    }
+
+    /// Changing the owner, any sibling on the path, or the depth changes the
+    /// root. A fold that ignored an input would admit wallets that were never
+    /// whitelisted.
+    #[test]
+    fn every_input_to_the_fold_matters() {
+        let mut rng = Rng(0x9988_7766_5544_3322);
+        for _ in 0..200 {
+            let owner = Pubkey::new_unique();
+            let proof = [rng.bytes32(), rng.bytes32()];
+            let root = root_from_proof(&owner, &proof);
+
+            assert_ne!(root, root_from_proof(&Pubkey::new_unique(), &proof));
+            assert_ne!(root, root_from_proof(&owner, &proof[..1]));
+            assert_ne!(root, root_from_proof(&owner, &[proof[1], proof[0]]));
+            let mut tampered = proof;
+            tampered[1][0] ^= 0x01;
+            assert_ne!(root, root_from_proof(&owner, &tampered));
+        }
+    }
+
+    /// The empty proof is the single-member tree: the root is the owner's leaf.
+    #[test]
+    fn a_single_member_tree_folds_to_its_leaf() {
+        let owner = Pubkey::new_unique();
+        assert_eq!(root_from_proof(&owner, &[]), leaf_of(&owner));
+        // And it is distinct from any other wallet's leaf.
+        assert_ne!(leaf_of(&owner), leaf_of(&Pubkey::new_unique()));
+    }
+
+    fn leaf_of(owner: &Pubkey) -> [u8; 32] {
+        hashv(&[&LEAF_PREFIX, owner.as_ref()]).to_bytes()
     }
 
     #[test]

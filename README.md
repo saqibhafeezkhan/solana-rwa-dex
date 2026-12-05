@@ -15,8 +15,8 @@ route through the same rails.
 | --- | --- |
 | Anchor programs | 11 programs + 2 shared libs, SBPF v1 build clean |
 | Frontend | Vite + React + TypeScript trading console (`app/web`) |
-| Unit tests | `cargo test --workspace` — 209 tests, green |
-| End-to-end tests | `tests/e2e` (LiteSVM, built SBF images) — 85 cases, green |
+| Unit tests | `cargo test --workspace` — 242 tests, green |
+| End-to-end tests | `tests/e2e` (LiteSVM, built SBF images) — 109 cases, green |
 | Observability | Typed Anchor events on every state transition in all 11 programs (catalog: [`docs/features.md` §5.5](docs/features.md#55-typed-events)) |
 | Security review | [`docs/security-review.md`](docs/security-review.md) — findings fixed or explicitly accepted |
 
