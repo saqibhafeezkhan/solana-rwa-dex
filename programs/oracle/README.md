@@ -21,7 +21,7 @@ Because the accumulator is genesis-based (it only ever grows), a TWAP over a lon
 
 * **Pool-authoritative writes.** `record_observation` requires the pool PDA itself as a `Signer` and verifies it matches `oracle_state.pool`. Nobody else — not the admin — can write a price.
 * **PDA-derived state, one per pool.** The oracle account is `[b"oracle", pool_key]`, so it is always discoverable from the pool and cannot be swapped for a look-alike account. Where the context carries a pool account the address is checked by an Anchor `seeds` constraint; `get_twap` and `unpause_pool` have none to derive from, so they check it in the handler against the pool the state records (`InvalidOracleState`). That split is deliberate: a `seeds` expression that read the account's own `pool` field would have to `unwrap`, turning a malformed account into a program abort instead of an error (S-5). Every instruction that takes a price from its caller — `initialize`, `check_deviation`, `trip_breaker` — additionally requires the pool PDA itself as a `Signer`, and every one of them verifies it against `oracle_state.pool`. `record_observation` does the same, which is why nothing in this program trusts a price a stranger supplied.
-* **100-observation ring buffer.** `OBSERVATION_COUNT = 100` slots wrap around; the oldest observation is overwritten once the buffer is full. 100 updates is ample for a 30-minute breaker window at typical swap frequency; pools that swap every slot for 30 minutes straight would want to raise the count.
+* **100-observation ring buffer, with a clipped-window fallback.** `OBSERVATION_COUNT = 100` slots wrap around; the oldest observation is overwritten once the buffer is full. A pool that swaps more than 100 times inside the 30-minute window can no longer cover the full window from history — so the breaker averages the **covered** portion (at least `MIN_BREAKER_COVERAGE_SECONDS = 60`) and emits `BreakerCoveragePartial`, instead of skipping the check. That closes the old starvation hole: the breaker used to go quiet exactly when a pool was busy enough to be worth manipulating. The public `get_twap` contract is unchanged and still answers `None` for an uncovered window.
 * **Genesis-based accumulator with extrapolation.** The newest observation's price is extrapolated forward to `now` (`cumulative_newest + price × (now − newest_ts)`) before the window division, so a TWAP stays correct even when the last swap was long ago.
 * **Interpolation at the window boundary.** If `now − seconds_ago` falls strictly between two stored observations, the accumulator is linearly interpolated at the boundary, exactly as Uniswap's `observe` does.
 * **Graceful cold start.** With no history, the breaker does not block trading forever: until the window is covered *and* a non-zero price exists, `check_deviation` skips the comparison and logs why. The genesis observation records `sqrt_price = 0` ("price not yet known"), and the accumulator only advances while a known price is live.
@@ -111,6 +111,7 @@ Now suppose a flash loan pumps the pool to `S = 4.0` at `t = 4`. `cumulative_now
 | Constant | Value | Purpose |
 | :--- | :--- | :--- |
 | `OBSERVATION_COUNT` | `100` | Ring-buffer slots. Each holds one `Observation` (40 bytes). |
+| `MIN_BREAKER_COVERAGE_SECONDS` | `60` | Shortest covered window the breaker will average when the ring cannot reach the full 30 minutes. |
 | `DEVIATION_WINDOW_SECONDS` | `1800` | TWAP window used internally by `check_deviation` (30 minutes). |
 | `BPS_DENOMINATOR` | `10_000` | Basis-point denominator for the deviation math. |
 | Oracle PDA seed | `b"oracle"` | `[b"oracle", pool_key]` → the per-pool oracle state. |
@@ -143,7 +144,9 @@ Now suppose a flash loan pumps the pool to `S = 4.0` at `t = 4`. `cumulative_now
 
 ### Account layout
 
-`OracleState` is **4 078 bytes** including the 8-byte discriminator:
+`OracleState` is **4 079 bytes** including the 8-byte discriminator
+(`strict_breaker` is appended after the observations, so no existing field offset
+moves):
 
 | Field | Type | Meaning |
 | :--- | :--- | :--- |
@@ -155,6 +158,7 @@ Now suppose a flash loan pumps the pool to `S = 4.0` at `t = 4`. `cumulative_now
 | `bump` | `u8` | Cached PDA bump. |
 | `max_deviation_bps` | `u16` | Deviation threshold the breaker enforces (sqrt-price bps); fixed at initialization. |
 | `observations` | `[Observation; 100]` | The ring buffer. |
+| `strict_breaker` | `u8` | `1` = refuse a trade the breaker cannot verify (`TwapUnavailable`); `0` = allow it and emit `BreakerBypassed`. Off at creation. |
 
 `Observation` is 40 bytes:
 
@@ -227,6 +231,18 @@ pub fn set_owner(ctx: Context<SetOwner>, new_owner: Pubkey) -> Result<()>
 ```
 
 Rotates the unpause owner. The **pool PDA must sign**, which on-chain means only the AMM that owns the pool can call it — normally from that pool's `set_authority`, so the unpause key follows the pool authority instead of being left on a rotated-out key. Rejects `Pubkey::default()` (`InvalidOwner`) and verifies the state is `[b"oracle", pool]` for the signing pool (`InvalidOracleState`, `UnauthorizedPool`).
+
+### 8. `set_strict_breaker`
+
+```rust
+pub fn set_strict_breaker(ctx: Context<SetStrictBreaker>, strict: bool) -> Result<()>
+```
+
+Turns the breaker's **fail-closed mode** on or off. Owner-only: the signer must equal `oracle_state.owner`, the same key `unpause_pool` uses and that the pool's `set_authority` keeps in sync via `set_owner`. Emits `BreakerModeSet`.
+
+With the flag **off** (the default, and the only setting a freshly created pool can safely have) a swap whose price cannot be verified is allowed, and the bypass is recorded as a typed `BreakerBypassed` event plus the `ALARM:` log line. With it **on**, the same trade is refused with `TwapUnavailable` instead. Fail-closed is opt-in rather than the default because observations are only written by *successful* swaps: a pool that failed closed from genesis could never record its first price, and could never trade again. Arm the pool once it has a few observations.
+
+Strict mode is a risk policy, not a price write, so it does not require the pool PDA's signature — the admin/multisig that owns the pool signs directly.
 
 ---
 
@@ -371,9 +387,12 @@ The guard's accounts are read-only, and the threshold is not a parameter — it 
 
 State changes emit typed Anchor events via `emit!` (a `Program data` log; full
 catalog in [`docs/features.md` §5.5](../../docs/features.md#55-typed-events)).
-`get_twap` and `check_deviation` are read-only and emit nothing; the skip paths
-in `check_deviation`/`trip_breaker` still emit the `ALARM:` `msg!` lines that a
-keeper watches for an unarmed breaker.
+`get_twap` is read-only and emits nothing. `check_deviation` writes nothing but
+*does* emit on its fallback paths, so a keeper can index an unarmed or clipped
+breaker without scraping logs: `BreakerBypassed` (no usable TWAP, trade allowed),
+`BreakerBypassRefused` (no usable TWAP, trade refused in strict mode) and
+`BreakerCoveragePartial` (the check ran on a shorter window than configured).
+The `ALARM:` `msg!` lines are kept alongside them for log-only consumers.
 
 | Event | Emitted by | Carries |
 | :--- | :--- | :--- |
@@ -382,6 +401,10 @@ keeper watches for an unarmed breaker.
 | `BreakerTripped` | `trip_breaker` | `pool`, `deviation_bps`, `max_deviation_bps`, `sqrt_price_x64` |
 | `PoolUnpaused` | `unpause_pool` | `pool`, `owner` |
 | `OracleOwnerUpdated` | `set_owner` | `pool`, `previous`, `current` |
+| `BreakerModeSet` | `set_strict_breaker` | `pool`, `strict`, `owner` |
+| `BreakerBypassed` | `check_deviation` / `trip_breaker` | `pool`, `observation_count`, `strict` |
+| `BreakerBypassRefused` | `check_deviation` / `trip_breaker` | `pool`, `observation_count` |
+| `BreakerCoveragePartial` | `check_deviation` / `trip_breaker` | `pool`, `coverage_seconds`, `required_seconds` |
 
 A pool's own `trip_breaker` CPIs this program, so a tripped pool produces this
 `BreakerTripped` (with the deviation that fired) and nothing extra from the AMM.
@@ -402,6 +425,7 @@ A pool's own `trip_breaker` CPIs this program, so a tripped pool produces this
 | `PriceWithinThreshold` (6009) | `Price is within the deviation threshold; breaker did not trip` | `trip_breaker` called with a well-behaved price; nothing is paused. |
 | `InvalidOwner` (6010) | `The oracle owner cannot be the default pubkey` | `initialize` was called with `owner = Pubkey::default()`: the pool could never unpause. |
 | `InvalidOracleState` (6011) | `The account is not the oracle PDA for the pool it records` | `get_twap` / `unpause_pool` were handed an oracle account that is not `[b"oracle", pool]` for the pool the state records. |
+| `TwapUnavailable` (6012) | `No usable TWAP: the breaker is in strict mode and cannot verify this price` | `check_deviation` / `trip_breaker` ran with `strict_breaker = 1` and no covered window of at least `MIN_BREAKER_COVERAGE_SECONDS`. |
 
 ---
 
@@ -438,7 +462,7 @@ That suite pins the genesis state and PDA layout byte-for-byte, the accumulator 
 ## ⚠️ Design Notes & Limits
 
 1. **The oracle never prices anything by itself.** It stores what the pool tells it and blocks trades that look wrong. Price discovery stays with the CLMM/DLMM/TWAMM pools; arbitrage keeps those honest between observations.
-2. **100 observations bound the usable window.** A pool swapping constantly for longer than ~100 updates cannot serve a 30-minute TWAP from history; raise `OBSERVATION_COUNT` (and the account size) if your update rate demands it.
+2. **100 observations bound the full window, but no longer the check.** A pool swapping constantly for longer than ~100 updates cannot serve a full 30-minute TWAP from history. The breaker now averages the covered portion and emits `BreakerCoveragePartial`, so it keeps guarding at a shorter horizon; `get_twap` still returns `None` for a window the ring cannot cover, and raising `OBSERVATION_COUNT` (with the account size) restores the full window.
 3. **A trip is a halt, not a rebalance.** Nothing stabilizes the price while paused — the breaker exists to give humans time to look, not to defend the price automatically. `unpause_pool` should follow an investigation, ideally by a multisig.
 4. **The breaker trusts the pool's spot input.** `check_deviation` takes the incoming price as an argument from the calling pool; a buggy pool could pass the TWAP itself and never trip. Integration should pass the same price the swap will actually execute at.
 5. **No fee, no token, no admin upgrade path inside the program.** The owner can only unpause; writes are PDA-gated; there is no mint authority and no fund movement of any kind.

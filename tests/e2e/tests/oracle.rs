@@ -52,6 +52,7 @@ const IX_GET_TWAP: [u8; 8] = [110, 181, 179, 141, 85, 10, 37, 120];
 const IX_CHECK_DEVIATION: [u8; 8] = [122, 253, 206, 161, 253, 111, 194, 213];
 const IX_TRIP_BREAKER: [u8; 8] = [141, 130, 124, 235, 77, 100, 183, 10];
 const IX_UNPAUSE_POOL: [u8; 8] = [241, 148, 129, 243, 222, 125, 125, 160];
+const IX_SET_STRICT_BREAKER: [u8; 8] = [22, 21, 81, 107, 192, 215, 92, 116];
 
 /// Program errors this test asserts on, in the enum's order.
 const ERR_UNAUTHORIZED_POOL: u32 = 6000;
@@ -61,6 +62,7 @@ const ERR_PRICE_DEVIATION_EXCEEDED: u32 = 6003;
 const ERR_TIMESTAMP_MOVED_BACKWARDS: u32 = 6006;
 const ERR_INVALID_THRESHOLD: u32 = 6008;
 const ERR_PRICE_WITHIN_THRESHOLD: u32 = 6009;
+const ERR_TWAP_UNAVAILABLE: u32 = 6012;
 
 /// Oracle state layout (borsh): discriminator, pool, owner, is_paused,
 /// observation_index, observation_count, bump, max_deviation_bps, then the
@@ -71,6 +73,8 @@ const STATE_INDEX: usize = 73;
 const STATE_COUNT: usize = 74;
 const STATE_THRESHOLD: usize = 76;
 const STATE_OBSERVATIONS: usize = 78;
+/// `strict_breaker` is appended after the 100 * 40-byte observation array.
+const STATE_STRICT: usize = STATE_OBSERVATIONS + 100 * 40;
 /// Observation layout: timestamp (i64), sqrt_price (u128), cumulative (u128).
 const OBS_SIZE: usize = 40;
 
@@ -308,6 +312,21 @@ impl Instructions {
                 AccountMeta::new(authority, true),
             ],
             data: IX_UNPAUSE_POOL.to_vec(),
+        }
+    }
+
+    /// `strict_breaker` is a risk-policy switch, so the oracle owner signs it
+    /// directly (the same key `unpause_pool` uses).
+    fn set_strict_breaker(pool: Address, authority: Address, strict: bool) -> Instruction {
+        let mut data = IX_SET_STRICT_BREAKER.to_vec();
+        data.push(u8::from(strict));
+        Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![
+                AccountMeta::new(oracle_pda(pool), false),
+                AccountMeta::new_readonly(authority, true),
+            ],
+            data,
         }
     }
 }
@@ -811,4 +830,94 @@ fn the_ring_buffer_wraps_and_still_serves_its_window() {
     assert_eq!(ts, 1_000_099, "the genesis slot was overwritten");
     assert_eq!(price, PRICE_1);
     assert!(cum > 0);
+}
+
+#[test]
+fn only_the_owner_can_arm_strict_mode_and_it_fails_closed_without_a_twap() {
+    let mut fixture = setup();
+
+    // Default is permissive: a genesis-only oracle has no TWAP, so the guard
+    // allows the trade and the bypass is what a keeper watches for.
+    send(
+        &mut fixture.svm,
+        &fixture.payer,
+        &[Instructions::check_deviation(fixture.pool, PRICE_1)],
+    );
+    let state = data_of(&fixture.svm, oracle_pda(fixture.pool));
+    assert_eq!(state[STATE_STRICT], 0, "a new pool is not fail-closed");
+
+    // A stranger cannot flip the policy.
+    let impostor = Keypair::new();
+    fixture.svm.airdrop(&impostor.pubkey(), LAMPORTS).unwrap();
+    let code = send_error(
+        &mut fixture.svm,
+        &impostor,
+        &[Instructions::set_strict_breaker(
+            fixture.pool,
+            impostor.pubkey(),
+            true,
+        )],
+    );
+    assert_eq!(code, ERR_UNAUTHORIZED);
+
+    // The owner can, and the same unverifiable price is then refused rather
+    // than silently allowed.
+    send(
+        &mut fixture.svm,
+        &fixture.payer,
+        &[Instructions::set_strict_breaker(fixture.pool, fixture.pool, true)],
+    );
+    let state = data_of(&fixture.svm, oracle_pda(fixture.pool));
+    assert_eq!(state[STATE_STRICT], 1);
+    let code = send_error(
+        &mut fixture.svm,
+        &fixture.payer,
+        &[Instructions::check_deviation(fixture.pool, PRICE_1)],
+    );
+    assert_eq!(code, ERR_TWAP_UNAVAILABLE);
+
+    // Disarming restores the permissive path.
+    send(
+        &mut fixture.svm,
+        &fixture.payer,
+        &[Instructions::set_strict_breaker(
+            fixture.pool,
+            fixture.pool,
+            false,
+        )],
+    );
+    send(
+        &mut fixture.svm,
+        &fixture.payer,
+        &[Instructions::check_deviation(fixture.pool, PRICE_1)],
+    );
+}
+
+#[test]
+fn a_clipped_window_still_guards_the_pool() {
+    let mut fixture = setup_at(1_000_000);
+
+    // 300s of price-1 history: far short of the 30-minute window, but above
+    // `MIN_BREAKER_COVERAGE_SECONDS`. Before the change, this skipped the
+    // check entirely (the ring did not reach back 1 800s); now it must average
+    // the covered 300s and revert a price 10x away from it.
+    record_from(&mut fixture, 1_000_000, &[PRICE_1, PRICE_1]);
+    set_time(&mut fixture.svm, 1_000_000 + 300);
+
+    let code = send_error(
+        &mut fixture.svm,
+        &fixture.payer,
+        &[Instructions::check_deviation(fixture.pool, PRICE_10)],
+    );
+    assert_eq!(
+        code, ERR_PRICE_DEVIATION_EXCEEDED,
+        "a short window must still be checked, not skipped"
+    );
+
+    // The same reference price allows a trade that is inside the threshold.
+    send(
+        &mut fixture.svm,
+        &fixture.payer,
+        &[Instructions::check_deviation(fixture.pool, PRICE_1)],
+    );
 }

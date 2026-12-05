@@ -256,7 +256,7 @@ that this closed).
   instruction too, so the binding is re-checked rather than assumed.
 - **Proofs arrive as accounts, not instruction data.** Token-2022 constructs the
   hook's data itself (`[SPL_DISC][amount u64]`) and forwards no trailing bytes, so
-  the mint's `ExtraAccountMetaList` resolves `[b"whitelist", owner]` for both
+  the mint's `ExtraAccountMetaList` resolves `[b"whitelist", mint, owner]` for both
   token accounts with `Seed::AccountData` at offset 32 (the `owner` field of the
   base token-account layout). A wallet with no entry cannot be a party to a
   transfer at all: Token-2022 has no account to resolve and the transaction fails
@@ -400,6 +400,7 @@ transaction that **succeeds**.
 | `trip_breaker` | `(current_sqrt_price_x64: u128)` | The latch; permissionless via the pool; sets `is_paused = 1`. |
 | `unpause_pool` | `()` | Owner only. |
 | `set_owner` | `(new_owner: Pubkey)` | Pool PDA must sign; rotates the unpause owner. The AMMs call this from `set_authority`. |
+| `set_strict_breaker` | `(strict: bool)` | Oracle owner only; fail-closed mode for a price the breaker cannot verify (`TwapUnavailable`). |
 
 **Mechanisms & guards**
 
@@ -1142,7 +1143,7 @@ instruction, after the state transition it describes.
 | `rwa_mint` | `MintCreated`, `TokensMinted`, `TokensTransferred`, `TransferFeeUpdated` | `create_rwa_mint`, `mint_to`, `mint_to_batch`, `transfer`, `update_transfer_fee` |
 | `transfer_hook` | `WhitelistInitialized`, `RootUpdated`, `RootPublished`, `PausedSet`, `AuthorityProposed`, `AuthorityProposalCancelled`, `AuthorityUpdated`, `ExtraAccountMetaListInitialized`, `WhitelistEntrySet`, `WhitelistEntryClosed`, `TransferApproved` | the matching instruction; `TransferApproved` fires on **every** whitelisted transfer |
 | `kyc_gate` | `KycGateInitialized`, `KycIssued`, `KycRevoked`, `AuthorityProposed`, `AuthorityProposalCancelled`, `AuthorityUpdated` | `initialize_kyc_mint`, `issue_kyc`, `revoke_kyc`, `issue_kyc_batch`, `revoke_kyc_batch`, `propose_authority`, `accept_authority`, `cancel_authority_proposal` |
-| `oracle` | `OracleInitialized`, `ObservationRecorded`, `BreakerTripped`, `PoolUnpaused`, `OracleOwnerUpdated` | `initialize`, `record_observation`, `trip_breaker`, `unpause_pool`, `set_owner` |
+| `oracle` | `OracleInitialized`, `ObservationRecorded`, `BreakerTripped`, `PoolUnpaused`, `OracleOwnerUpdated`, `BreakerModeSet`, `BreakerBypassed`, `BreakerBypassRefused`, `BreakerCoveragePartial` | `initialize`, `record_observation`, `trip_breaker`, `unpause_pool`, `set_owner`, `set_strict_breaker`, `check_deviation` (fallback paths only) |
 | `settlement` | `ConfigInitialized`, `HooksAuthorityUpdated`, `TransferAgentUpdated`, `ExpiryWindowUpdated`, `AgentPolicyUpdated`, `AuthorityProposed`, `AuthorityProposalCancelled`, `AuthorityUpdated`, `SettlementInitiated`, `TradeSettled`, `SettlementCancelled`, `SettlementExpired`, `SettlementClosed`, `MintAgentSet`, `MintAgentCleared` | the matching instruction |
 | `hooks` | `SwapRouted`, `HookAuthorityFunded` | `after_swap`, `fund_hook_authority` |
 | `clmm` | `PoolInitialized`, `LiquidityAdded`, `LiquidityRemoved`, `FeesCollected`, `SwapExecuted`, `ProtocolFeeUpdated`, `ProtocolFeesCollected`, `PositionTransferred`, `PausedSet`, `AuthorityUpdated` | the matching instruction |
@@ -1324,8 +1325,8 @@ cargo test --workspace                    # unit tests
 
 | Layer | Location | Coverage |
 | :--- | :--- | :--- |
-| Unit tests | `programs/*`, `libs/*` | Math, fee formulas, bitmap/ring-buffer logic, guards, account sizes. Reported: 209 tests. |
-| E2E (LiteSVM) | `tests/e2e/tests/{clmm,dlmm,hooks,kyc_gate,maverick,oracle,order_book,rwa_mint,settlement,transfer_hook,twamm}.rs` | Built program images against the real SPL token program, signed transactions. Reported: 85 cases. |
+| Unit tests | `programs/*`, `libs/*` | Math, fee formulas, bitmap/ring-buffer logic, guards, account sizes, randomized invariants. Reported: 242 tests. |
+| E2E (LiteSVM) | `tests/e2e/tests/{clmm,dlmm,hooks,kyc_gate,maverick,oracle,order_book,rwa_mint,settlement,transfer_hook,twamm}.rs` | Built program images against the real SPL token program, signed transactions. Reported: 109 cases. |
 | TS integration | `tests/ts/rwa-dex.ts`, `tests/ts/test_anchor_litesvm.ts` | Runs against a local validator: whitelist enforcement (both sides, plus a root rotation), the Token-2022 escrow → time lock → secp256k1 release → compliance refund flow, mint + `mint_to`, and the anchor harness — all passing. |
 | Web unit tests | `app/web/tests` (6 files) | Bun tests pinning the Token-2022 TLV scans (transfer-fee entry in force for the epoch, an extension preceded by another, truncated data, hook program lookup) against fixed byte layouts, plus `confirmTx`, the whitelist Merkle tree, CLMM position amounts, bin pricing and the SDK client. Reported: 33 tests. Run with `bun test`. |
 

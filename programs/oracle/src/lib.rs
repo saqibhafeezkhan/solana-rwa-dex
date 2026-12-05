@@ -20,6 +20,12 @@ pub const OBSERVATION_COUNT: usize = 100;
 /// Circuit-breaker TWAP window used by `check_deviation` (30 minutes).
 pub const DEVIATION_WINDOW_SECONDS: u32 = 1800;
 
+/// Smallest covered window that still counts as a comparable average when the
+/// ring buffer cannot reach back the full `DEVIATION_WINDOW_SECONDS` (e.g. a
+/// pool that swaps more than 100 times in 30 minutes, or one that just came
+/// back from a long quiet period). Below this the breaker has no usable price.
+pub const MIN_BREAKER_COVERAGE_SECONDS: i64 = 60;
+
 /// Basis-point denominator for deviation math (10_000 bps = 100%).
 const BPS_DENOMINATOR: u128 = 10_000;
 
@@ -61,6 +67,11 @@ pub mod oracle {
         oracle_state.observation_count = 1;
         oracle_state.bump = ctx.bumps.oracle_state;
         oracle_state.max_deviation_bps = max_deviation_bps;
+        // Off by default: a fresh pool has no TWAP, and observations are only
+        // written by successful swaps, so failing closed from genesis would
+        // block the first swap forever. The pool authority opts in ("armed")
+        // once the pool has history.
+        oracle_state.strict_breaker = 0;
 
         // Seed the ring buffer with the first observation. `sqrt_price_x64 = 0`
         // marks it as "price not yet known"; the first observation recorded by
@@ -162,15 +173,44 @@ pub mod oracle {
         // If pool is already paused, block all trades.
         require!(oracle_state.is_paused == 0, OracleError::PoolPaused);
 
-        // Use a 30-minute TWAP window for RWA stability.
-        let twap_price = match get_twap_impl(oracle_state, DEVIATION_WINDOW_SECONDS)? {
-            Some(twap) if twap != 0 => twap,
-            // Not enough history (or no price recorded yet): nothing to
-            // compare against, allow the trade. The alarm log is what a
-            // keeper parses; without it the unguarded window (L-2) is only
-            // visible by reading account state.
-            _ => {
-                msg!("ALARM: circuit breaker skipped (TWAP not available yet; < 2 observations)");
+        // Use a 30-minute TWAP window for RWA stability. When the ring buffer
+        // cannot reach back that far (a very active pool wraps its 100 slots,
+        // or a dormant one has a gap), fall back to the covered window rather
+        // than skipping the check entirely - skipping is what made a busy pool
+        // unguarded exactly when manipulation is most profitable.
+        let twap_price = match breaker_price(oracle_state)? {
+            BreakerPrice::Full(twap) => twap,
+            BreakerPrice::Partial(twap, coverage) => {
+                emit!(BreakerCoveragePartial {
+                    pool: oracle_state.pool,
+                    coverage_seconds: coverage,
+                    required_seconds: DEVIATION_WINDOW_SECONDS,
+                });
+                msg!(
+                    "ALARM: breaker TWAP clipped to {}s of the {}s window",
+                    coverage,
+                    DEVIATION_WINDOW_SECONDS
+                );
+                twap
+            }
+            BreakerPrice::Unavailable => {
+                // No usable average at all. Fail closed only when the pool has
+                // armed itself; otherwise allow the first trades (there is no
+                // history to compare against yet) and make the bypass loud.
+                if oracle_state.strict_breaker != 0 {
+                    emit!(BreakerBypassRefused {
+                        pool: oracle_state.pool,
+                        observation_count: oracle_state.observation_count,
+                    });
+                    msg!("Circuit breaker refusing trade: no usable TWAP (strict mode)");
+                    return Err(OracleError::TwapUnavailable.into());
+                }
+                emit!(BreakerBypassed {
+                    pool: oracle_state.pool,
+                    observation_count: oracle_state.observation_count,
+                    strict: false,
+                });
+                msg!("ALARM: circuit breaker skipped (no usable TWAP; strict mode off)");
                 return Ok(());
             }
         };
@@ -215,13 +255,30 @@ pub mod oracle {
         require_oracle_pda(oracle_key, &oracle_state.pool)?;
         require!(oracle_state.is_paused == 0, OracleError::PoolPaused);
 
-        let twap_price = match get_twap_impl(&oracle_state, DEVIATION_WINDOW_SECONDS)? {
-            Some(twap) if twap != 0 => twap,
-            // No comparable history: nothing to trip on (a no-op, not an
-            // error). Alarm-tagged so keepers can watch for pools whose
-            // breaker has never been armed.
-            _ => {
-                msg!("ALARM: trip_breaker no-op (TWAP not available yet; < 2 observations)");
+        let twap_price = match breaker_price(&oracle_state)? {
+            BreakerPrice::Full(twap) => twap,
+            BreakerPrice::Partial(twap, coverage) => {
+                emit!(BreakerCoveragePartial {
+                    pool: oracle_state.pool,
+                    coverage_seconds: coverage,
+                    required_seconds: DEVIATION_WINDOW_SECONDS,
+                });
+                twap
+            }
+            BreakerPrice::Unavailable => {
+                if oracle_state.strict_breaker != 0 {
+                    emit!(BreakerBypassRefused {
+                        pool: oracle_state.pool,
+                        observation_count: oracle_state.observation_count,
+                    });
+                    return Err(OracleError::TwapUnavailable.into());
+                }
+                emit!(BreakerBypassed {
+                    pool: oracle_state.pool,
+                    observation_count: oracle_state.observation_count,
+                    strict: false,
+                });
+                msg!("ALARM: trip_breaker no-op (no usable TWAP; strict mode off)");
                 return Ok(());
             }
         };
@@ -250,6 +307,40 @@ pub mod oracle {
             return Ok(());
         }
         Err(OracleError::PriceWithinThreshold.into())
+    }
+
+    /// Turns the breaker's fail-closed mode on or off.
+    ///
+    /// With it on, `check_deviation` reverts a swap whenever the oracle cannot
+    /// produce a usable average (too little history) instead of silently
+    /// allowing the trade. Default is off because observations are only
+    /// written by successful swaps: a pool that failed closed from genesis
+    /// could never record its first price and would never trade again.
+    ///
+    /// Only the oracle's `owner` (the pool authority, kept in sync by the AMM's
+    /// `set_authority` CPI) may flip it.
+    pub fn set_strict_breaker(ctx: Context<SetStrictBreaker>, strict: bool) -> Result<()> {
+        let oracle_key = ctx.accounts.oracle_state.key();
+        let oracle_state_read = ctx.accounts.oracle_state.load()?;
+        require_oracle_pda(oracle_key, &oracle_state_read.pool)?;
+        require_keys_eq!(
+            oracle_state_read.owner,
+            ctx.accounts.authority.key(),
+            OracleError::Unauthorized
+        );
+        let pool = oracle_state_read.pool;
+        drop(oracle_state_read);
+
+        let oracle_state = &mut ctx.accounts.oracle_state.load_mut()?;
+        oracle_state.strict_breaker = u8::from(strict);
+
+        emit!(BreakerModeSet {
+            pool,
+            strict,
+            owner: ctx.accounts.authority.key(),
+        });
+        msg!("Circuit breaker strict mode for pool {}: {}", pool, strict);
+        Ok(())
     }
 
     /// Allows the authority to unpause the pool after a circuit breaker trip.
@@ -347,6 +438,39 @@ pub struct BreakerTripped {
     pub sqrt_price_x64: u128,
 }
 
+/// The breaker skipped a check because no usable TWAP existed (strict mode off).
+/// Typed so a keeper can alarm on an unguarded pool instead of scraping logs.
+#[event]
+pub struct BreakerBypassed {
+    pub pool: Pubkey,
+    pub observation_count: u8,
+    pub strict: bool,
+}
+
+/// The breaker refused a trade because no usable TWAP existed (strict mode on).
+#[event]
+pub struct BreakerBypassRefused {
+    pub pool: Pubkey,
+    pub observation_count: u8,
+}
+
+/// The breaker used a shorter window than configured because the ring buffer
+/// did not reach back far enough. The check still ran; the coverage is disclosed.
+#[event]
+pub struct BreakerCoveragePartial {
+    pub pool: Pubkey,
+    pub coverage_seconds: i64,
+    pub required_seconds: u32,
+}
+
+/// The pool owner turned the breaker's fail-closed mode on or off.
+#[event]
+pub struct BreakerModeSet {
+    pub pool: Pubkey,
+    pub strict: bool,
+    pub owner: Pubkey,
+}
+
 /// The owner unpaused a pool after a trip.
 #[event]
 pub struct PoolUnpaused {
@@ -437,8 +561,41 @@ fn write_observation(state: &mut OracleState, now: i64, sqrt_price_x64: u128) ->
 fn get_twap_impl(oracle_state: &OracleState, seconds_ago: u32) -> Result<Option<u128>> {
     let clock = Clock::get()?;
     let now = clock.unix_timestamp;
-    let target_timestamp = now.saturating_sub(seconds_ago as i64);
 
+    if seconds_ago == 0 {
+        // A spot request: the newest known price. `None` when no real price
+        // has ever been recorded (genesis only). Matches the historical
+        // behaviour, which also required at least two observations first.
+        if oracle_state.observation_count < 2 {
+            return Ok(None);
+        }
+        let newest = oracle_state.observations[oracle_state.observation_index as usize];
+        return Ok(if newest.sqrt_price_x64 == 0 {
+            None
+        } else {
+            Some(newest.sqrt_price_x64)
+        });
+    }
+
+    let target_timestamp = now.saturating_sub(seconds_ago as i64);
+    Ok(twap_at(oracle_state, now, target_timestamp, false)?.map(|(twap, _)| twap))
+}
+
+/// Time-weighted average over `[target_timestamp, now]`, and how many seconds
+/// of that span the ring buffer could actually cover.
+///
+/// When the oldest observation is newer than `target_timestamp` the window is
+/// either refused (`allow_partial = false`, the public `get_twap` contract) or
+/// clipped to that oldest observation (`allow_partial = true`, the breaker's
+/// fallback). Clipping is what keeps a busy pool guarded: its 100-slot ring may
+/// only reach back minutes instead of the configured 30, and refusing would
+/// mean skipping the check entirely.
+fn twap_at(
+    oracle_state: &OracleState,
+    now: i64,
+    target_timestamp: i64,
+    allow_partial: bool,
+) -> Result<Option<(u128, i64)>> {
     let newer_obs = oracle_state.observations[oracle_state.observation_index as usize];
     let count = oracle_state.observation_count as usize;
 
@@ -450,8 +607,21 @@ fn get_twap_impl(oracle_state: &OracleState, seconds_ago: u32) -> Result<Option<
     } else {
         (oracle_state.observation_index as usize + 1) % OBSERVATION_COUNT
     };
-    if count < 2 || oracle_state.observations[oldest_idx].timestamp > target_timestamp {
-        // Not enough history: the buffer does not reach back to the target.
+    if count < 2 {
+        return Ok(None);
+    }
+
+    let target_timestamp = if oracle_state.observations[oldest_idx].timestamp > target_timestamp {
+        if !allow_partial {
+            return Ok(None);
+        }
+        oracle_state.observations[oldest_idx].timestamp
+    } else {
+        target_timestamp
+    };
+
+    let window = now.saturating_sub(target_timestamp);
+    if window <= 0 {
         return Ok(None);
     }
 
@@ -473,17 +643,7 @@ fn get_twap_impl(oracle_state: &OracleState, seconds_ago: u32) -> Result<Option<
         upper_obs = candidate;
     }
 
-    if seconds_ago == 0 {
-        // A spot request: the newest known price. `None` when no real price
-        // has ever been recorded (genesis only).
-        if newer_obs.sqrt_price_x64 == 0 {
-            return Ok(None);
-        }
-        return Ok(Some(newer_obs.sqrt_price_x64));
-    }
-
     // TWAP = (cumulative_now - cumulative_target) / (now - target)
-    let window = now - target_timestamp;
     let newer_age = now - newer_obs.timestamp;
 
     // The newest observation's price has been live since its timestamp, so
@@ -562,8 +722,41 @@ fn get_twap_impl(oracle_state: &OracleState, seconds_ago: u32) -> Result<Option<
     if twap == 0 {
         Ok(None)
     } else {
-        Ok(Some(twap))
+        Ok(Some((twap, window)))
     }
+}
+
+/// What the breaker can compare against right now.
+enum BreakerPrice {
+    /// The full configured window was covered.
+    Full(u128),
+    /// Only `coverage` seconds were covered (>= `MIN_BREAKER_COVERAGE_SECONDS`).
+    Partial(u128, i64),
+    /// No usable average at all.
+    Unavailable,
+}
+
+/// Resolve the breaker's reference price at `now`.
+///
+/// Pure apart from the state, so the decision is unit-testable without the
+/// clock sysvar (which does not exist host-side).
+fn breaker_price_at(oracle_state: &OracleState, now: i64) -> Result<BreakerPrice> {
+    let target_timestamp = now.saturating_sub(DEVIATION_WINDOW_SECONDS as i64);
+
+    if let Some((twap, _)) = twap_at(oracle_state, now, target_timestamp, false)? {
+        return Ok(BreakerPrice::Full(twap));
+    }
+    if let Some((twap, coverage)) = twap_at(oracle_state, now, target_timestamp, true)? {
+        if coverage >= MIN_BREAKER_COVERAGE_SECONDS {
+            return Ok(BreakerPrice::Partial(twap, coverage));
+        }
+    }
+    Ok(BreakerPrice::Unavailable)
+}
+
+/// `breaker_price_at` against the on-chain clock.
+fn breaker_price(oracle_state: &OracleState) -> Result<BreakerPrice> {
+    breaker_price_at(oracle_state, Clock::get()?.unix_timestamp)
 }
 
 /// |a - b| for u128.
@@ -597,6 +790,11 @@ pub struct OracleState {
     pub max_deviation_bps: u16,
     /// Historical observations, oldest first in insertion order.
     pub observations: [Observation; OBSERVATION_COUNT],
+    /// 1 when `check_deviation` must refuse a trade it cannot verify. Appended
+    /// after the observations on purpose: the field offsets every client
+    /// decoder already reads do not move, and the account only grows by one
+    /// byte (4078 -> 4079).
+    pub strict_breaker: u8,
 }
 
 impl Default for OracleState {
@@ -611,6 +809,7 @@ impl Default for OracleState {
             bump: 0,
             max_deviation_bps: 0,
             observations: [Observation::default(); OBSERVATION_COUNT],
+            strict_breaker: 0,
         }
     }
 }
@@ -619,11 +818,11 @@ impl OracleState {
     // 8 (discriminator) + pod size of the packed struct:
     // 32 (pool) + 32 (owner) + 1 (is_paused) + 1 (observation_index)
     // + 1 (observation_count) + 1 (bump) + 2 (max_deviation_bps)
-    // + 100 * 40 (Observation) = 4 078.
+    // + 100 * 40 (Observation) + 1 (strict_breaker, appended) = 4 079.
     // Packed repr keeps the pod layout identical to the borsh layout and the
     // alignment at 1, which `AccountLoader`'s in-place byte mapping requires
     // (account data starts 8 bytes in — never 16-aligned).
-    pub const LEN: usize = 8 + 32 + 32 + 1 + 1 + 1 + 1 + 2 + (40 * OBSERVATION_COUNT);
+    pub const LEN: usize = 8 + 32 + 32 + 1 + 1 + 1 + 1 + 2 + (40 * OBSERVATION_COUNT) + 1;
 }
 
 /// A single price observation. Zero-copy + packed: it lives inside the
@@ -719,6 +918,17 @@ pub struct TripBreaker<'info> {
 }
 
 #[derive(Accounts)]
+pub struct SetStrictBreaker<'info> {
+    #[account(mut)]
+    pub oracle_state: AccountLoader<'info, OracleState>,
+
+    /// The oracle's `owner` (the pool authority). Not the pool PDA: this is a
+    /// risk-policy switch, not a price write, so it is signed by the same
+    /// admin key that can unpause and that the AMM's `set_authority` rotates.
+    pub authority: Signer<'info>,
+}
+
+#[derive(Accounts)]
 pub struct UnpausePool<'info> {
     /// The context carries no pool account to derive the address from, so the
     /// PDA is checked in the handler against the pool the state records (S-5).
@@ -768,6 +978,8 @@ pub enum OracleError {
     InvalidOwner,
     #[msg("The account is not the oracle PDA for the pool it records")]
     InvalidOracleState,
+    #[msg("No usable TWAP: the breaker is in strict mode and cannot verify this price")]
+    TwapUnavailable,
 }
 
 #[cfg(test)]
@@ -866,5 +1078,97 @@ mod tests {
         assert_eq!(diff(100, 120), 20);
         // 20 over 100 in bps is 2000.
         assert_eq!(diff(120, 100) * 10_000 / 100, 2_000);
+    }
+
+    /// A constant-price series from `first_ts` to `last_ts` inclusive, sampled
+    /// every `step` seconds (the genesis slot is `first_ts`).
+    fn seeded(price: u128, first_ts: i64, last_ts: i64, step: i64) -> OracleState {
+        let mut state = OracleState {
+            observation_count: 1,
+            observation_index: 0,
+            observations: [Observation::default(); OBSERVATION_COUNT],
+            ..Default::default()
+        };
+        state.observations[0] = Observation {
+            timestamp: first_ts,
+            sqrt_price_x64: price,
+            cumulative_price_x64: 0,
+        };
+        let mut t = first_ts + step;
+        while t <= last_ts {
+            write_observation(&mut state, t, price).unwrap();
+            t += step;
+        }
+        state
+    }
+
+    #[test]
+    fn breaker_uses_the_full_window_when_covered() {
+        let now = 10_000_i64;
+        let state = seeded(2_000, now - DEVIATION_WINDOW_SECONDS as i64, now, 20);
+        match breaker_price_at(&state, now).unwrap() {
+            BreakerPrice::Full(price) => assert_eq!(price, 2_000),
+            _ => panic!("expected a full-window TWAP"),
+        }
+    }
+
+    #[test]
+    fn breaker_clips_to_the_covered_window_instead_of_skipping() {
+        // 600s of history for a 1800s window: a busy (or newly revived) pool.
+        let now = 10_000_i64;
+        let state = seeded(2_000, now - 600, now, 20);
+        match breaker_price_at(&state, now).unwrap() {
+            BreakerPrice::Partial(price, coverage) => {
+                assert_eq!(price, 2_000);
+                assert_eq!(coverage, 600);
+            }
+            _ => panic!("expected a clipped-window TWAP, not a skip"),
+        }
+    }
+
+    #[test]
+    fn a_too_short_history_is_unavailable_not_a_one_second_average() {
+        let now = 10_000_i64;
+        // 30s of coverage is below MIN_BREAKER_COVERAGE_SECONDS.
+        let state = seeded(2_000, now - 30, now, 10);
+        assert!(matches!(
+            breaker_price_at(&state, now).unwrap(),
+            BreakerPrice::Unavailable
+        ));
+    }
+
+    #[test]
+    fn a_genesis_only_oracle_is_unavailable() {
+        let now = 10_000_i64;
+        let mut state = OracleState {
+            observation_count: 1,
+            ..Default::default()
+        };
+        state.observations[0] = Observation {
+            timestamp: now - 5,
+            sqrt_price_x64: 0,
+            cumulative_price_x64: 0,
+        };
+        assert!(matches!(
+            breaker_price_at(&state, now).unwrap(),
+            BreakerPrice::Unavailable
+        ));
+    }
+
+    #[test]
+    fn the_public_get_twap_still_refuses_an_uncovered_window() {
+        // Clipping is breaker-only; the public window contract is unchanged.
+        let now = 10_000_i64;
+        let state = seeded(2_000, now - 600, now, 20);
+        let target = now - 1_800;
+        assert!(twap_at(&state, now, target, false).unwrap().is_none());
+        assert!(twap_at(&state, now, target, true).unwrap().is_some());
+    }
+
+    #[test]
+    fn strict_mode_defaults_off_for_a_new_state() {
+        assert_eq!(OracleState::default().strict_breaker, 0);
+        // Layout: the appended flag is the last byte, so no earlier offset moves.
+        assert_eq!(OracleState::LEN, 8 + 70 + 40 * OBSERVATION_COUNT + 1);
     }
 }
