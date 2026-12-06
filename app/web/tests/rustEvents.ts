@@ -56,6 +56,38 @@ export function emittedEventNames(): Set<string> {
   )
 }
 
+/** Every `emit!(EventName)` grouped by the program that emits it. */
+export function emittedEventsByProgram(): Map<string, Set<string>> {
+  return new Map(
+    PROGRAM_NAMES.map((program) => {
+      const source = readFileSync(join(PROGRAMS_DIR, program, 'src', 'lib.rs'), 'utf8')
+      return [program, new Set([...source.matchAll(/emit!\(\s*(\w+)/g)].map((match) => match[1]!))]
+    }),
+  )
+}
+
+const DOCS_FEATURES = join(import.meta.dir, '..', '..', '..', 'docs', 'features.md')
+
+/**
+ * The per-program event catalog in `docs/features.md` §5.5, keyed by program.
+ * Parses the rows of the "**Catalog.**" table so the docs cannot drift from the
+ * programs the way they did before this guard existed.
+ */
+export function docsEventCatalog(): Map<string, Set<string>> {
+  const source = readFileSync(DOCS_FEATURES, 'utf8')
+  const section = source.split('**Catalog.**')[1]?.split('**What the payloads carry.**')[0]
+  if (!section) throw new Error('docs/features.md has no **Catalog.** section')
+
+  const catalog = new Map<string, Set<string>>()
+  for (const line of section.split('\n')) {
+    const row = line.match(/^\|\s*`(\w+)`\s*\|\s*(.*?)\s*\|/)
+    if (!row) continue
+    const names = new Set([...row[2]!.matchAll(/`(\w+)`/g)].map((match) => match[1]!))
+    catalog.set(row[1]!, names)
+  }
+  return catalog
+}
+
 /**
  * Writes one field with a deterministic value that depends on its position, so
  * a reordered field cannot compare equal by accident. Returns the value as the

@@ -102,14 +102,10 @@ at which point the account-count ceiling is the design constraint.
 
 ---
 
-## 4. Governance hardening
+## 4. If I were sequencing this
 
----
-
-## 5. If I were sequencing this
-
-1. **P13 `close_position` and the per-mint whitelist config** (see §6) — low
-   effort, each removes a concrete operator or LP annoyance.
+1. **P13 `close_position`** — low effort, and it removes a concrete LP
+   annoyance (rent trapped in spent positions and tick/bin accounts).
 2. **P12 and order-book matching** — as asset classes and volumes justify
    them.
 3. Everything else as the product demands it.
@@ -119,18 +115,12 @@ before its value; a client-side router gets further per unit of risk.
 
 ---
 
-## 6. Further gaps found in the repository
+## 5. Further gaps found in the repository
 
 These limitations are documented in [`features.md`](features.md) or the program
 READMEs but are not yet written up as numbered proposals. They are recorded
 here so this list does not imply the rest of the protocol is complete.
 
-- ~~**`transfer_hook` has one whitelist config per deployment, not per mint.**~~
-  **Shipped.** `Config` is `[b"config", mint]` and whitelist entries are
-  `[b"whitelist", mint, owner]`, so each mint carries its own root, pause flag
-  and authority; `execute` can only read the config for the mint it was invoked
-  for. Pausing one asset no longer touches another. Kept here only as a record
-  of the gap, since it was the highest-value item on this list.
 - **`hooks` uses one global hook authority.** The custody ATA and the signer for
   the settlement CPI are the single `[b"hook_authority"]` PDA, so every
   settlement-routed pool shares one custody account per mint. Per-pool

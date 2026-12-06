@@ -36,8 +36,8 @@ instructions as well as events, and treat the two as complementary:
 | Resting orders, fills | `order_book` | `Book` per mint pair, `Order` per maker id; a fill mutates both and moves tokens |
 | Escrows and releases | `settlement`, `hooks` | `SettlementVault` (`[b"settlement", trade_id_le]`) with `Pending` / released / refunded status |
 | Compliance state | `kyc_gate` | `[b"kyc-config"]` config, attestation mint, per-user attestations |
-| Whitelist root | `transfer_hook` | Root rotations and `WhitelistEntry` PDAs (`[b"whitelist", owner]`) |
-| Breaker state | `oracle` | `[b"oracle", pool]` `OracleState` (4 078 bytes), pause flag, observations |
+| Whitelist root | `transfer_hook` | Root rotations and `WhitelistEntry` PDAs (`[b"whitelist", mint, owner]`) |
+| Breaker state | `oracle` | `[b"oracle", pool]` `OracleState` (4 079 bytes), pause flag, `strict_breaker`, observations |
 
 Two ingestion paths, both required:
 
@@ -53,6 +53,97 @@ Two ingestion paths, both required:
 right way to bootstrap each table (books, pools, open orders, pending vaults).
 Prefer it over replaying history at first boot, and use replay only to fill in
 events.
+
+## Decoding breaker events
+
+`decodeEvents` turns the `Program data:` lines into `{ name, data }` records.
+The four breaker events are emitted by `oracle` only, but decode them behind a
+program check anyway: discriminators are derived from the name alone, so a
+future event in another program could collide with a shared name. The field
+order below is the on-chain `#[event]` declaration order.
+
+```ts
+import { Reader, decodeEvents, type EventLog } from '@rwa-dex/sdk'
+
+type BreakerEvent =
+  | { event: 'BreakerBypassed'; pool: string; observations: number; strict: boolean }
+  | { event: 'BreakerBypassRefused'; pool: string; observations: number }
+  | { event: 'BreakerCoveragePartial'; pool: string; coverageSeconds: number; requiredSeconds: number }
+  | { event: 'BreakerModeSet'; pool: string; strict: boolean; owner: string }
+
+function decodeBreaker(event: EventLog): BreakerEvent | null {
+  const r = new Reader(event.data, 0)
+
+  switch (event.name) {
+    case 'BreakerBypassed':
+      return {
+        event: event.name,
+        pool: r.pubkey().toBase58(),
+        observations: r.u8(),
+        strict: r.bool(),
+      }
+    case 'BreakerBypassRefused':
+      return {
+        event: event.name,
+        pool: r.pubkey().toBase58(),
+        observations: r.u8(),
+      }
+    case 'BreakerCoveragePartial':
+      return {
+        event: event.name,
+        pool: r.pubkey().toBase58(),
+        coverageSeconds: Number(r.i64()),
+        requiredSeconds: r.u32(),
+      }
+    case 'BreakerModeSet':
+      return {
+        event: event.name,
+        pool: r.pubkey().toBase58(),
+        strict: r.bool(),
+        owner: r.pubkey().toBase58(),
+      }
+    default:
+      return null
+  }
+}
+
+const tx = await connection.getTransaction(signature, {
+  maxSupportedTransactionVersion: 0,
+  commitment: 'confirmed',
+})
+
+const events = await decodeEvents(tx?.meta?.logMessages ?? [])
+for (const [eventIndex, event] of events.entries()) {
+  const breaker = decodeBreaker(event)
+  if (!breaker) continue
+
+  // Idempotency is per event, not just per transaction: one swap can emit
+  // several `Program data` lines, and a retried backfill replays all of them.
+  await breakerEvents.upsert({
+    signature,
+    slot: tx!.slot,
+    eventIndex,
+    program: 'oracle',
+    name: breaker.event,
+    pool: breaker.pool,
+    payload: breaker,
+  })
+}
+```
+
+Two details matter for alerting:
+
+* **`BreakerCoveragePartial` is not a failure.** The check ran on a shorter
+  window; store `coverageSeconds` and `requiredSeconds` and alert on the ratio,
+  not on the event's existence.
+* **`BreakerBypassed` means an unguarded trade happened.** It is emitted only
+  when strict mode is off and no usable TWAP existed, so it is an alarm for the
+  pool, not routine noise. `BreakerBypassRefused` is the same condition with
+  strict mode on, where the trade reverted.
+
+`breakerEvents` is a derived table, not a replacement for the raw event/delta
+log: keep `event.data` bytes so a decoder change can be replayed without a chain
+rescan.
 
 ## Normalised model
 

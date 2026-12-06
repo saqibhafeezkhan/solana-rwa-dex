@@ -29,9 +29,10 @@
 //! Every authority the mint carries — mint, freeze, permanent delegate — is the
 //! `KycConfig` PDA, never a wallet: not even the configured authority can mint,
 //! burn or freeze outside the instructions below, and there is no instruction
-//! that hands that power back to a key. `set_authority` rotates *which* key the
-//! config names — so the gate is not bound to one signer forever — without
-//! touching the mint, so the incoming key gains exactly the outgoing key's power
+//! that hands that power back to a key. The two-step `propose_authority` /
+//! `accept_authority` handshake rotates *which* key the config names — so the
+//! gate is not bound to one signer forever — without touching the mint, so the
+//! incoming key gains exactly the outgoing key's power
 //! and no key ever gains direct mint or burn power. `verify_kyc` is read-only and
 //! permissionless: anyone may ask whether a wallet is approved.
 //!

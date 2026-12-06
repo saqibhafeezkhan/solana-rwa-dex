@@ -375,10 +375,19 @@ A pure Rust, `no_std`-compatible library housing mathematical primitives:
 
 ### 6.2. `libs/program_governance`
 
-Provides loader inspection for privilege verification:
+Shared governance primitives, deliberately small so every program enforces the
+same rules:
 
-- `require_upgrade_authority(program_data: &AccountInfo, expected_authority: &Pubkey)` parses the `UpgradeableLoaderState` header directly.
-- Guarantees that privileged one-time initialization instructions (such as `settlement::initialize` and `transfer_hook::initialize`) can only be executed by the deployer key holding upgrade authority.
+- `require_upgrade_authority(program_id, program_data, signer)` parses the `UpgradeableLoaderState` header directly and checks the signer against the loader's upgrade authority. It guarantees that privileged one-time initialization instructions (such as `settlement::initialize` and `transfer_hook::initialize`) can only be executed by the deployer key holding upgrade authority; a program whose authority is `None` stays closed.
+- `PENDING_AUTHORITY_SEED`, `PENDING_AUTHORITY_BODY_LEN` and `MAX_DELAY_SLOTS` define the two-step rotation layout: a pending account holds `new_authority`, `effective_slot` and `bump` (41-byte body), and no proposal may set a delay longer than 2 160 000 slots (≈10 days at 2.5 slots/s).
+- `effective_slot(now_slot, delay_slots)` performs the checked `now + delay` addition; a caller maps `None` to its own `DelayTooLong` error.
+
+Each program declares its own `PendingAuthority` account (the `#[account]`
+derive needs the program's `declare_id!`) but uses the same seed, layout and
+bounds. Scoping lives in the seed: `[b"pending-authority", pool]` for the four
+AMMs and `[b"pending-authority", book]` for `order_book`,
+`[b"pending-authority", mint]` for `transfer_hook`, and the unkeyed
+`[b"pending-authority"]` for the singleton `kyc_gate` and `settlement` configs.
 
 ---
 
@@ -529,11 +538,44 @@ These directories are **placeholders**: they contain READMEs describing the inte
 | Authority Role | Program | Responsibilities | Security Controls |
 | :--- | :--- | :--- | :--- |
 | **Upgrade Authority** | All 11 Programs | Program code upgrades; executing one-time initializers (`initialize`, `initialize_book`). | Multisig gated (Squads); validated via `require_upgrade_authority`. |
-| **Transfer Agent** | `settlement` | Signing off-chain compliance clearances for trade releases. | secp256k1 private key held in an institutional HSM/KMS. Rotatable via `set_authority`. |
-| **KYC Authority** | `kyc_gate` | Issuing and revoking soulbound institutional attestations. | Gated on `KycConfig.authority`. Rotation explicitly forbids `Pubkey::default()`. |
-| **Whitelist Authority** | `transfer_hook`| Updating the Merkle root of verified institution wallets. | Gated on `Config.authority`. Rotation forbids `Pubkey::default()`. |
-| **Pool Authority** | AMM Engines | Pausing swaps/deposits, updating base fees. | Non-trapping: LP withdrawals and order cancellations bypass pause. |
-| **Book Authority** | `order_book` | Pausing a book, rotating the pause key. | Gated on `Book.authority`; pause never blocks cancellation. |
+| **Transfer Agent** | `settlement` | Signing off-chain compliance clearances for trade releases. | secp256k1 private key held in an institutional HSM/KMS. Rotated by the config authority with `set_transfer_agent` (single step). |
+| **KYC Authority** | `kyc_gate` | Issuing and revoking soulbound institutional attestations. | Gated on `KycConfig.authority`. Two-step propose/accept/cancel rotation; `Pubkey::default()` is rejected. |
+| **Whitelist Authority** | `transfer_hook`| Updating the Merkle root of verified institution wallets. | Gated on `Config.authority`. Two-step rotation keyed per mint; `Pubkey::default()` is rejected. |
+| **Pool Authority** | AMM Engines | Pausing swaps/deposits, updating base fees, protocol fee switch and recipient. | Non-trapping pause. Two-step rotation keyed per pool. A wired pool's acceptance also CPIs `oracle::set_owner` atomically, so the unpause role cannot lag behind. |
+| **Book Authority** | `order_book` | Pausing a book, rotating the pause key. | Gated on `Book.authority`; pause never blocks cancellation. Two-step rotation keyed per book. |
+
+Rotation is a three-instruction state machine on every mutable admin role:
+`propose_authority(new_authority, delay_slots)` records the successor in a
+single-use `PendingAuthority` PDA with `effective_slot = Clock::slot +
+delay_slots`; `accept_authority` requires the successor's signature at or after
+that slot and closes the PDA; `cancel_authority_proposal` lets the current
+authority clear a mistake before acceptance. There is no single-step
+`set_authority` left. The delay is bounded by `MAX_DELAY_SLOTS` (2 160 000 slots)
+and may be zero for an immediate handshake. A pool/book/mint can only have one
+pending proposal at a time, so a new proposal cannot overwrite an agreed delay.
+The oracle owner is deliberately rotated on acceptance, not proposal: only then
+is the successor known to hold a working key.
+
+Lifecycle in order:
+
+1. the current authority calls `propose_authority(new_authority, delay_slots)`;
+   the program creates the single-use pending PDA and emits `AuthorityProposed`.
+   The role has **not** moved, so the current key keeps every power meanwhile.
+2. the successor waits until `Clock::slot >= effective_slot`. An early
+   `accept_authority` fails with `ProposalNotReady` and changes nothing.
+3. the successor signs `accept_authority`; the program checks that the signer is
+   the recorded key, closes the pending PDA to the successor, writes the new
+   authority, and emits `AuthorityUpdated`. A wired AMM pool also passes
+   `[oracle_state, ORACLE_PROGRAM_ID]`, so the oracle owner changes in the same
+   transaction.
+4. if the address was wrong or the handshake is abandoned, the current authority
+   calls `cancel_authority_proposal` before acceptance. The pending PDA closes to
+   the current authority and emits `AuthorityProposalCancelled`.
+
+A pending proposal is per pool, book or mint (or per singleton config), so two
+pools can rotate to different successors at the same time. While a proposal is
+live, a second proposal on the same scope fails on the existing account; the
+operator must cancel first.
 
 ### 10.2. Critical Security Invariants
 

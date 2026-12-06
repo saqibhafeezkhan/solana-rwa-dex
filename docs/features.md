@@ -399,7 +399,7 @@ transaction that **succeeds**.
 | `check_deviation` | `(current_sqrt_price_x64: u128)` | The guard; reverts a swap, writes nothing. |
 | `trip_breaker` | `(current_sqrt_price_x64: u128)` | The latch; permissionless via the pool; sets `is_paused = 1`. |
 | `unpause_pool` | `()` | Owner only. |
-| `set_owner` | `(new_owner: Pubkey)` | Pool PDA must sign; rotates the unpause owner. The AMMs call this from `set_authority`. |
+| `set_owner` | `(new_owner: Pubkey)` | Pool PDA must sign; rotates the unpause owner. The AMMs call this from `accept_authority`, after the successor has proven it can sign. |
 | `set_strict_breaker` | `(strict: bool)` | Oracle owner only; fail-closed mode for a price the breaker cannot verify (`TwapUnavailable`). |
 
 **Mechanisms & guards**
@@ -414,8 +414,19 @@ transaction that **succeeds**.
   pool or fake a check.
 - **Created atomically with the pool** — no front-running window for a hostile
   threshold or unpause owner (`InvalidThreshold`, `InvalidOwner`).
-- **Graceful cold start.** With no meaningful history the check is skipped (with
-  a log), not failed — trading is not blocked forever.
+- **Cold start is a policy choice, not a silent skip.** A genesis-only oracle
+  has no comparable average. With `strict_breaker = 0` (the default) the trade
+  is allowed and the bypass is emitted as a typed `BreakerBypassed` event plus
+  an `ALARM:` log; with `strict_breaker = 1` the same trade is refused with
+  `TwapUnavailable` and a typed `BreakerBypassRefused`. Strict mode is opt-in
+  because observations are written only by successful swaps: a pool that failed
+  closed from genesis could never record its first price.
+- **Clipped window instead of starvation.** When the 100-slot ring cannot reach
+  back the full 30-minute window, the breaker averages the covered portion and
+  emits `BreakerCoveragePartial` with `coverage_seconds` / `required_seconds`.
+  A covered span shorter than `MIN_BREAKER_COVERAGE_SECONDS` (60 s) still has no
+  usable average and takes the cold-start path above. `get_twap` keeps the
+  stricter public contract and still returns `None` for an uncovered window.
 - **Revert vs. latch.** `check_deviation` reverts the guarded swap but cannot
   persist state; `trip_breaker` persists the pause in its own successful
   transaction. Only pause, never unpause.
@@ -424,13 +435,16 @@ transaction that **succeeds**.
 - **Sqrt-price semantics.** Thresholds are sqrt-price bps; a true-price
   threshold `T` should be passed as ≈ `T/2`.
 
-**PDAs / accounts.** `OracleState` = `[b"oracle", pool]`, 4078 bytes, one per
-pool.
+**PDAs / accounts.** `OracleState` = `[b"oracle", pool]`, 4 079 bytes, one per
+pool. `strict_breaker` is the last byte, so the offsets every existing client
+decoder reads are unchanged; an account created before the field existed needs a
+one-byte realloc in the upgrade.
 
-**Verification.** Unit tests over the ring buffer and accumulator math; e2e suite
-`tests/e2e/tests/oracle.rs` pins genesis layout, ring wrap, TWAP values, the
-`Option<u128>` return, pool-signer rules, and the
-`check_deviation → trip_breaker → unpause_pool` lifecycle.
+**Verification.** Unit tests over the ring buffer, accumulator math, clipped
+window and cold-start policy; e2e suite `tests/e2e/tests/oracle.rs` pins genesis
+layout, ring wrap, TWAP values, the `Option<u128>` return, pool-signer rules,
+the `check_deviation → trip_breaker → unpause_pool` lifecycle, strict-mode
+arming, and a 10× price deviating on clipped history.
 
 ---
 
@@ -645,12 +659,15 @@ pairs (tokenized T-bills, stablecoins), with a **bitmap-verified** tick walk.
 | `set_protocol_fee` / `collect_protocol_fees` | Admin fee switch; anyone can crank the accrued cut to the recipient. |
 | `transfer_position` | Moves a position to another wallet (merges at the recipient's PDA); KYC-gated pools verify the recipient. |
 | `trip_breaker` | Permissionless oracle latch via the pool. |
-| `set_paused` / `set_authority` | Admin: pause trading, rotate authority. |
+| `set_paused` | Admin: pause swaps/deposits (withdrawals stay open). |
+| `propose_authority` | `(new_authority, delay_slots)`; current authority records the successor at `[b"pending-authority", pool]`. |
+| `accept_authority` | The successor signs after `effective_slot`; rotates the pool authority and CPIs `oracle::set_owner` for a wired pool. |
+| `cancel_authority_proposal` | Current authority clears the pending rotation before acceptance. |
 
 > Note: the pool has two independent halts — the admin `set_paused` (pool
 > authority) and the oracle `trip_breaker` latch (unpaused by the oracle owner).
-> Neither blocks withdrawals or fee collection. `set_authority` rotates the pool
-> authority.
+> Neither blocks withdrawals or fee collection. Authority rotation is the
+> two-step `propose → accept` handshake described in §5.3.
 
 **Mechanisms & guards**
 
@@ -717,7 +734,8 @@ on a funded pool, and each rail against its real program).
 | `swap_exact_out` | Buys an exact output, bounded by `max_amount_in`. |
 | `set_protocol_fee` / `collect_protocol_fees` | Fee switch and claim. |
 | `transfer_position` | Moves a bin position to another wallet (merges at the recipient's PDA); KYC-gated pools verify the recipient. |
-| `trip_breaker`, `set_paused`, `set_authority` | Oracle latch + admin. |
+| `trip_breaker`, `set_paused` | Oracle latch + admin pause. |
+| `propose_authority` / `accept_authority` / `cancel_authority_proposal` | Two-step authority rotation at `[b"pending-authority", pool]`; acceptance syncs the oracle owner for a wired pool. |
 
 **Mechanisms & guards**
 
@@ -769,7 +787,8 @@ diluting existing LPs.
 | `swap_exact_out` | Buys an exact output, bounded by `max_amount_in`. |
 | `set_protocol_fee` / `collect_protocol_fees` | Fee switch and claim. |
 | `transfer_position` | Moves a bin position to another wallet (merges at the recipient's PDA); KYC-gated pools verify the recipient. |
-| `set_paused`, `set_authority`, `trip_breaker` | Admin + oracle latch. |
+| `set_paused`, `trip_breaker` | Admin pause + oracle latch. |
+| `propose_authority` / `accept_authority` / `cancel_authority_proposal` | Two-step authority rotation at `[b"pending-authority", pool]`; acceptance syncs the oracle owner for a wired pool. |
 
 **Mechanisms & guards**
 
@@ -824,7 +843,8 @@ virtual sub-orders, netting opposing flow before the embedded AMM is touched.
 | `cancel_order` | `(order_id)`; settles time-to-date then refunds the rest. |
 | `set_protocol_fee` / `collect_protocol_fees` | Fee switch on the embedded AMM's cut; claim to the recipient. |
 | `transfer_position` | Moves LP shares to another wallet (merges at the recipient's PDA); KYC-gated pools verify the recipient. |
-| `set_paused`, `set_authority`, `trip_breaker` | Admin + oracle latch. |
+| `set_paused`, `trip_breaker` | Admin pause + oracle latch. |
+| `propose_authority` / `accept_authority` / `cancel_authority_proposal` | Two-step authority rotation at `[b"pending-authority", pool]`; acceptance syncs the oracle owner for a wired pool. |
 
 **Mechanisms & guards**
 
@@ -914,7 +934,9 @@ KYC and settlement rails.
 | `fill_order` | `(amount, max_counter_amount, trade_id)` | Partial or full fill; `amount` is in the escrow token. |
 | `cancel_order` | `()` | Sweeps the escrow balance back to the maker and closes both accounts. |
 | `set_paused` | `(paused: bool)` | Book authority only; exits stay open. |
-| `set_authority` | `(new_authority)` | Book authority only; rejects the default pubkey. |
+| `propose_authority` | `(new_authority, delay_slots)` | Book authority only; records the successor at `[b"pending-authority", book]`. |
+| `accept_authority` | `()` | The pending successor signs after `effective_slot`; applies the rotation. |
+| `cancel_authority_proposal` | `()` | Book authority only; clears a pending rotation before acceptance. |
 | `close_expired_order` | `()` | Permissionless once the order's `expiry_timestamp` has passed; sweeps the whole escrow and both rents to the recorded maker. |
 
 **Mechanisms & guards**
@@ -1070,32 +1092,40 @@ Under no circumstance can governance trap LP or user capital.
 
 ### 5.3 Authority model & rotation safety
 
-| Role | Program(s) | Powers |
-| :--- | :--- | :--- |
-| Upgrade authority | all eleven | Code upgrades; one-time initializers (`require_upgrade_authority`), including `order_book::initialize_book`. |
-| Transfer Agent | `settlement` | Signs releases (secp256k1, HSM/KMS). |
-| KYC authority | `kyc_gate` | Issue / revoke attestations. |
-| Whitelist authority | `transfer_hook` | Publish Merkle roots; pause transfers. |
-| Oracle owner | `oracle` | Unpause a tripped pool. Rotated by the pool's `set_authority`. |
-| Pool authority | AMMs | Pause swaps/deposits; rotate. An AMM `set_authority` also CPIs `oracle::set_owner` for a wired pool. |
-| Settlement authority | `settlement` | Cancel, close, and rotate the Transfer Agent keys; rotate itself. |
-| Book authority | `order_book` | Pause the book (never cancellation); rotate itself. |
+| Role | Program(s) | Powers | Rotation |
+| :--- | :--- | :--- | :--- |
+| Upgrade authority | all eleven | Code upgrades; one-time initializers (`require_upgrade_authority`), including `order_book::initialize_book`. | Loader upgrade, not an instruction. |
+| Transfer Agent | `settlement` | Signs releases (secp256k1, HSM/KMS). | `set_transfer_agent` (authority-gated, single step). |
+| KYC authority | `kyc_gate` | Issue / revoke attestations. | `propose → accept` at `[b"pending-authority"]`. |
+| Whitelist authority | `transfer_hook` | Publish Merkle roots; pause transfers. | `propose → accept` at `[b"pending-authority", mint]`. |
+| Oracle owner | `oracle` | Unpause a tripped pool. | `set_owner`, called by the pool's `accept_authority`. |
+| Pool authority | AMMs | Pause swaps/deposits; rotate. | `propose → accept` at `[b"pending-authority", pool]`; acceptance CPIs `oracle::set_owner` for a wired pool. |
+| Settlement authority | `settlement` | Cancel, close, rotate the Transfer Agent keys, rotate itself. | `propose → accept` at `[b"pending-authority"]`. |
+| Book authority | `order_book` | Pause the book (never cancellation); rotate itself. | `propose → accept` at `[b"pending-authority", book]`. |
 
-Every rotation rejects `Pubkey::default()` (`InvalidAuthority`), which would
-otherwise brick administration. `transfer_hook`, `kyc_gate` and `settlement`
-rotate through the **two-step handshake** (`propose_authority` →
-`accept_authority`, with `cancel_authority_proposal` and a bounded timelock), so
-the successor may be a multisig vault PDA that signs only the acceptance and a
-wrong-but-valid address is recoverable until then. The AMMs and `order_book`
-still expose the single-step `set_authority`: their authority is pool- or
-book-local, and a wired AMM pool must pass `[oracle_state, ORACLE_PROGRAM_ID]`
-as remaining accounts so `set_authority` can CPI `oracle::set_owner` rather than
-leaving the old key as the oracle's unpause owner.
+**Every mutable admin role is two-step.** `set_authority` no longer exists in any
+program. A rotation is `propose_authority(new_authority, delay_slots)` by the
+current authority, then `accept_authority` by the successor at or after the
+proposal's `effective_slot`; `cancel_authority_proposal` lets the current
+authority clear a mistyped successor before it accepts. The successor is passed
+as a plain key rather than a signer, so a multisig vault PDA can be named and
+only has to sign the acceptance through its own governance flow.
+
+| Property | Behaviour |
+| :--- | :--- |
+| Pending account | `PendingAuthority { new_authority, effective_slot, bump }`, 49 bytes including the discriminator. `init` makes it single-use: a second proposal fails until the first is accepted or cancelled, so a proposal cannot silently reset someone else's agreed delay. |
+| Scope | `transfer_hook` keys by mint and the AMMs/`order_book` key by pool/book, so independent pools rotate independently. `kyc_gate` and `settlement` have one program-wide config and use the unkeyed seed. |
+| Timelock | `effective_slot = Clock::slot + delay_slots`, checked. `delay_slots` is bounded by `program_governance::MAX_DELAY_SLOTS` (2 160 000 slots, ≈10 days at 2.5 slots/s); zero is a handshake without a delay. |
+| Authority checks | Only the current authority proposes or cancels; only the recorded successor accepts after the timelock. Every path rejects `Pubkey::default()` (`InvalidAuthority`), which would otherwise brick administration. |
+| Rent | The proposer pays for the pending PDA; the successor receives its rent on acceptance, the current authority on cancellation. |
+| Oracle sync | On acceptance a wired AMM pool must pass `[oracle_state, ORACLE_PROGRAM_ID]` as remaining accounts. The program checks both keys, then CPIs `oracle::set_owner(new_authority)` while the pool PDA signs. A missing or wrong pair fails the whole transaction (`WrongOracleState`), so an accepted rotation cannot leave the old key as the oracle's unpause owner. |
+| Events | `AuthorityProposed` (with `effective_slot`), `AuthorityUpdated` (`previous → current`) and `AuthorityProposalCancelled`; the pool/book-scoped programs include that key in the payload. The oracle's own owner change is `OracleOwnerUpdated`. |
 
 ### 5.4 Safety invariants (from `security-review.md`)
 
 | Invariant | Where enforced |
 | :--- | :--- |
+| Two-step authority rotation with a bounded timelock; default key rejected | all mutable admin roles (`program_governance`) |
 | Pinned custody & vault accounts | `hooks`, all AMMs, `settlement` |
 | Signer-bound token accounts (`token::authority`, `token::mint`) | all AMMs |
 | Constrained refund destination (`refund_source`) | `settlement` (H-1 fix) |
@@ -1146,11 +1176,11 @@ instruction, after the state transition it describes.
 | `oracle` | `OracleInitialized`, `ObservationRecorded`, `BreakerTripped`, `PoolUnpaused`, `OracleOwnerUpdated`, `BreakerModeSet`, `BreakerBypassed`, `BreakerBypassRefused`, `BreakerCoveragePartial` | `initialize`, `record_observation`, `trip_breaker`, `unpause_pool`, `set_owner`, `set_strict_breaker`, `check_deviation` (fallback paths only) |
 | `settlement` | `ConfigInitialized`, `HooksAuthorityUpdated`, `TransferAgentUpdated`, `ExpiryWindowUpdated`, `AgentPolicyUpdated`, `AuthorityProposed`, `AuthorityProposalCancelled`, `AuthorityUpdated`, `SettlementInitiated`, `TradeSettled`, `SettlementCancelled`, `SettlementExpired`, `SettlementClosed`, `MintAgentSet`, `MintAgentCleared` | the matching instruction |
 | `hooks` | `SwapRouted`, `HookAuthorityFunded` | `after_swap`, `fund_hook_authority` |
-| `clmm` | `PoolInitialized`, `LiquidityAdded`, `LiquidityRemoved`, `FeesCollected`, `SwapExecuted`, `ProtocolFeeUpdated`, `ProtocolFeesCollected`, `PositionTransferred`, `PausedSet`, `AuthorityUpdated` | the matching instruction |
-| `dlmm` | `PoolInitialized`, `BinArrayInitialized`, `LiquidityAdded`, `LiquidityRemoved`, `SwapExecuted`, `ProtocolFeeUpdated`, `ProtocolFeesCollected`, `PositionTransferred`, `PausedSet`, `AuthorityUpdated` | the matching instruction |
-| `maverick` | `PoolInitialized`, `BinArrayInitialized`, `LiquidityAdded`, `LiquidityRemoved`, `BinMoved`, `SwapExecuted`, `ProtocolFeeUpdated`, `ProtocolFeesCollected`, `PositionTransferred`, `PausedSet`, `AuthorityUpdated` | the matching instruction |
-| `twamm` | `PoolInitialized`, `LiquidityAdded`, `LiquidityRemoved`, `OrderCreated`, `VirtualOrdersExecuted`, `ProceedsWithdrawn`, `OrderCancelled`, `ProtocolFeeUpdated`, `ProtocolFeesCollected`, `PositionTransferred`, `PausedSet`, `AuthorityUpdated` | the matching instruction |
-| `order_book` | `BookInitialized`, `OrderCreated`, `OrderFilled`, `OrderCancelled`, `OrderExpiredClosed`, `PausedSet`, `AuthorityUpdated` | the matching instruction; `OrderFilled` carries base/quote legs, the remaining amount, and the settlement `trade_id` |
+| `clmm` | `PoolInitialized`, `LiquidityAdded`, `LiquidityRemoved`, `FeesCollected`, `SwapExecuted`, `ProtocolFeeUpdated`, `ProtocolFeesCollected`, `PositionTransferred`, `PausedSet`, `AuthorityProposed`, `AuthorityProposalCancelled`, `AuthorityUpdated` | the matching instruction |
+| `dlmm` | `PoolInitialized`, `BinArrayInitialized`, `LiquidityAdded`, `LiquidityRemoved`, `SwapExecuted`, `ProtocolFeeUpdated`, `ProtocolFeesCollected`, `PositionTransferred`, `PausedSet`, `AuthorityProposed`, `AuthorityProposalCancelled`, `AuthorityUpdated` | the matching instruction |
+| `maverick` | `PoolInitialized`, `BinArrayInitialized`, `LiquidityAdded`, `LiquidityRemoved`, `BinMoved`, `SwapExecuted`, `ProtocolFeeUpdated`, `ProtocolFeesCollected`, `PositionTransferred`, `PausedSet`, `AuthorityProposed`, `AuthorityProposalCancelled`, `AuthorityUpdated` | the matching instruction |
+| `twamm` | `PoolInitialized`, `LiquidityAdded`, `LiquidityRemoved`, `OrderCreated`, `VirtualOrdersExecuted`, `ProceedsWithdrawn`, `OrderCancelled`, `ProtocolFeeUpdated`, `ProtocolFeesCollected`, `PositionTransferred`, `PausedSet`, `AuthorityProposed`, `AuthorityProposalCancelled`, `AuthorityUpdated` | the matching instruction |
+| `order_book` | `BookInitialized`, `OrderCreated`, `OrderFilled`, `OrderCancelled`, `OrderExpiredClosed`, `PausedSet`, `AuthorityProposed`, `AuthorityProposalCancelled`, `AuthorityUpdated` | the matching instruction; `OrderFilled` carries base/quote legs, the remaining amount, and the settlement `trade_id` |
 
 **What the payloads carry.** Identifiers (`pool`, `book`, `order`, `position`,
 `token_mint`), the parties (`owner` / `taker` / `user` / `maker` /
@@ -1159,6 +1189,104 @@ prices/state the transition left behind (`sqrt_price_x64_after`, `tick_after`,
 `price_after_x64`, `active_bin_id_after`, `remaining_amount`). Admin events carry
 `previous` **and** `current` so a rotation chain is reconstructable without
 reading pre-rotation state.
+
+**Authority-rotation payloads.** The AMM and `order_book` events carry the pool
+or book as their first field, so one log stream can be filtered per asset; the
+`transfer_hook` (per-mint), `kyc_gate` (singleton) and `settlement` (singleton)
+events carry only the rotation itself. Fields are in declaration order (Borsh).
+
+| Event | Payload | Emitted by |
+| :--- | :--- | :--- |
+| `AuthorityProposed` | `current`, `pending`, `effective_slot`; AMMs/`order_book` prepend `pool` / `book` | every `propose_authority` |
+| `AuthorityProposalCancelled` | `pending`; AMMs/`order_book` prepend `pool` / `book` | every `cancel_authority_proposal` |
+| `AuthorityUpdated` | `previous`, `current`; AMMs/`order_book` prepend `pool` / `book` | every `accept_authority` |
+| `OracleOwnerUpdated` | `pool`, `previous`, `current` | `oracle::set_owner`, CPId by a wired pool's `accept_authority` |
+
+**Breaker payloads.** The oracle's fallback paths are typed so a keeper can
+alarm without scraping `ALARM:` logs.
+
+| Event | Payload | Meaning |
+| :--- | :--- | :--- |
+| `OracleInitialized` | `pool`, `owner`, `max_deviation_bps`, `timestamp` | Genesis observation written; no known price yet. |
+| `ObservationRecorded` | `pool`, `sqrt_price_x64`, `timestamp`, `index`, `count` | One ring-buffer write; `index` is the newest slot. |
+| `BreakerTripped` | `pool`, `deviation_bps`, `max_deviation_bps`, `sqrt_price_x64` | The latch was written; the pool is paused. |
+| `BreakerBypassed` | `pool`, `observation_count`, `strict` | Trade allowed because no usable TWAP existed (`strict` is false on this path). |
+| `BreakerBypassRefused` | `pool`, `observation_count` | Strict mode refused the trade (`TwapUnavailable`). |
+| `BreakerCoveragePartial` | `pool`, `coverage_seconds`, `required_seconds` | The check ran on a clipped window. |
+| `BreakerModeSet` | `pool`, `strict`, `owner` | The fail-closed switch changed. |
+| `PoolUnpaused` | `pool`, `owner` | The owner cleared the latch. |
+
+**Decoding example (TypeScript).** `decodeEvents` turns `Program data:` log
+lines into `{ name, data }` records; the fields are read from `data` in the same
+order as the table above. This consumer handles the four breaker events and
+leaves the rest of the log stream alone:
+
+```ts
+import { Reader, decodeEvents, type EventLog } from '@rwa-dex/sdk'
+
+type BreakerEvent =
+  | { event: 'BreakerBypassed'; pool: string; observations: number; strict: boolean }
+  | { event: 'BreakerBypassRefused'; pool: string; observations: number }
+  | { event: 'BreakerCoveragePartial'; pool: string; coverageSeconds: number; requiredSeconds: number }
+  | { event: 'BreakerModeSet'; pool: string; strict: boolean; owner: string }
+
+function decodeBreaker(event: EventLog): BreakerEvent | null {
+  const r = new Reader(event.data, 0)
+
+  switch (event.name) {
+    case 'BreakerBypassed':
+      return {
+        event: event.name,
+        pool: r.pubkey().toBase58(),
+        observations: r.u8(),
+        strict: r.bool(),
+      }
+    case 'BreakerBypassRefused':
+      return {
+        event: event.name,
+        pool: r.pubkey().toBase58(),
+        observations: r.u8(),
+      }
+    case 'BreakerCoveragePartial':
+      return {
+        event: event.name,
+        pool: r.pubkey().toBase58(),
+        coverageSeconds: Number(r.i64()),
+        requiredSeconds: r.u32(),
+      }
+    case 'BreakerModeSet':
+      return {
+        event: event.name,
+        pool: r.pubkey().toBase58(),
+        strict: r.bool(),
+        owner: r.pubkey().toBase58(),
+      }
+    default:
+      return null // not a breaker event; the caller decides what to do with it
+  }
+}
+
+const tx = await connection.getTransaction(signature, {
+  maxSupportedTransactionVersion: 0,
+  commitment: 'confirmed',
+})
+
+for (const event of await decodeEvents(tx?.meta?.logMessages ?? [])) {
+  const breaker = decodeBreaker(event)
+  if (breaker) console.log(breaker)
+}
+```
+
+A clipped-window check therefore prints, for example:
+
+```json
+{ "event": "BreakerCoveragePartial", "pool": "…", "coverageSeconds": 300, "requiredSeconds": 1800 }
+```
+
+`decodeEvents` identifies an event by its 8-byte discriminator, which is derived
+from the event name only. The breaker names are unique to `oracle`, so no
+program id is needed here; an event shared by several programs (such as
+`SwapExecuted`) needs the emitting program to choose the right layout.
 
 **Joining a trade across programs.** `trade_id` is the join key:
 
@@ -1494,10 +1622,12 @@ a feature:
 - Production monitoring, observability, and multi-asset risk limits.
 
 For a concrete, costed set of on-chain additions that address what remains
-(per-mint whitelist config, order-book matching, governance hardening), see
-[`proposed-features.md`](proposed-features.md) — it carries only open proposals.
-The additions that have since shipped (deadline + `refund_expired`, per-mint agent
-keys, rent reclamation, the fixed escrow authority, typed events, the order book,
-exact-output swaps, protocol fees, transferable positions, and the
-`cancel_settlement_batch` / `settle_batch` / `issue_kyc_batch` /
-`revoke_kyc_batch` / whitelist set/close batches) are documented above and in the per-program READMEs.
+(order-book matching, keeper bounties, AMM position rent reclamation, routing and
+the deployment gaps), see [`proposed-features.md`](proposed-features.md) — it
+carries only open proposals. The additions that have since shipped (deadline +
+`refund_expired`, per-mint agent keys, per-mint whitelist configs, rent
+reclamation, the fixed escrow authority, typed events, the order book,
+exact-output swaps, protocol fees, transferable positions, two-step authority
+rotation on every admin role, and the `cancel_settlement_batch` / `settle_batch`
+/ `issue_kyc_batch` / `revoke_kyc_batch` / whitelist set/close batches) are
+documented above and in the per-program READMEs.

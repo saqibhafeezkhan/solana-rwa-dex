@@ -1,9 +1,15 @@
 # `program_governance`
 
-One shared check behind every "only the upgrade authority may do this once"
-initializer in the protocol. It exists because the same ~40 lines of loader
-parsing had been copied into three programs; a single copy means one place to
-review and one place to fix.
+Two shared pieces of governance policy:
+
+1. the check behind every "only the upgrade authority may do this once"
+   initializer in the protocol, and
+2. the constants and checked timing helper for the two-step authority rotation
+   every mutable admin role uses.
+
+It exists because the same loader parsing and the same rotation bounds had been
+copied across programs; a single copy means one place to review and one place to
+fix.
 
 ```toml
 program_governance = { path = "../../libs/program_governance" }
@@ -40,6 +46,42 @@ stay unchanged and clients keep their error tables.
 loader, not the calling program — Anchor cannot derive it as a typed account, and
 the IDL does not declare it as a PDA, so clients pass it explicitly. The function
 therefore does all the validation itself.
+
+```rust
+pub const PENDING_AUTHORITY_SEED: &[u8] = b"pending-authority";
+pub const PENDING_AUTHORITY_BODY_LEN: usize = 32 + 8 + 1; // new_authority, effective_slot, bump
+pub const MAX_DELAY_SLOTS: u64 = 2_160_000;              // ~10 days at 2.5 slots/s
+
+pub fn effective_slot(now_slot: u64, delay_slots: u64) -> Option<u64>;
+```
+
+---
+
+## Two-step authority rotation
+
+Every mutable admin role replaces the old single-step `set_authority` with three
+instructions: `propose_authority(new_authority, delay_slots)`,
+`accept_authority()` and `cancel_authority_proposal()`. The successor is named
+as a plain key rather than a signer, so a multisig vault PDA can be the incoming
+authority and only has to sign the acceptance through its own governance flow.
+
+| Property | Rule |
+| :--- | :--- |
+| Pending account | `PendingAuthority { new_authority: Pubkey, effective_slot: u64, bump: u8 }` — 41-byte body, 49 bytes including the Anchor discriminator. |
+| Seed scope | `[b"pending-authority", pool]` for the four AMMs, `[b"pending-authority", book]` for `order_book`, `[b"pending-authority", mint]` for `transfer_hook`, and the unkeyed `[b"pending-authority"]` for the singleton `kyc_gate` / `settlement` configs. |
+| Proposal | Only the current authority may call `propose_authority` (Anchor `has_one = authority` on the pool/book/config plus the program's own check). `init` makes the account single-use, so a second proposal fails while one is live. |
+| Validation | `new_authority != Pubkey::default()` (`InvalidAuthority`), and `delay_slots <= MAX_DELAY_SLOTS`; `effective_slot = now_slot.checked_add(delay_slots)` maps overflow to `DelayTooLong`. |
+| Acceptance | The recorded successor must sign and `Clock::slot >= effective_slot` (`Unauthorized`, `ProposalNotReady`). The pending account is closed and its rent goes to the successor. |
+| Cancellation | Only the current authority may cancel; the pending account is closed and its rent returns to the current authority. |
+| Oracle sync | A wired AMM pool's `accept_authority` CPIs `oracle::set_owner(new_authority)` with the pool PDA signing. The pool passes `[oracle_state, ORACLE_PROGRAM_ID]` as remaining accounts; a missing or wrong pair aborts the rotation rather than leaving the old key as the oracle's unpause owner. |
+| Events | `AuthorityProposed` (with `effective_slot`), `AuthorityUpdated` (`previous → current`) and `AuthorityProposalCancelled`. AMM and `order_book` events prepend `pool` / `book`; the transfer-hook, KYC and settlement events carry only the rotation fields. |
+
+A zero delay is valid and means an immediate handshake. A pending proposal has
+no expiry, but the current authority may cancel it until the successor accepts,
+so a stale proposal cannot silently take over a role whose holder is responsive.
+`settlement::set_transfer_agent` (the secp256k1 key) remains a single-step,
+authority-gated setter; the config authority that calls it rotates through this
+handshake.
 
 ---
 
@@ -116,3 +158,11 @@ then the `kyc_gate` suite asserts that a non-authority signer is rejected with
 `UnauthorizedInitializer` (code 6006) both before and after the authority is set,
 and that the correct signer succeeds. `order_book` and the AMM suites use the
 same helper to make their one-time initializers callable.
+
+The rotation policy is covered through the programs' e2e suites as well:
+`settlement` exercises propose → early accept (refused) → accept → old-key
+lockout, the default-key rejection, the delay bound and a hand-back rotation;
+`dlmm` covers the wired-oracle acceptance (including the missing-account
+failure); `kyc_gate` covers a second proposal while one is pending and the
+rent/close lifecycle. The same `MAX_DELAY_SLOTS` and `effective_slot` helpers
+are used by every program, so those cases pin the shared arithmetic.

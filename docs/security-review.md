@@ -46,7 +46,7 @@ unguarded destinations.
 | M-2 | Medium | all AMMs | `custody_token_account` documented as ATA-pinned but only owner-checked downstream | **Fixed** |
 | M-3 | Medium | `settlement` | `initiate_settlement` sweeps the *entire* source balance | **Fixed** |
 | M-4 | Medium | `maverick` | `move_bins` is permissionless over other LPs' bins | **Accepted** — by design; gating is unsafe, rationale below |
-| M-5 | Medium | `dlmm`, `maverick`, `twamm` | `set_authority` accepts `Pubkey::default()` | **Fixed** |
+| M-5 | Medium | `dlmm`, `maverick`, `twamm` | `set_authority` accepts `Pubkey::default()` | **Fixed (superseded by Round 6)** |
 | M-6 | Medium | all AMMs | Deposit/withdrawal token accounts not bound to `user` | **Fixed** |
 | M-7 | Medium | `rwa_mint` | Permissionless mint factory with arbitrary extensions | **Accepted** — by design; issuer recorded on-chain, documented below |
 | M-8 | Medium | `maverick` | `add_liquidity` wrote `pool.has_static_baseline` on a read-only account, so the write was dropped | **Fixed** |
@@ -71,7 +71,10 @@ below), M-7 (a permissionless mint factory is a registry problem, not a contract
 bug; the mint authority already records the issuer on-chain), and L-2 (the
 breaker is inert until a TWAP exists — inherent). L-5 and L-6 remain documented.
 Each fixed section below carries the change that landed; the original finding
-text is kept for context.
+text is kept for context. A sixth round reviewed the two-step authority
+rotation that replaced every `set_authority` handler and the event-catalog
+drift guard; it produced **no new findings** (see
+[Round 6](#round-6--two-step-authority-rotation-and-event-catalog-parity)).
 
 > **Note on the M-6 round.** The AMM deposit/withdrawal/swap token accounts were
 > bound to the signing owner with `token::authority` (and, for the bin AMMs and
@@ -304,7 +307,14 @@ position in the source bin, or let positions opt out of being moved.
 
 ### M-5 — `set_authority` accepts the default pubkey
 
-> **Status: FIXED.** All three AMMs now open `set_authority` with
+> **Status: FIXED, then superseded.** The immediate fix added the default-key
+> guard below, and Round 6 later removed every single-step `set_authority`
+> handler in favour of `propose_authority` / `accept_authority` /
+> `cancel_authority_proposal`. The same `InvalidAuthority` rejection is part of
+> the new `stage_authority_proposal` helper, so the property outlived the
+> instruction. The paragraph below records the original fix.
+>
+> All three AMMs now open `set_authority` with
 > `require_keys_neq!(new_authority, Pubkey::default(), ErrorCode::InvalidAuthority)`,
 > matching the `transfer_hook` / `kyc_gate` precedent. `dlmm`, `maverick` and
 > `twamm` each gained the `InvalidAuthority` variant (appended, so no existing
@@ -637,7 +647,8 @@ can alarm on.
 ### L-3 — `clmm` has no admin path
 
 > **Status: FIXED.** `Pool` gained `authority` / `paused`, plus `set_paused` and
-> `set_authority` (admin `has_one = authority`). `swap` and `add_liquidity`
+> `set_authority` (admin `has_one = authority`; Round 6 later replaced the
+> rotation path with the two-step handshake). `swap` and `add_liquidity`
 > refuse a paused pool; `remove_liquidity` and `collect_fees` stay open so
 > capital is never trapped. The original text is kept below.
 
@@ -1336,7 +1347,9 @@ that writes it.
   the publicly derivable escrow ATA cannot brick the refund — the property S-3 is
   missing in `settlement`.
 * **Pause is non-trapping.** `set_paused` refuses `create_order` and `fill_order`
-  only; `cancel_order` is unaffected. `set_authority` refuses the default pubkey.
+  only; `cancel_order` is unaffected. Authority rotation is two-step
+  (`propose` → `accept`, with `cancel`), refuses the default pubkey, and only
+  the recorded successor may accept after its timelock.
 * **Proceeds are pinned, and the rail is enforced both ways.** With the rail off,
   `proceeds_token` must be the maker's ATA for the payment mint; with it on, it
   must be the hook authority's custody ATA by derivation *and* by owner and mint,
@@ -1837,3 +1850,99 @@ average instead of skipping (before the change it returned `Ok`).
 
 **Still not verified:** `tests/ts`, a live cluster, and a coverage-guided fuzz
 campaign.
+
+---
+
+# Round 6 — two-step authority rotation and event-catalog parity
+
+Scope: the authority-management work in RWA-DEX-30 / RWA-DEX-31 that replaced
+every single-step `set_authority` with a propose/accept/cancel handshake, wired
+the oracle's unpause owner into acceptance, and moved the web SDK, console and
+e2e suites onto the new instructions. This round also added the docs/SDK/Rust
+event-catalog guard. **No new security finding.**
+
+## What changed
+
+* **One rotation state machine for every mutable admin role.** `transfer_hook`,
+  `kyc_gate`, `settlement`, the four AMMs and `order_book` now expose
+  `propose_authority(new_authority, delay_slots)`, `accept_authority()` and
+  `cancel_authority_proposal()`. No `set_authority` handler remains in any
+  program, so an old client call fails closed rather than rotating a role with
+  one signature.
+* **A single-use `PendingAuthority` PDA.** It stores
+  `{ new_authority, effective_slot, bump }` (41-byte body, 49 bytes with the
+  Anchor discriminator). The seed scopes it: `[b"pending-authority", pool]` for
+  the AMMs, `[b"pending-authority", book]` for `order_book`,
+  `[b"pending-authority", mint]` for `transfer_hook`, and the unkeyed
+  `[b"pending-authority"]` for the singleton `kyc_gate` / `settlement` configs.
+  `init` means a second proposal fails until the first is accepted or
+  cancelled; a new proposal cannot reset an agreed delay.
+* **Shared policy in `program_governance`.** `MAX_DELAY_SLOTS` (2 160 000),
+  `PENDING_AUTHORITY_BODY_LEN` (41) and `effective_slot()` make every program
+  enforce the same bound and the same checked `now + delay` arithmetic.
+* **Oracle owner sync on acceptance.** A wired AMM pool passes
+  `[oracle_state, ORACLE_PROGRAM_ID]` as remaining accounts; `accept_authority`
+  checks both keys, then CPIs `oracle::set_owner(new_authority)` with the pool
+  PDA as signer. The CPI and the pool-authority write are one transaction, and
+  a missing or wrong pair fails the rotation (`WrongOracleState`) instead of
+  leaving the old key with the only unpause power.
+* **Client and e2e coverage.** The web SDK builders, console pages and seeder
+  use the new instruction set, and the e2e suites exercise rotation on every
+  program (including an AMM wired to a real oracle).
+
+## Why the rotation cannot be hijacked
+
+| Attack / failure mode | Control |
+| :--- | :--- |
+| A stranger proposes themselves | `propose_authority` is constrained by the current role: `has_one = authority` on the pool/book/config account and an explicit `stage_authority_proposal` check. |
+| A typo names an unusable key | `Pubkey::default()` is rejected (`InvalidAuthority`); the current authority can `cancel_authority_proposal` until acceptance. |
+| The successor accepts early | `accept_authority` requires `Clock::slot >= effective_slot` and the recorded successor's signature (`ProposalNotReady`, `Unauthorized`). |
+| A second proposal overwrites the first | The pending PDA is `init` and exists exactly once per scope; creation fails while a proposal is live. |
+| The pending account is replayed after acceptance | Acceptance and cancellation both `close` it; the account cannot be reused. |
+| Rotation desynchronises the oracle | Acceptance performs `set_owner` atomically and aborts if the oracle accounts are absent or wrong. |
+| Rent is stranded | The proposer pays; acceptance pays the successor, cancellation pays the current authority. |
+| A rotation locks the incoming role out | The successor receives the role and its rent; the outgoing key loses every admin path, which is the intended transfer of control. |
+
+**Accepted design choices.** A zero delay is allowed on purpose: a multisig can
+hand off immediately, and a timelock is only useful when the operator asks for
+one. A pending proposal has no expiry, but the current authority can cancel it
+until the successor accepts, so a stale proposal is not a standing takeover
+path once the role has a responsive holder. `settlement::set_transfer_agent`
+(the secp256k1 key) remains single-step and authority-gated; the authority that
+may call it is itself rotated through the two-step handshake.
+
+## Documentation and event-catalog parity
+
+The same branch closed a silent integration gap: new events can be emitted by a
+program while the SDK's `EVENT_NAMES` catalog and the console's field schemas
+still ignore them, so a consumer drops the event without an error. The web
+test suite now checks three views in one place:
+
+1. every `#[event]` struct decodes through the UI schema with the same fields in
+   the same order;
+2. `EVENT_NAMES` and the Rust structs list the same names, and every `emit!`
+   target is in the catalog;
+3. every event a program actually emits appears in the `docs/features.md` §5.5
+   catalog, and every documented event is emitted by a real program.
+
+The third check caught the AMM/`order_book` `AuthorityProposed` and
+`AuthorityProposalCancelled` events missing from the docs table; those rows were
+added rather than exempted. The guard runs in the existing CI `web` job, so a
+future event cannot land in only one of the four places.
+
+## Verification this round
+
+* `cargo fmt --all -- --check` — clean.
+* `cargo clippy --workspace --all-targets -- -D warnings` — clean.
+* `cargo test --workspace` — **242 unit tests across 26 targets, exit 0**.
+* `cargo test --manifest-path tests/e2e/Cargo.toml` — **109 cases in 11 suites,
+  all green**, including the authority-rotation and wired-oracle cases.
+* `bun test` in `app/web` — **80 pass, 0 fail**, including the new event-summary
+  and docs-catalog parity cases; `bun run build` and `bun run lint` are clean.
+
+**Not established this round:** no live-cluster deployment, no external audit,
+and no coverage-guided fuzz campaign for the rotation state machine. The review
+is static plus the executed unit/e2e cases above; the pending-proposal lifecycle
+is small enough that those cases cover every branch (propose, early accept,
+accept, cancel, default key, missing oracle accounts), but that is not a
+substitute for an external review of a production multisig setup.

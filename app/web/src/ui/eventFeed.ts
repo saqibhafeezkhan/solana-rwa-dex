@@ -354,6 +354,31 @@ function summarize(program: EventProgram, event: EventLog): string {
         return `deviation ${formatAmount(deviation)} bps > ${threshold} bps`
       }
 
+      case 'BreakerBypassed': {
+        r.pubkey() // pool
+        const observations = r.u8()
+        const strict = r.bool()
+        return `trade allowed · ${observations} observations · strict ${strict ? 'on' : 'off'}`
+      }
+
+      case 'BreakerBypassRefused': {
+        r.pubkey() // pool
+        return `trade refused · ${r.u8()} observations`
+      }
+
+      case 'BreakerCoveragePartial': {
+        r.pubkey() // pool
+        const coverage = r.i64()
+        const required = r.u32()
+        return `coverage ${formatAmount(coverage)}s of ${required.toLocaleString('en-US')}s`
+      }
+
+      case 'BreakerModeSet': {
+        r.pubkey() // pool
+        const strict = r.bool()
+        return `strict ${strict ? 'on' : 'off'} · owner ${shortAddress(r.pubkey())}`
+      }
+
       case 'OracleOwnerUpdated':
       case 'PoolUnpaused': {
         r.pubkey() // pool

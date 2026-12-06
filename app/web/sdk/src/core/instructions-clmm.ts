@@ -338,7 +338,7 @@ export async function clmmTripBreaker(args: ClmmTripBreakerArgs) {
 }
 
 // -----------------------------------------------------------------------
-// set_paused / set_authority (admin)
+// set_paused / propose_authority / accept_authority / cancel_authority_proposal (admin)
 // -----------------------------------------------------------------------
 
 /**

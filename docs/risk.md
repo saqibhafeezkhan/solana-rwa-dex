@@ -300,11 +300,17 @@ flowchart LR
    - `require_upgrade_authority` inspects the BPF loader's `ProgramData` account.
    - Prevents unauthorized front-running of singleton configurations.
 2. **Defensive Authority Rotation**:
-   - All `set_authority` instructions validate:
-     ```rust
-     require_keys_neq!(new_authority, Pubkey::default(), ErrorCode::InvalidAuthority);
-     ```
-     Prevents accidental rotation to `11111111111111111111111111111111`, which would permanently brick pool administration.
+   - Every mutable admin role rotates through the two-step handshake
+     `propose_authority` → `accept_authority`, with `cancel_authority_proposal`
+     available until the successor accepts. A wrong-but-valid address is
+     recoverable, and the successor must sign to prove it holds a working key.
+   - `propose_authority` rejects `Pubkey::default()` (`InvalidAuthority`) and
+     bounds the timelock to `MAX_DELAY_SLOTS` (2 160 000 slots). The pending
+     account is single-use (`init`) and closed on accept or cancel, so a
+     proposal cannot overwrite or replay another.
+   - The pending PDA is scoped by pool, book or mint, so rotating one pool cannot
+     block or affect another. A wired AMM's acceptance also rotates the oracle's
+     unpause owner in the same transaction, so the two roles cannot diverge.
 3. **Multisig Governance Recommendation**:
    - All program upgrade authorities and pool admin roles should be held by a **Squads multisig** with at least a 3-of-5 threshold of distributed institutional keys.
    - Transfer Agent keys must be secured in institutional Hardware Security Modules (HSM) or cloud KMS.

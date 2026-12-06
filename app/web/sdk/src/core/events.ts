@@ -68,6 +68,10 @@ export const EVENT_NAMES = [
   'OracleInitialized',
   'ObservationRecorded',
   'BreakerTripped',
+  'BreakerBypassed',
+  'BreakerBypassRefused',
+  'BreakerCoveragePartial',
+  'BreakerModeSet',
   'PoolUnpaused',
   'OracleOwnerUpdated',
   // settlement
