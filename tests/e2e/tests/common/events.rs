@@ -53,6 +53,10 @@ pub const EVENT_NAMES: &[&str] = &[
     "OracleInitialized",
     "ObservationRecorded",
     "BreakerTripped",
+    "BreakerBypassed",
+    "BreakerBypassRefused",
+    "BreakerCoveragePartial",
+    "BreakerModeSet",
     "PoolUnpaused",
     "OracleOwnerUpdated",
     // settlement

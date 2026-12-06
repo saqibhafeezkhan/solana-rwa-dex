@@ -315,7 +315,7 @@ export async function dlmmTripBreaker(pool: PublicKey) {
 }
 
 // -----------------------------------------------------------------------
-// set_paused / set_authority (admin)
+// set_paused / propose_authority / accept_authority / cancel_authority_proposal (admin)
 // -----------------------------------------------------------------------
 
 export async function dlmmSetPaused(pool: PublicKey, authority: PublicKey, paused: boolean) {

@@ -318,7 +318,7 @@ pub mod oracle {
     /// could never record its first price and would never trade again.
     ///
     /// Only the oracle's `owner` (the pool authority, kept in sync by the AMM's
-    /// `set_authority` CPI) may flip it.
+    /// `accept_authority` CPI) may flip it.
     pub fn set_strict_breaker(ctx: Context<SetStrictBreaker>, strict: bool) -> Result<()> {
         let oracle_key = ctx.accounts.oracle_state.key();
         let oracle_state_read = ctx.accounts.oracle_state.load()?;
@@ -370,7 +370,7 @@ pub mod oracle {
     /// Rotates the key allowed to `unpause_pool`.
     ///
     /// Only the pool PDA may call this, which on-chain means the AMM's own
-    /// `set_authority` CPI. Keeping the owner in sync with the pool authority
+    /// `accept_authority` CPI. Keeping the owner in sync with the pool authority
     /// closes the stale-owner hole: without it a rotated-out key would retain
     /// the only unpause power and the new authority would have none.
     pub fn set_owner(ctx: Context<SetOwner>, new_owner: Pubkey) -> Result<()> {
@@ -478,7 +478,7 @@ pub struct PoolUnpaused {
     pub owner: Pubkey,
 }
 
-/// The key allowed to unpause rotated; the pool's `set_authority` CPIs this.
+/// The key allowed to unpause rotated; the pool's `accept_authority` CPIs this.
 #[event]
 pub struct OracleOwnerUpdated {
     pub pool: Pubkey,
@@ -924,7 +924,7 @@ pub struct SetStrictBreaker<'info> {
 
     /// The oracle's `owner` (the pool authority). Not the pool PDA: this is a
     /// risk-policy switch, not a price write, so it is signed by the same
-    /// admin key that can unpause and that the AMM's `set_authority` rotates.
+    /// admin key that can unpause and that the AMM's `accept_authority` rotates.
     pub authority: Signer<'info>,
 }
 

@@ -230,7 +230,7 @@ Owner-only reset of `is_paused` after a trip. Deliberately manual: a trip means 
 pub fn set_owner(ctx: Context<SetOwner>, new_owner: Pubkey) -> Result<()>
 ```
 
-Rotates the unpause owner. The **pool PDA must sign**, which on-chain means only the AMM that owns the pool can call it — normally from that pool's `set_authority`, so the unpause key follows the pool authority instead of being left on a rotated-out key. Rejects `Pubkey::default()` (`InvalidOwner`) and verifies the state is `[b"oracle", pool]` for the signing pool (`InvalidOracleState`, `UnauthorizedPool`).
+Rotates the unpause owner. The **pool PDA must sign**, which on-chain means only the AMM that owns the pool can call it — normally from that pool's `accept_authority`, so the unpause key follows the pool authority instead of being left on a rotated-out key. The owner is deliberately moved on acceptance, not on proposal: only then is the successor known to hold a working key. Rejects `Pubkey::default()` (`InvalidOwner`) and verifies the state is `[b"oracle", pool]` for the signing pool (`InvalidOracleState`, `UnauthorizedPool`).
 
 ### 8. `set_strict_breaker`
 
@@ -238,7 +238,7 @@ Rotates the unpause owner. The **pool PDA must sign**, which on-chain means only
 pub fn set_strict_breaker(ctx: Context<SetStrictBreaker>, strict: bool) -> Result<()>
 ```
 
-Turns the breaker's **fail-closed mode** on or off. Owner-only: the signer must equal `oracle_state.owner`, the same key `unpause_pool` uses and that the pool's `set_authority` keeps in sync via `set_owner`. Emits `BreakerModeSet`.
+Turns the breaker's **fail-closed mode** on or off. Owner-only: the signer must equal `oracle_state.owner`, the same key `unpause_pool` uses and that the pool's `accept_authority` keeps in sync via `set_owner`. Emits `BreakerModeSet`.
 
 With the flag **off** (the default, and the only setting a freshly created pool can safely have) a swap whose price cannot be verified is allowed, and the bypass is recorded as a typed `BreakerBypassed` event plus the `ALARM:` log line. With it **on**, the same trade is refused with `TwapUnavailable` instead. Fail-closed is opt-in rather than the default because observations are only written by *successful* swaps: a pool that failed closed from genesis could never record its first price, and could never trade again. Arm the pool once it has a few observations.
 

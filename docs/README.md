@@ -8,13 +8,13 @@ Welcome to the comprehensive technical documentation for the **Solana RWA DEX**,
 
 | Document | Focus & Audience | Key Topics Covered |
 | :--- | :--- | :--- |
-| [**Feature Specification**](features.md) | Engineers, Auditors, Product | Complete full-stack feature catalog: every on-chain instruction and guard across the 11 programs + 2 libs, cross-cutting rails and invariants, the web console, off-chain services, tooling, a status matrix, and known gaps. |
-| [**Proposed On-Chain Features**](proposed-features.md) | Engineers, Protocol Designers | Assessment of the proposals still open — per-mint whitelist config, order-book matching, keeper bounties, AMM position rent reclamation, on-chain routing and governance hardening — with CU/account ceilings and risks. Shipped work has been removed; implemented behaviour lives in `features.md` and the program READMEs. |
+| [**Feature Specification**](features.md) | Engineers, Auditors, Product | Complete full-stack feature catalog: every on-chain instruction and guard across the 11 programs + 2 libs, the two-step authority-rotation model, cross-cutting rails and invariants, typed-event payloads, the web console, off-chain services, tooling, a status matrix, and known gaps. |
+| [**Proposed On-Chain Features**](proposed-features.md) | Engineers, Protocol Designers | Assessment of the proposals still open — order-book matching, keeper bounties, AMM position rent reclamation, routing and the remaining deployment gaps — with CU/account ceilings and risks. Shipped work (per-mint whitelist configs, two-step authority rotation) has been removed; implemented behaviour lives in `features.md` and the program READMEs. |
 | [**Architecture Overview**](architecture.md) | System Architects, Engineers | Multi-program topology, Token-2022 compliance extensions, the 4 AMM engines, shared libraries, end-to-end trade execution lifecycle, sequence diagrams. |
 | [**Algorithm Field Guide**](algorithms.md) | Learners, New Engineers | Every algorithm in the protocol with one diagram and one worked example each: CLMM tick walk, DLMM bins, Maverick moves, TWAMM netting, order-book legs, TWAP breaker, Merkle whitelist, KYC, T+N two-gate release, dynamic TLV sizing — plus a venue-choice decision tree. |
 | [**Risk & Compliance Framework**](risk.md) | Risk Officers, Legal & Compliance | Institutional RWA risk taxonomy, 5-tier defense-in-depth model, dual-proof Merkle whitelisting, soulbound KYC, circuit breakers, T+N clearing, non-trapping capital invariant. |
 | [**Trading Strategies & Market Structure**](trading-strategies.md) | Market Makers, Quant Traders, LPs | AMM engine selection matrix, concentrated liquidity on pegged assets, zero-slippage bin trading, dynamic moving bins, institutional TWAMM netting, cross-engine arbitrage under T+N lag. |
-| [**Security Review & Audit Report**](security-review.md) | Auditors, Security Engineers | Exhaustive code audit covering the original ten programs (~15,200 lines of Rust), findings D-1 through L-8, verified security invariants, and positive findings. `order_book` landed after that review and received its own dedicated review in Round 2. |
+| [**Security Review & Audit Report**](security-review.md) | Auditors, Security Engineers | Multi-round code audit covering the original ten programs (~15,200 lines of Rust), findings D-1 through L-8, the settlement/order-book re-reviews, breaker availability and randomized invariants (Round 5), and two-step authority rotation (Round 6), with verified security invariants and positive findings. |
 
 ---
 
@@ -42,7 +42,7 @@ The protocol consists of eleven modular Anchor programs and two shared Rust crat
 ### Shared Rust Libraries
 
 - [`libs/math_core`](../libs/math_core/README.md) — Q64.64 fixed-point math, 256-bit safe arithmetic, tick-to-sqrt-price and sqrt-price-to-tick transformations, and swap step calculations.
-- [`libs/program_governance`](../libs/program_governance/README.md) — BPF Upgradeable Loader inspection utility (`require_upgrade_authority`) validating upgrade authorities on one-time initializers. The README documents the exact 45-byte `ProgramData` layout it parses.
+- [`libs/program_governance`](../libs/program_governance/README.md) — Shared governance primitives: BPF Upgradeable Loader inspection (`require_upgrade_authority`) for one-time initializers, plus the two-step rotation constants (`PENDING_AUTHORITY_SEED`, `PENDING_AUTHORITY_BODY_LEN`, `MAX_DELAY_SLOTS`, `effective_slot`). The README documents the exact 45-byte `ProgramData` layout it parses.
 
 ---
 

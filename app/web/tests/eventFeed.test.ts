@@ -4,6 +4,7 @@ import {
   BorshWriter,
   CLMM_PROGRAM_ID,
   HOOKS_PROGRAM_ID,
+  ORACLE_PROGRAM_ID,
   PROGRAM_DATA_PREFIX,
   eventDiscriminator,
   type EventName,
@@ -86,6 +87,57 @@ describe('parseTransactionEvents', () => {
       success(new PublicKey(new Uint8Array(32).fill(9))),
     ])
     expect(events).toEqual([])
+  })
+
+  test('summarises the oracle breaker events', async () => {
+    const events = await parseTransactionEvents([
+      invoke(ORACLE_PROGRAM_ID, 1),
+      await logLine(
+        'BreakerBypassed',
+        payload((w) => {
+          w.raw(key(1).toBytes()) // pool
+          w.u8(3) // observation_count
+          w.bool(false) // strict
+        }),
+      ),
+      await logLine(
+        'BreakerBypassRefused',
+        payload((w) => {
+          w.raw(key(1).toBytes()) // pool
+          w.u8(2) // observation_count
+        }),
+      ),
+      await logLine(
+        'BreakerCoveragePartial',
+        payload((w) => {
+          w.raw(key(1).toBytes()) // pool
+          w.i64(120n) // coverage_seconds
+          w.u32(1_800) // required_seconds
+        }),
+      ),
+      await logLine(
+        'BreakerModeSet',
+        payload((w) => {
+          w.raw(key(1).toBytes()) // pool
+          w.bool(true) // strict
+          w.raw(key(2).toBytes()) // owner
+        }),
+      ),
+      success(ORACLE_PROGRAM_ID),
+    ])
+
+    expect(events.map((event) => event.name)).toEqual([
+      'BreakerBypassed',
+      'BreakerBypassRefused',
+      'BreakerCoveragePartial',
+      'BreakerModeSet',
+    ])
+    expect(events.map((event) => event.summary)).toEqual([
+      'trade allowed · 3 observations · strict off',
+      'trade refused · 2 observations',
+      'coverage 120s of 1,800s',
+      `strict on · owner ${key(2).toBase58().slice(0, 4)}…${key(2).toBase58().slice(-4)}`,
+    ])
   })
 
   test('a truncated payload keeps its name but yields no details', async () => {

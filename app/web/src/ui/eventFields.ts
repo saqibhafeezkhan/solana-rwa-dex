@@ -385,6 +385,14 @@ const SCHEMAS: Record<string, FieldSpec[]> = {
     f('max_deviation_bps', 'u16'),
     f('sqrt_price_x64', 'u128'),
   ],
+  'oracle:BreakerBypassed': [pk('pool'), f('observation_count', 'u8'), f('strict', 'bool')],
+  'oracle:BreakerBypassRefused': [pk('pool'), f('observation_count', 'u8')],
+  'oracle:BreakerCoveragePartial': [
+    pk('pool'),
+    f('coverage_seconds', 'i64'),
+    f('required_seconds', 'u32'),
+  ],
+  'oracle:BreakerModeSet': [pk('pool'), f('strict', 'bool'), pk('owner')],
   'oracle:PoolUnpaused': [pk('pool'), pk('owner')],
   'oracle:OracleOwnerUpdated': poolAuthority,
 }

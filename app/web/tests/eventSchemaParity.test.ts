@@ -12,7 +12,7 @@
 import { describe, expect, test } from 'bun:test'
 import { BorshWriter, EVENT_NAMES, type EventName } from '@rwa-dex/sdk'
 import { decodeEventFields } from '../src/ui/eventFields'
-import { RUST_EVENTS, emittedEventNames, seedField } from './rustEvents'
+import { RUST_EVENTS, docsEventCatalog, emittedEventNames, emittedEventsByProgram, seedField } from './rustEvents'
 
 describe('event schema parity', () => {
   test('the Rust source has event structs to check', () => {
@@ -70,5 +70,31 @@ describe('event schema parity', () => {
     expect([...rust].filter((name) => !catalog.has(name))).toEqual([])
     expect([...catalog].filter((name) => !rust.has(name))).toEqual([])
     expect([...emitted].filter((name) => !catalog.has(name))).toEqual([])
+  })
+
+  test('the docs catalog lists every event the programs emit', () => {
+    const docs = docsEventCatalog()
+    const emitted = emittedEventsByProgram()
+    const problems: string[] = []
+
+    for (const [program, names] of emitted) {
+      const documented = docs.get(program)
+      if (!documented) {
+        problems.push(`${program} — no catalog row in docs/features.md`)
+        continue
+      }
+      for (const name of names) {
+        if (!documented.has(name)) problems.push(`${program}:${name} — emitted but missing from docs`)
+      }
+      for (const name of documented) {
+        if (!names.has(name)) problems.push(`${program}:${name} — documented but never emitted`)
+      }
+    }
+
+    for (const program of docs.keys()) {
+      if (!emitted.has(program)) problems.push(`${program} — docs row but no program`)
+    }
+
+    expect(problems).toEqual([])
   })
 })
