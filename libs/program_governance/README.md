@@ -1,11 +1,13 @@
 # `program_governance`
 
-Two shared pieces of governance policy:
+Three shared pieces used across the programs:
 
 1. the check behind every "only the upgrade authority may do this once"
-   initializer in the protocol, and
+   initializer in the protocol,
 2. the constants and checked timing helper for the two-step authority rotation
-   every mutable admin role uses.
+   every mutable admin role uses, and
+3. the PDA-safe account-creation helper (`ensure_pda_account`) used where an
+   account's size depends on state and Anchor's `init` cannot be used.
 
 It exists because the same loader parsing and the same rotation bounds had been
 copied across programs; a single copy means one place to review and one place to
@@ -54,6 +56,30 @@ pub const MAX_DELAY_SLOTS: u64 = 2_160_000;              // ~10 days at 2.5 slot
 
 pub fn effective_slot(now_slot: u64, delay_slots: u64) -> Option<u64>;
 ```
+
+```rust
+pub fn ensure_pda_account<'info>(
+    system_program: &Pubkey,
+    payer: &AccountInfo<'info>,
+    account: &AccountInfo<'info>,
+    owner: &Pubkey,
+    space: usize,
+    signer_seeds: &[&[&[u8]]],
+) -> Result<()>;
+```
+
+Creates a program-owned PDA of `space` bytes — or adopts an address somebody
+already funded. A PDA has no keypair, so anyone can send it lamports before the
+program creates it, and a bare `create_account` would then fail forever with
+`AccountAlreadyInUse`. `ensure_pda_account` creates the account when it holds no
+lamports, and otherwise tops it up to rent exemption, then `allocate`s and
+`assign`s it to `owner` with the PDA's seeds. An address that already carries
+data or belongs to another program is refused (`GovernanceError::NotCreatable`),
+so adoption cannot re-purpose an existing account.
+
+Callers map both errors to their own variant (`MintNotCreatable`,
+`EscrowNotCreatable`, `EntryNotCreatable`/`MetaListNotCreatable`) so each
+program's public error surface stays its own.
 
 ---
 

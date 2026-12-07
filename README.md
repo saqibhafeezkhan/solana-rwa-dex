@@ -41,7 +41,7 @@ solana-rwa-dex/
 │   └── twamm/
 ├── libs/                       # shared crates compiled into the programs
 │   ├── math_core/              # Q64.64 fixed-point math, u256, tick/sqrt-price
-│   └── program_governance/     # shared `require_upgrade_authority`
+│   └── program_governance/     # shared `require_upgrade_authority` + PDA helper
 ├── app/
 │   ├── web/                    # Vite + React trading console (see web/README.md)
 │   └── web-README.md           # legacy pointer → web/README.md
@@ -85,7 +85,9 @@ Shared libraries:
   and sqrt-price math, and swap-step computation.
 - **`program_governance`** — `require_upgrade_authority`, used by one-time
   initializers to gate on the program's own upgrade authority (read from the
-  loader's `ProgramData` account).
+  loader's `ProgramData` account), and `ensure_pda_account`, the PDA-safe
+  replacement for a hand-rolled `create_account` when the account's size
+  depends on state.
 
 ## Frontend
 

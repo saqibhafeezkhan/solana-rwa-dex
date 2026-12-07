@@ -49,7 +49,6 @@
 
 use anchor_lang::prelude::*;
 use anchor_lang::solana_program::program::invoke;
-use anchor_lang::system_program::{create_account, CreateAccount};
 use anchor_spl::token_2022::{
     self,
     spl_token_2022::{
@@ -140,23 +139,24 @@ pub mod kyc_gate {
         //    against exactly this number, so the space is reserved up front and
         //    the helper is the only place that number comes from.
         let space = ExtensionType::try_calculate_account_len::<SplMint>(&MINT_EXTENSIONS)?;
-        let lamports = Rent::get()?.minimum_balance(space);
 
         // 2. Allocate it rent-exempt and owned by Token-2022.
+        //
+        //    `ensure_pda_account` rather than a bare `create_account`: the address
+        //    is the fixed `[b"kyc_mint"]` PDA, derivable from the published
+        //    program id, so anybody can send it a lamport before the gate is ever
+        //    set up - and a bare `create_account` would then refuse the address
+        //    for good, leaving this deployment with no KYC gate at all (W-1).
         let mint_seeds: &[&[u8]] = &[KYC_MINT_SEED, &[ctx.bumps.kyc_mint]];
-        create_account(
-            CpiContext::new_with_signer(
-                ctx.accounts.system_program.key(),
-                CreateAccount {
-                    from: ctx.accounts.authority.to_account_info(),
-                    to: mint_info.clone(),
-                },
-                &[mint_seeds],
-            ),
-            lamports,
-            space as u64,
+        program_governance::ensure_pda_account(
+            &ctx.accounts.system_program.key(),
+            &ctx.accounts.authority.to_account_info(),
+            &mint_info,
             &ctx.accounts.token_program.key(),
-        )?;
+            space,
+            &[mint_seeds],
+        )
+        .map_err(|_| error!(ErrorCode::MintNotCreatable))?;
 
         let config_key = ctx.accounts.kyc_config.key();
 
@@ -919,6 +919,8 @@ pub enum ErrorCode {
     DelayTooLong,
     #[msg("The authority proposal's timelock has not elapsed yet")]
     ProposalNotReady,
+    #[msg("The KYC mint could not be created at its address")]
+    MintNotCreatable,
 }
 
 /// Parses one remaining account as an attestation account, checking the three

@@ -122,8 +122,8 @@ Creates the config and the attestation mint. One-time; a second call fails on th
 
 Restricted to the program's **upgrade authority**, which is read out of this program's `ProgramData` account (address-pinned to `[program]` under the BPF upgradeable loader, owner-pinned to the loader) and matched against the signer (`UnauthorizedInitializer`). The gate decides who may trade, so it must not be the first caller to find the program id who decides who runs it.
 
-* **Accounts**: `kyc_config` (init, PDA, payer = `authority`), `kyc_mint` (PDA, created here), `authority` (signer, payer, must be the program's upgrade authority), `program_data` (this program's `ProgramData` PDA, read-only), `token_program` (Token-2022), `system_program`.
-* **Effects**: creates the mint account (206 bytes, rent-exempt, owned by Token-2022 — the mint PDA signs the `create_account`), initializes `NonTransferable`, sets the config PDA as permanent delegate, initializes the base mint with zero decimals and the config PDA as mint *and* freeze authority, and stores `{ authority, kyc_mint, bump, mint_bump }`.
+* **Accounts**: `kyc_config` (init, PDA, payer = `authority`), `kyc_mint` (PDA, created or adopted here), `authority` (signer, payer, must be the program's upgrade authority), `program_data` (this program's `ProgramData` PDA, read-only), `token_program` (Token-2022), `system_program`.
+* **Effects**: creates the mint account (206 bytes, rent-exempt, owned by Token-2022) through `program_governance::ensure_pda_account`, so the mint PDA signs the creation and an address somebody pre-funded is adopted rather than refused (`MintNotCreatable` if it already carries data or another owner); initializes `NonTransferable`, sets the config PDA as permanent delegate, initializes the base mint with zero decimals and the config PDA as mint *and* freeze authority, and stores `{ authority, kyc_mint, bump, mint_bump }`.
 * **Note**: every byte of token state is written by the Token-2022 program through CPIs; this program cannot write the mint's data, because the account belongs to the token program.
 
 ### 2. `issue_kyc`
@@ -421,6 +421,7 @@ on every gated swap.
 | `WrongTokenProgram` (6010) | `The attestation funder must be the KYC mint's Token-2022 program` | A batch account is not owned by the Token-2022 program the config expects. |
 | `DelayTooLong` (6011) | `The authority rotation delay is longer than the program allows` | `propose_authority` with more than `MAX_DELAY_SLOTS` (2 160 000). |
 | `ProposalNotReady` (6012) | `The authority proposal's timelock has not elapsed yet` | `accept_authority` before `effective_slot`. |
+| `MintNotCreatable` (6013) | `The KYC mint could not be created at its address` | The `[b"kyc-mint"]` PDA is already owned by another program or carries data, so it can be neither created nor adopted. A merely pre-funded address is adopted instead (`ensure_pda_account`). |
 
 Failures raised by the *token* program are reported with its own codes — `NonTransferableNeedsImmutableOwnership`, for instance, when someone tries to mint into an account that lacks the required extensions. (The token program's own source calls that name "not totally correct", since the same check also requires `NonTransferableAccount`; it is what to match on in a client, whichever extension is missing.)
 

@@ -24,7 +24,6 @@
 //! `initialize_extra_account_meta_list` and `set_whitelist_entry`.
 
 use anchor_lang::prelude::*;
-use anchor_lang::system_program::{create_account, CreateAccount};
 use anchor_spl::token_2022::spl_token_2022::extension::transfer_hook::TransferHook as TransferHookExtension;
 use anchor_spl::token_interface::{get_mint_extension_data, Mint, TokenAccount};
 // Import keccak hashing (split into its own crate in Solana SDK v5)
@@ -345,9 +344,8 @@ pub mod transfer_hook {
         // read-only here too.
         let account_metas = hook_extra_account_metas()?;
 
-        // Calculate required account size and rent
+        // Calculate required account size
         let account_size = ExtraAccountMetaList::size_of(account_metas.len())? as u64;
-        let lamports = Rent::get()?.minimum_balance(account_size as usize);
 
         let mint = ctx.accounts.mint.key();
         let signer_seeds: &[&[&[u8]]] = &[&[
@@ -356,20 +354,21 @@ pub mod transfer_hook {
             &[ctx.bumps.extra_account_meta_list],
         ]];
 
-        // Create the ExtraAccountMetaList account via CPI (required for dynamic sizing)
-        create_account(
-            CpiContext::new(
-                ctx.accounts.system_program.key(),
-                CreateAccount {
-                    from: ctx.accounts.payer.to_account_info(),
-                    to: ctx.accounts.extra_account_meta_list.to_account_info(),
-                },
-            )
-            .with_signer(signer_seeds),
-            lamports,
-            account_size,
+        // Create the ExtraAccountMetaList account via CPI (required for dynamic sizing).
+        //
+        // `ensure_pda_account` rather than a bare `create_account`: the address is
+        // derivable from the mint, so anybody can send it lamports before this runs
+        // and a bare `create_account` would then fail forever (W-1), bricking every
+        // transfer of the mint.
+        program_governance::ensure_pda_account(
+            &ctx.accounts.system_program.key(),
+            &ctx.accounts.payer.to_account_info(),
+            &ctx.accounts.extra_account_meta_list.to_account_info(),
             ctx.program_id,
-        )?;
+            account_size as usize,
+            signer_seeds,
+        )
+        .map_err(|_| error!(ErrorCode::MetaListNotCreatable))?;
 
         // Write the configuration to the ExtraAccountMetaList account
         ExtraAccountMetaList::init::<ExecuteInstruction>(
@@ -481,7 +480,6 @@ pub mod transfer_hook {
         let config = &ctx.accounts.config;
         let mint_key = ctx.accounts.mint.key();
         let authority_key = ctx.accounts.authority.key();
-        let rent = Rent::get()?.minimum_balance(WhitelistEntry::LEN);
 
         for (index, input) in entries.iter().enumerate() {
             require_acceptable_entry(config, &authority_key, &input.owner, &input.proof)?;
@@ -505,27 +503,28 @@ pub mod transfer_hook {
                 ErrorCode::InvalidBatchAccount
             );
 
-            if entry_info.lamports() == 0 {
+            if entry_info.owner == &crate::ID {
+                // Refresh of an existing entry: nothing to create. Anything else
+                // is created - or, if somebody pre-funded this address, adopted
+                // (W-1) - so a donated lamport can no longer block onboarding.
+                Ok(())
+            } else {
                 let signer_seeds: &[&[&[u8]]] = &[&[
                     b"whitelist",
                     mint_key.as_ref(),
                     input.owner.as_ref(),
                     &[entry_bump],
                 ]];
-                create_account(
-                    CpiContext::new(
-                        ctx.accounts.system_program.key(),
-                        CreateAccount {
-                            from: ctx.accounts.authority.to_account_info(),
-                            to: entry_info.clone(),
-                        },
-                    )
-                    .with_signer(signer_seeds),
-                    rent,
-                    WhitelistEntry::LEN as u64,
+                program_governance::ensure_pda_account(
+                    &ctx.accounts.system_program.key(),
+                    &ctx.accounts.authority.to_account_info(),
+                    entry_info,
                     &crate::ID,
-                )?;
-            }
+                    WhitelistEntry::LEN,
+                    signer_seeds,
+                )
+                .map_err(|_| error!(ErrorCode::EntryNotCreatable))
+            }?;
 
             // `load_mut` checks the discriminator, and a freshly created
             // zero-copy account has not been through Anchor's exit writer yet.
@@ -1408,6 +1407,10 @@ pub enum ErrorCode {
     DelayTooLong,
     #[msg("The authority proposal's timelock has not elapsed yet.")]
     ProposalNotReady,
+    #[msg("The whitelist entry account could not be created at its address.")]
+    EntryNotCreatable,
+    #[msg("The extra-account-metas account could not be created at its address.")]
+    MetaListNotCreatable,
 }
 
 // -----------------------------------------------------------------------
