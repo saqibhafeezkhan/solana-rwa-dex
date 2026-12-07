@@ -42,7 +42,7 @@ The protocol consists of eleven modular Anchor programs and two shared Rust crat
 ### Shared Rust Libraries
 
 - [`libs/math_core`](../libs/math_core/README.md) — Q64.64 fixed-point math, 256-bit safe arithmetic, tick-to-sqrt-price and sqrt-price-to-tick transformations, and swap step calculations.
-- [`libs/program_governance`](../libs/program_governance/README.md) — Shared governance primitives: BPF Upgradeable Loader inspection (`require_upgrade_authority`) for one-time initializers, plus the two-step rotation constants (`PENDING_AUTHORITY_SEED`, `PENDING_AUTHORITY_BODY_LEN`, `MAX_DELAY_SLOTS`, `effective_slot`). The README documents the exact 45-byte `ProgramData` layout it parses.
+- [`libs/program_governance`](../libs/program_governance/README.md) — Shared governance primitives: BPF Upgradeable Loader inspection (`require_upgrade_authority`) for one-time initializers, the two-step rotation constants (`PENDING_AUTHORITY_SEED`, `PENDING_AUTHORITY_BODY_LEN`, `MAX_DELAY_SLOTS`, `effective_slot`), and `ensure_pda_account`, which creates or adopts a program-owned PDA. The README documents the exact 45-byte `ProgramData` layout it parses.
 
 ---
 

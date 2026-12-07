@@ -77,7 +77,6 @@
 use anchor_lang::prelude::*;
 use anchor_lang::solana_program::instruction::AccountMeta;
 use anchor_lang::solana_program::program::{invoke, invoke_signed};
-use anchor_lang::system_program::{create_account, CreateAccount};
 use anchor_spl::{
     associated_token::get_associated_token_address_with_program_id,
     token_2022::spl_token_2022::{
@@ -657,26 +656,30 @@ pub mod settlement {
         //    needs the new account's own signature, and only this program can
         //    sign for its own PDA. `settlement_vault` is `init`, so this runs at
         //    most once per trade ID, always in the same transaction that funds
-        //    the escrow - a failure leaves neither account behind.
+        //    the escrow - a failure leaves neither account behind. (The one thing
+        //    a stranger can do is *fund* the address, which
+        //    `ensure_pda_account` handles: see W-1.)
         //
         //    The length comes from the mint, and the rent for it is paid by the
         //    initiator, as it was for the ATA this replaces.
         let escrow_len = escrow_account_len(&ctx.accounts.token_mint)?;
         let escrow_bump = [ctx.bumps.settlement_vault_token];
         let escrow_seeds: &[&[u8]] = &[b"escrow", &trade_id.to_le_bytes(), &escrow_bump];
-        create_account(
-            CpiContext::new_with_signer(
-                ctx.accounts.system_program.key(),
-                CreateAccount {
-                    from: ctx.accounts.authority.to_account_info(),
-                    to: ctx.accounts.settlement_vault_token.to_account_info(),
-                },
-                &[escrow_seeds],
-            ),
-            Rent::get()?.minimum_balance(escrow_len),
-            escrow_len as u64,
-            ctx.accounts.token_program.key,
-        )?;
+        // `ensure_pda_account` rather than a bare `create_account`: the address is
+        // `[b"escrow", trade_id]`, so anybody who can guess the trade id can fund
+        // it with a lamport first, and a bare `create_account` would then refuse
+        // that trade for good (W-1). The escrow carries no data yet, so the helper
+        // adopts a funded address by topping it up to rent exemption, allocating
+        // it and assigning it to the token program.
+        program_governance::ensure_pda_account(
+            &ctx.accounts.system_program.key(),
+            &ctx.accounts.authority.to_account_info(),
+            &ctx.accounts.settlement_vault_token.to_account_info(),
+            &ctx.accounts.token_program.key(),
+            escrow_len,
+            &[escrow_seeds],
+        )
+        .map_err(|_| error!(ErrorCode::EscrowNotCreatable))?;
 
         // 5. Initialize it as a token account of this mint owned by the escrow
         //    authority. `initialize_account3` (tag 18) carries the owner in its
@@ -2450,6 +2453,8 @@ pub enum ErrorCode {
     DelayTooLong,
     #[msg("The authority proposal's timelock has not elapsed yet")]
     ProposalNotReady,
+    #[msg("The trade's escrow token account could not be created at its address")]
+    EscrowNotCreatable,
 }
 
 #[cfg(test)]

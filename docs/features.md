@@ -139,7 +139,7 @@ change between `localnet`, `devnet` and `mainnet-beta`.
 Shared libraries (not deployed; compiled into the programs):
 
 - **`libs/math_core`** — Q64.64 fixed point, U256, tick/sqrt-price math, swap steps.
-- **`libs/program_governance`** — `require_upgrade_authority`.
+- **`libs/program_governance`** — `require_upgrade_authority` and `ensure_pda_account`.
 
 ---
 
@@ -1036,6 +1036,11 @@ pool.
 - Used by one-time initializers so the first caller cannot claim a singleton:
   `transfer_hook::initialize`, `kyc_gate::initialize_kyc_mint`,
   `settlement::initialize`. Failing signers get `UnauthorizedInitializer`.
+- **`ensure_pda_account(...)`** creates a dynamically sized program-owned PDA,
+  or adopts an address somebody pre-funded by topping it up to rent exemption
+  and then allocating and assigning it. A donated lamport therefore cannot
+  permanently block the KYC mint, a whitelist entry or a settlement escrow; an
+  address that already carries data or belongs to another program is refused.
 
 ---
 

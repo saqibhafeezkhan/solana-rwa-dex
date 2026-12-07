@@ -884,6 +884,10 @@ u64).
 | `6015` | `0x177F` | `BatchAccountsMismatch` | A whitelist set batch needs exactly two remaining accounts per entry. |
 | `6016` | `0x1780` | `InvalidBatchAccount` | A batch account is not the canonical PDA for its entry or owner. |
 | `6017` | `0x1781` | `BatchAccountNotWritable` | A batch entry account was passed read-only. |
+| `6018` | `0x1782` | `DelayTooLong` | The authority rotation delay is longer than the program allows. |
+| `6019` | `0x1783` | `ProposalNotReady` | The authority proposal's timelock has not elapsed yet. |
+| `6020` | `0x1784` | `EntryNotCreatable` | The whitelist entry account could not be created at its address. |
+| `6021` | `0x1785` | `MetaListNotCreatable` | The extra-account-metas account could not be created at its address. |
 
 ---
 
@@ -921,4 +925,4 @@ u64).
    The `authority` in `Config` should always be set to an institutional multisig (e.g., Squads) or a governance program rather than a single private key.
 
 4. **Rent Exemption & Account Sizing**:
-   The `ExtraAccountMetaList` PDA is dynamically sized using `ExtraAccountMetaList::size_of(...)` and allocated via CPI to `system_program::create_account` signed with PDA seeds.
+   The `ExtraAccountMetaList` PDA is dynamically sized using `ExtraAccountMetaList::size_of(...)` and created with `program_governance::ensure_pda_account`: a `create_account` CPI signed with the PDA's seeds, or `allocate` + `assign` when the address was already funded.

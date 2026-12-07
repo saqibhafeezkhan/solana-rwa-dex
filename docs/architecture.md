@@ -131,7 +131,7 @@ The system comprises eleven Anchor programs and two shared Rust crates. Program 
 ### Shared Libraries
 
 - [`libs/math_core`](../libs/math_core): Core numerical primitives: Q64.64 fixed-point math, 256-bit safe arithmetic, tick-to-sqrt-price and sqrt-price-to-tick transformations, and swap step calculations.
-- [`libs/program_governance`](../libs/program_governance): BPF Upgradeable Loader inspection utility (`require_upgrade_authority`) validating that one-time initializers are executed exclusively by the program's upgrade authority.
+- [`libs/program_governance`](../libs/program_governance): BPF Upgradeable Loader inspection utility (`require_upgrade_authority`) validating that one-time initializers are executed exclusively by the program's upgrade authority, plus `ensure_pda_account`, which creates a program-owned PDA or adopts one somebody pre-funded.
 
 ---
 
@@ -381,6 +381,7 @@ same rules:
 - `require_upgrade_authority(program_id, program_data, signer)` parses the `UpgradeableLoaderState` header directly and checks the signer against the loader's upgrade authority. It guarantees that privileged one-time initialization instructions (such as `settlement::initialize` and `transfer_hook::initialize`) can only be executed by the deployer key holding upgrade authority; a program whose authority is `None` stays closed.
 - `PENDING_AUTHORITY_SEED`, `PENDING_AUTHORITY_BODY_LEN` and `MAX_DELAY_SLOTS` define the two-step rotation layout: a pending account holds `new_authority`, `effective_slot` and `bump` (41-byte body), and no proposal may set a delay longer than 2 160 000 slots (≈10 days at 2.5 slots/s).
 - `effective_slot(now_slot, delay_slots)` performs the checked `now + delay` addition; a caller maps `None` to its own `DelayTooLong` error.
+- `ensure_pda_account(system_program, payer, account, owner, space, signer_seeds)` creates a dynamically sized program-owned PDA, or adopts an address somebody pre-funded: it tops the account up to rent exemption, then allocates and assigns it with the PDA's seeds. An address that already carries data or belongs to another program is refused (`NotCreatable`), so a donated lamport can no longer permanently block `kyc_gate`'s mint, a `transfer_hook` whitelist entry or a `settlement` escrow.
 
 Each program declares its own `PendingAuthority` account (the `#[account]`
 derive needs the program's `declare_id!`) but uses the same seed, layout and
