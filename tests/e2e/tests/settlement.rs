@@ -19,6 +19,7 @@ use sha3::{Digest, Keccak256};
 
 /// The program under test; must match `declare_id!`.
 const PROGRAM_ID: Address = address!("58sKC5UqKZrMrSj5bGoEdyfwbckm2CwvrHPDCbESoLJ6");
+const KYC_PROGRAM_ID: Address = address!("7Tqk6HWJcnEPAdNdRy4ZfqreaNuT9nqFSCLdnLCYnDK1");
 const TOKEN_2022_ID: Address = address!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
 const TOKEN_PROGRAM_ID: Address = address!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
 const SYSTEM_PROGRAM_ID: Address = address!("11111111111111111111111111111111");
@@ -38,6 +39,7 @@ const IX_CANCEL_AUTHORITY_PROPOSAL: [u8; 8] = [234, 52, 221, 94, 179, 175, 219, 
 const IX_SET_MINT_AGENT: [u8; 8] = [160, 32, 15, 23, 222, 69, 167, 104];
 const IX_SET_EXPIRY_WINDOW: [u8; 8] = [134, 87, 4, 229, 237, 60, 50, 97];
 const IX_SET_AGENT_POLICY: [u8; 8] = [138, 209, 250, 191, 75, 33, 132, 162];
+const IX_SET_KYC_POLICY: [u8; 8] = [113, 254, 64, 117, 42, 116, 228, 184];
 const IX_CLEAR_MINT_AGENT: [u8; 8] = [234, 6, 234, 124, 166, 51, 125, 251];
 
 /// Token-2022 instruction tags: `InitializeMint2`, `InitializeAccount3`,
@@ -78,6 +80,7 @@ const ERR_DUPLICATE_IN_BATCH: u32 = 6030;
 const ERR_NOTHING_TO_SETTLE: u32 = 6034;
 const ERR_DELAY_TOO_LONG: u32 = 6035;
 const ERR_PROPOSAL_NOT_READY: u32 = 6036;
+const ERR_KYC_REQUIRED: u32 = 6038;
 
 /// The settlement program's own errors this suite asserts on, in `ErrorCode`'s
 /// order.
@@ -172,8 +175,12 @@ fn initialize_transfer_fee_config(mint: Address, authority: Address) -> Instruct
 /// authority. The account must already be allocated and owned by the token
 /// program.
 fn initialize_mint_2(mint: Address, authority: Address) -> Instruction {
+    initialize_mint_2_with_decimals(mint, authority, 6)
+}
+
+fn initialize_mint_2_with_decimals(mint: Address, authority: Address, decimals: u8) -> Instruction {
     let mut data = vec![IX_INITIALIZE_MINT_2];
-    data.push(6);
+    data.push(decimals);
     data.extend_from_slice(authority.as_ref());
     data.push(0);
     Instruction {
@@ -468,8 +475,8 @@ fn cancel_settlement_batch(w: &World, trade_ids: &[u64]) -> Instruction {
 }
 
 /// One release per `(trade_id, signature, recovery_id)`, sharing the config,
-/// escrow authority and token program and carrying a five-account leg per trade.
-fn settle_batch(w: &World, items: &[(u64, [u8; 64], u8)]) -> Instruction {
+/// escrow authority and token program and carrying a six-account leg per trade.
+fn settle_batch(w: &World, items: &[(u64, [u8; 64], u8)], taker_kyc: Option<Address>) -> Instruction {
     let mut data = IX_SETTLE_BATCH.to_vec();
     data.extend_from_slice(&(items.len() as u32).to_le_bytes());
     for (_, signature, recovery_id) in items {
@@ -489,6 +496,10 @@ fn settle_batch(w: &World, items: &[(u64, [u8; 64], u8)]) -> Instruction {
         accounts.push(AccountMeta::new_readonly(w.mint, false));
         accounts.push(AccountMeta::new(w.residual, false));
         accounts.push(AccountMeta::new_readonly(PROGRAM_ID, false)); // no mint agent
+        accounts.push(match taker_kyc {
+            Some(account) => AccountMeta::new_readonly(account, false),
+            None => AccountMeta::new_readonly(PROGRAM_ID, false),
+        });
     }
 
     Instruction {
@@ -517,6 +528,19 @@ fn close_settlement(w: &World, trade_id: u64) -> Instruction {
 
 fn set_agent_policy_ix(authority: Address, required: bool) -> Instruction {
     let mut data = IX_SET_AGENT_POLICY.to_vec();
+    data.push(u8::from(required));
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new(config_pda(), false),
+            AccountMeta::new_readonly(authority, true),
+        ],
+        data,
+    }
+}
+
+fn set_kyc_policy_ix(authority: Address, required: bool) -> Instruction {
+    let mut data = IX_SET_KYC_POLICY.to_vec();
     data.push(u8::from(required));
     Instruction {
         program_id: PROGRAM_ID,
@@ -592,6 +616,7 @@ fn settle(
     signature: [u8; 64],
     recovery_id: u8,
     agent: Option<Address>,
+    taker_kyc: Option<Address>,
 ) -> Instruction {
     let mut data = IX_SETTLE.to_vec();
     data.extend_from_slice(&signature);
@@ -609,6 +634,10 @@ fn settle(
             AccountMeta::new(escrow_pda(trade_id), false),
             AccountMeta::new_readonly(escrow_authority_pda(), false),
             AccountMeta::new(w.residual, false), // the taker's account
+            match taker_kyc {
+                Some(account) => AccountMeta::new_readonly(account, false),
+                None => AccountMeta::new_readonly(PROGRAM_ID, false),
+            },
             AccountMeta::new_readonly(w.token_program, false),
         ],
         data,
@@ -752,6 +781,7 @@ fn settle_batch_releases_each_trade_with_its_own_signature() {
             (1, signature_one, recovery_one),
             (2, signature_two, recovery_two),
         ],
+        None,
     );
     let logs = send_capture(&mut w.svm, &w.payer, &[batch]);
 
@@ -774,6 +804,7 @@ fn settle_batch_releases_each_trade_with_its_own_signature() {
             (1, signature_one, recovery_one),
             (2, signature_two, recovery_two),
         ],
+        None,
     );
     assert_eq!(
         send_error(&mut w.svm, &w.payer, &[all_skipped]),
@@ -786,6 +817,7 @@ fn settle_batch_releases_each_trade_with_its_own_signature() {
             (1, signature_one, recovery_one),
             (1, signature_one, recovery_one),
         ],
+        None,
     );
     assert_eq!(
         send_error(&mut w.svm, &w.payer, &[duplicate]),
@@ -968,6 +1000,7 @@ fn a_mint_agent_override_is_what_settle_verifies_against() {
         signature,
         recovery_id,
         Some(mint_agent_pda(w.mint)),
+        None,
     );
     assert_eq!(
         send_error(&mut w.svm, &w.payer, &[global_release]),
@@ -988,6 +1021,7 @@ fn a_mint_agent_override_is_what_settle_verifies_against() {
         signature,
         recovery_id,
         Some(mint_agent_pda(w.mint)),
+        None,
     );
     let logs = send_capture(&mut w.svm, &w.payer, &[release]);
     let mut settled = events::event(&logs, "TradeSettled");
@@ -1148,7 +1182,7 @@ fn clear_mint_agent_restores_the_global_key_and_refunds_the_override_rent() {
 
     let (signature, recovery_id) =
         release_signature(&global_signing, trade_id, w.payer.pubkey(), w.mint, 1_000);
-    let release = settle(&w, trade_id, signature, recovery_id, None);
+    let release = settle(&w, trade_id, signature, recovery_id, None, None);
     send(&mut w.svm, &w.payer, &[release]);
 
     assert_eq!(token_balance(&w.svm, w.residual), 1_000);
@@ -1232,7 +1266,7 @@ fn the_agent_policy_makes_an_omitted_override_fail_closed() {
     // global key - which is exactly the silent behaviour this policy removes.
     let (signature, recovery_id) =
         release_signature(&mint_signing, trade_id, w.payer.pubkey(), w.mint, 1_000);
-    let omitted = settle(&w, trade_id, signature, recovery_id, None);
+    let omitted = settle(&w, trade_id, signature, recovery_id, None, None);
     assert_eq!(
         send_error(&mut w.svm, &w.payer, &[omitted]),
         ERR_UNAUTHORIZED_TRANSFER_AGENT,
@@ -1247,7 +1281,7 @@ fn the_agent_policy_makes_an_omitted_override_fail_closed() {
     // even compared.
     let (signature, recovery_id) =
         release_signature(&mint_signing, trade_id, w.payer.pubkey(), w.mint, 1_000);
-    let omitted = settle(&w, trade_id, signature, recovery_id, None);
+    let omitted = settle(&w, trade_id, signature, recovery_id, None, None);
     assert_eq!(
         send_error(&mut w.svm, &w.payer, &[omitted]),
         ERR_MINT_AGENT_REQUIRED
@@ -1262,7 +1296,162 @@ fn the_agent_policy_makes_an_omitted_override_fail_closed() {
         signature,
         recovery_id,
         Some(mint_agent_pda(w.mint)),
+        None,
     );
     send(&mut w.svm, &w.payer, &[release]);
     assert_eq!(token_balance(&w.svm, w.residual), 1_000);
+}
+
+// -----------------------------------------------------------------------
+// Release-time KYC
+// -----------------------------------------------------------------------
+
+/// The canonical attestation mint `kyc_gate` issues against.
+fn kyc_mint_pda() -> Address {
+    Address::find_program_address(&[b"kyc-mint"], &KYC_PROGRAM_ID).0
+}
+
+/// Creates the canonical KYC mint (0 decimals) and one attestation at
+/// `taker`'s ATA, minting `amount` of it. LiteSVM does not run the gate, so the
+/// mint and account are written by the token program directly; the release
+/// check only reads their state.
+fn install_kyc_attestation(
+    svm: &mut LiteSVM,
+    authority: &Keypair,
+    taker: Address,
+    amount: u64,
+) -> Address {
+    let mint = kyc_mint_pda();
+    let account = ata(taker, mint, TOKEN_2022_ID);
+    blank_token_2022_account(svm, mint, 82);
+    blank_token_2022_account(svm, account, 165);
+    send(
+        svm,
+        authority,
+        &[
+            initialize_mint_2_with_decimals(mint, authority.pubkey(), 0),
+            initialize_account_3(account, mint, taker),
+            mint_to(mint, account, authority.pubkey(), amount),
+        ],
+    );
+    account
+}
+
+/// Rewrites a token account's `amount` field. `revoke_kyc` burns the balance
+/// to zero; this models the resulting account without another mint setup.
+fn set_token_amount(svm: &mut LiteSVM, account: Address, amount: u64) {
+    let mut data = data_of(svm, account);
+    data[64..72].copy_from_slice(&amount.to_le_bytes());
+    set_raw_account(svm, account, data, TOKEN_2022_ID);
+}
+
+/// A taker revoked after initiation has its attestation burned to zero; the
+/// release has to fail closed even though the Transfer Agent signed.
+#[test]
+fn release_rechecks_the_takers_kyc_attestation() {
+    let mut w = plain_world();
+    let (signing, agent) = agent_key(21);
+    let set_agent = set_transfer_agent(&w, agent);
+    send(&mut w.svm, &w.payer, &[set_agent]);
+    send(
+        &mut w.svm,
+        &w.payer,
+        &[set_kyc_policy_ix(w.payer.pubkey(), true)],
+    );
+
+    let trade_id = 1;
+    let amount = 400;
+    let settlement_slot = w.svm.get_sysvar::<Clock>().slot + 100;
+    let initiate = initiate_settlement(&w, trade_id, settlement_slot, amount);
+    send(&mut w.svm, &w.payer, &[initiate]);
+    let mut clock = w.svm.get_sysvar::<Clock>();
+    clock.slot = settlement_slot;
+    w.svm.set_sysvar(&clock);
+
+    let (signature, recovery_id) =
+        release_signature(&signing, trade_id, w.payer.pubkey(), w.mint, amount);
+
+    // The policy is on and no attestation was supplied.
+    let missing = settle(&w, trade_id, signature, recovery_id, None, None);
+    assert_eq!(
+        send_error(&mut w.svm, &w.payer, &[missing]),
+        ERR_KYC_REQUIRED
+    );
+    assert_eq!(token_balance(&w.svm, escrow_pda(trade_id)), amount);
+
+    // A zero balance is what `revoke_kyc` leaves behind, and it is refused.
+    let attestation = install_kyc_attestation(&mut w.svm, &w.payer, w.payer.pubkey(), 0);
+    let blocked = settle(
+        &w,
+        trade_id,
+        signature,
+        recovery_id,
+        None,
+        Some(attestation),
+    );
+    assert_eq!(
+        send_error(&mut w.svm, &w.payer, &[blocked]),
+        ERR_KYC_REQUIRED
+    );
+
+    // A live attestation releases the escrow.
+    set_token_amount(&mut w.svm, attestation, 1);
+    let release = settle(
+        &w,
+        trade_id,
+        signature,
+        recovery_id,
+        None,
+        Some(attestation),
+    );
+    send(&mut w.svm, &w.payer, &[release]);
+    assert_eq!(token_balance(&w.svm, w.residual), amount);
+    assert_eq!(token_balance(&w.svm, escrow_pda(trade_id)), 0);
+}
+
+/// The batch path enforces the same policy per item, and the sixth fixed
+/// account is the taker's attestation (or the program-ID sentinel).
+#[test]
+fn settle_batch_rechecks_kyc_for_each_item() {
+    let mut w = plain_world();
+    let (signing, agent) = agent_key(22);
+    let set_agent = set_transfer_agent(&w, agent);
+    send(&mut w.svm, &w.payer, &[set_agent]);
+    send(
+        &mut w.svm,
+        &w.payer,
+        &[set_kyc_policy_ix(w.payer.pubkey(), true)],
+    );
+
+    let settlement_slot = w.svm.get_sysvar::<Clock>().slot + 100;
+    for (trade_id, amount) in [(1u64, 300u64), (2, 200)] {
+        let initiate = initiate_settlement(&w, trade_id, settlement_slot, amount);
+        send(&mut w.svm, &w.payer, &[initiate]);
+    }
+    let mut clock = w.svm.get_sysvar::<Clock>();
+    clock.slot = settlement_slot;
+    w.svm.set_sysvar(&clock);
+
+    let (signature_one, recovery_one) =
+        release_signature(&signing, 1, w.payer.pubkey(), w.mint, 300);
+    let (signature_two, recovery_two) =
+        release_signature(&signing, 2, w.payer.pubkey(), w.mint, 200);
+    let items = [
+        (1, signature_one, recovery_one),
+        (2, signature_two, recovery_two),
+    ];
+
+    let missing = settle_batch(&w, &items, None);
+    assert_eq!(
+        send_error(&mut w.svm, &w.payer, &[missing]),
+        ERR_KYC_REQUIRED
+    );
+
+    let live = install_kyc_attestation(&mut w.svm, &w.payer, w.payer.pubkey(), 1);
+    let batch = settle_batch(&w, &items, Some(live));
+    send(&mut w.svm, &w.payer, &[batch]);
+    assert_eq!(token_balance(&w.svm, w.residual), 500);
+    for trade_id in [1, 2] {
+        assert_eq!(token_balance(&w.svm, escrow_pda(trade_id)), 0);
+    }
 }

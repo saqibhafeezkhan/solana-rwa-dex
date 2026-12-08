@@ -662,6 +662,12 @@ async function setupMintWithTransferHook(mintKeypair: anchor.web3.Keypair) {
   );
   await provider.sendAndConfirm(setupTx, [mintKeypair]);
 
+  // Mints created through `rwa_mint::create_rwa_mint` do NOT use the wallet as
+  // the hook authority: the factory installs the per-mint
+  // `[b"rwa-authority", mint]` PDA instead. This manual example is the raw
+  // Token-2022 path; use the factory for an RWA mint whose hook cannot be
+  // repointed by the issuer.
+
   // 2. Initialize ExtraAccountMetaList PDA for this Mint
   const [extraAccountMetaListPda] = PublicKey.findProgramAddressSync(
     [Buffer.from("extra-account-metas"), mintKeypair.publicKey.toBuffer()],

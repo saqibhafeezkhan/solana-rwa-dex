@@ -162,6 +162,9 @@ standard itself rather than by a wrapper contract.
 | `mint_to` | `(amount: u64)` | Mint-authority only. |
 | `mint_to_batch` | `(amounts: Vec<u64>)` | Mint-authority only; up to 20 destinations in `remaining_accounts`, validated as a whole before the first CPI. |
 | `transfer` | `(amount)` | Moves the tokens through `transfer_checked` with the hook's accounts (the hook program id, meta list, both `WhitelistEntry` PDAs, config) in `remaining_accounts`. Nothing is appended to the data: Token-2022 builds the hook's own data and requires an exact length. |
+| `propose_transfer_hook` | `(new_program: Pubkey, delay_slots: u64)` | Upgrade-authority only; records a timelocked hook change at `[b"rwa-hook-proposal", mint]`. |
+| `accept_transfer_hook` | `()` | Upgrade-authority only, at or after the proposal's `effective_slot`; signs the Token-2022 hook update with the per-mint PDA. |
+| `cancel_transfer_hook` | `()` | Upgrade-authority only; clears a pending hook change before it is accepted. |
 | `update_transfer_fee` | `(new_fee_basis_points: u16, new_maximum_fee: u64)` | Fee-authority only. |
 
 **Enabled Token-2022 extensions**
@@ -188,10 +191,18 @@ standard itself rather than by a wrapper contract.
 - **Strict extension ordering.** Hook → metadata pointer → permanent delegate →
   transfer fee → `initialize_mint2` → metadata. Wrong order fails at the token
   program.
-- **Eight distinct authorities** can be installed on one mint (mint, freeze,
-  metadata update, metadata pointer, permanent delegate, fee config, withdraw
-  withheld, transfer hook). The permanent delegate is the sharpest and should be
-  a multisig/PDA in production.
+- **Program-controlled hook and metadata authorities (A-1).** The transfer-hook
+  authority, the metadata-pointer authority and the metadata update authority
+  are the per-mint PDA `[b"rwa-authority", mint]`, not the issuer. This program
+  exposes no instruction that signs a metadata update, so the metadata is
+  immutable; a hook change goes through the timelocked, upgrade-authority-gated
+  `propose_transfer_hook` / `accept_transfer_hook` path. The mint, freeze,
+  permanent-delegate and transfer-fee authorities remain the issuer-controlled
+  keys passed at creation — the documented residual trust model.
+- **Four distinct keys** therefore control one mint: the issuer key (mint and
+  freeze), the delegate, the fee authority (fee config and withdraw withheld),
+  and the rwa PDA (hook, metadata pointer, metadata update). The permanent
+  delegate is the sharpest and should be a multisig/PDA in production.
 - **Hook-account forwarding.** `transfer` builds a plain `transfer_checked`
   (nothing appended — Token-2022 requires an exact data length and builds the
   hook's own data itself) and forwards the mint's `extra-account-metas` PDA, the
@@ -205,7 +216,11 @@ standard itself rather than by a wrapper contract.
 - **No fee-claim instruction** exists in-program by design — sweeping is done
   with the standard token helpers.
 
-**PDAs / accounts.** No PDAs; the mint is a keypair account the authority signs.
+**PDAs / accounts.** `RwaAuthority` = `[b"rwa-authority", mint]`; it holds the
+hook, metadata-pointer and metadata update authorities and need not exist as an
+account. `TransferHookProposal` = `[b"rwa-hook-proposal", mint]`, 81 B
+(`mint · new_program · effective_slot · bump`), alive only between propose and
+accept/cancel. The mint itself is a keypair account the authority signs.
 `Transfers` use `InterfaceAccount<Mint>` / `InterfaceAccount<TokenAccount>` so
 both SPL Token and Token-2022 are accepted.
 
@@ -475,15 +490,17 @@ signature.
 | `clear_mint_agent` | `()` | Authority only; closes the override, reverting the mint to the global key. |
 | `set_expiry_window` | `(window_slots: u64)` | Authority only; rotates the T+N → refund deadline horizon, bounded 100 … 2 160 000 slots. |
 | `set_agent_policy` | `(per_mint_required: bool)` | Authority only; when on, `settle` must be handed the mint's `[b"agent", mint]` override or it fails closed (`MintAgentRequired`). |
+| `set_kyc_policy` | `(kyc_required: bool)` | Authority only; when on, `settle` / `settle_batch` require the recorded taker's live `kyc_gate` attestation (`KycRequired`). |
 
-`initiate_settlement`, `settle`, `cancel_settlement` and `refund_expired` take the mint's **transfer-hook accounts** in `remaining_accounts`, and `settle` / `cancel_settlement` take a `token_mint` account (the vault's own mint) — see the Token-2022 note below. `settle` additionally takes the optional `[b"agent", mint]` account (the program ID is the `None` sentinel).
+`initiate_settlement`, `settle`, `cancel_settlement` and `refund_expired` take the mint's **transfer-hook accounts** in `remaining_accounts`, and `settle` / `cancel_settlement` take a `token_mint` account (the vault's own mint) — see the Token-2022 note below. `settle` additionally takes the optional `[b"agent", mint]` account and the optional taker KYC attestation account (the program ID is the `None` sentinel for either).
 
-`settle_batch` lays its `remaining_accounts` out as **five fixed accounts per
+`settle_batch` lays its `remaining_accounts` out as **six fixed accounts per
 item, in the same order as `items`** — vault, escrow token account, mint, taker
-token account, and the optional `[b"agent", mint]` override (the program ID is
-the `None` sentinel) — followed by that item's `hook_account_count` transfer-hook
-accounts. Unlike the cancel batch, one release batch may mix mints and payouts;
-every per-vault gate still runs per item.
+token account, the optional `[b"agent", mint]` override, and the optional taker
+KYC attestation (the program ID is the `None` sentinel for either) — followed by
+that item's `hook_account_count` transfer-hook accounts. Unlike the cancel batch,
+one release batch may mix mints and payouts; every per-vault gate still runs per
+item, including the KYC check when `kyc_required` is on.
 
 `cancel_settlement_batch` lays its `remaining_accounts` out as **three accounts
 per trade id, in the same order** — vault, escrow token account, refund token
@@ -521,6 +538,15 @@ is refused. It is authority-only — the pool path stays one trade at a time.
   (`MintAgentRequired`), and a mint with no override cannot settle at all — the
   fix for "this mint is cleared by its own Transfer Agent" being a convention
   rather than a rule.
+- **Release-time KYC (A-2).** `set_kyc_policy(true)` makes `settle` and
+  `settle_batch` re-check the recorded taker's attestation before any tokens
+  move: a Token-2022 account owned by the taker, of the canonical
+  `[b"kyc-mint"]` PDA of `kyc_gate`, holding at least one token. A revoked
+  attestation is burned to zero, so it fails closed (`KycRequired`). The check
+  is a direct account read, not a CPI, because `verify_kyc` requires the
+  institution's signature and a release is permissionless. Off by default so a
+  standalone deployment without the gate still works; a production RWA desk
+  should enable it.
 - **Message binding.** The agent signs
   `keccak256(trade_id (8 LE) ‖ taker (32) ‖ mint (32) ‖ amount (8 LE))` — all read
   from the vault, not from instruction arguments, so a signature is valid for
@@ -563,7 +589,7 @@ is refused. It is authority-only — the pool path stays one trade at a time.
 
 | Account | Seeds | Size |
 | :--- | :--- | :--- |
-| `SettlementConfig` | `[b"config"]` | 147 B (`authority · transfer_agent_secp256k1 · pools_require_gate · hooks_authority · expiry_window_slots · per_mint_agents_required · bump`). |
+| `SettlementConfig` | `[b"config"]` | 148 B (`authority · transfer_agent_secp256k1 · pools_require_gate · hooks_authority · expiry_window_slots · per_mint_agents_required · kyc_required · bump`). |
 | `SettlementVault` | `[b"settlement", trade_id_le]` | 170 B (`trade_id · taker · token_mint · amount · settlement_slot · expiry_slot · status · pool · refund_source · bump`). |
 | `MintAgentKey` | `[b"agent", mint]` | 73 B (`transfer_agent_secp256k1 · bump`). Optional per-mint override. |
 
@@ -1175,11 +1201,11 @@ instruction, after the state transition it describes.
 
 | Program | Events | Emitted from |
 | :--- | :--- | :--- |
-| `rwa_mint` | `MintCreated`, `TokensMinted`, `TokensTransferred`, `TransferFeeUpdated` | `create_rwa_mint`, `mint_to`, `mint_to_batch`, `transfer`, `update_transfer_fee` |
+| `rwa_mint` | `MintCreated`, `TokensMinted`, `TokensTransferred`, `TransferFeeUpdated`, `TransferHookProposed`, `TransferHookUpdated`, `TransferHookProposalCancelled` | `create_rwa_mint`, `mint_to`, `mint_to_batch`, `transfer`, `update_transfer_fee`, `propose_transfer_hook`, `accept_transfer_hook`, `cancel_transfer_hook` |
 | `transfer_hook` | `WhitelistInitialized`, `RootUpdated`, `RootPublished`, `PausedSet`, `AuthorityProposed`, `AuthorityProposalCancelled`, `AuthorityUpdated`, `ExtraAccountMetaListInitialized`, `WhitelistEntrySet`, `WhitelistEntryClosed`, `TransferApproved` | the matching instruction; `TransferApproved` fires on **every** whitelisted transfer |
 | `kyc_gate` | `KycGateInitialized`, `KycIssued`, `KycRevoked`, `AuthorityProposed`, `AuthorityProposalCancelled`, `AuthorityUpdated` | `initialize_kyc_mint`, `issue_kyc`, `revoke_kyc`, `issue_kyc_batch`, `revoke_kyc_batch`, `propose_authority`, `accept_authority`, `cancel_authority_proposal` |
 | `oracle` | `OracleInitialized`, `ObservationRecorded`, `BreakerTripped`, `PoolUnpaused`, `OracleOwnerUpdated`, `BreakerModeSet`, `BreakerBypassed`, `BreakerBypassRefused`, `BreakerCoveragePartial` | `initialize`, `record_observation`, `trip_breaker`, `unpause_pool`, `set_owner`, `set_strict_breaker`, `check_deviation` (fallback paths only) |
-| `settlement` | `ConfigInitialized`, `HooksAuthorityUpdated`, `TransferAgentUpdated`, `ExpiryWindowUpdated`, `AgentPolicyUpdated`, `AuthorityProposed`, `AuthorityProposalCancelled`, `AuthorityUpdated`, `SettlementInitiated`, `TradeSettled`, `SettlementCancelled`, `SettlementExpired`, `SettlementClosed`, `MintAgentSet`, `MintAgentCleared` | the matching instruction |
+| `settlement` | `ConfigInitialized`, `HooksAuthorityUpdated`, `TransferAgentUpdated`, `ExpiryWindowUpdated`, `AgentPolicyUpdated`, `KycPolicyUpdated`, `AuthorityProposed`, `AuthorityProposalCancelled`, `AuthorityUpdated`, `SettlementInitiated`, `TradeSettled`, `SettlementCancelled`, `SettlementExpired`, `SettlementClosed`, `MintAgentSet`, `MintAgentCleared` | the matching instruction |
 | `hooks` | `SwapRouted`, `HookAuthorityFunded` | `after_swap`, `fund_hook_authority` |
 | `clmm` | `PoolInitialized`, `LiquidityAdded`, `LiquidityRemoved`, `FeesCollected`, `SwapExecuted`, `ProtocolFeeUpdated`, `ProtocolFeesCollected`, `PositionTransferred`, `PausedSet`, `AuthorityProposed`, `AuthorityProposalCancelled`, `AuthorityUpdated` | the matching instruction |
 | `dlmm` | `PoolInitialized`, `BinArrayInitialized`, `LiquidityAdded`, `LiquidityRemoved`, `SwapExecuted`, `ProtocolFeeUpdated`, `ProtocolFeesCollected`, `PositionTransferred`, `PausedSet`, `AuthorityProposed`, `AuthorityProposalCancelled`, `AuthorityUpdated` | the matching instruction |
@@ -1458,10 +1484,10 @@ cargo test --workspace                    # unit tests
 
 | Layer | Location | Coverage |
 | :--- | :--- | :--- |
-| Unit tests | `programs/*`, `libs/*` | Math, fee formulas, bitmap/ring-buffer logic, guards, account sizes, randomized invariants. Reported: 242 tests. |
-| E2E (LiteSVM) | `tests/e2e/tests/{clmm,dlmm,hooks,kyc_gate,maverick,oracle,order_book,rwa_mint,settlement,transfer_hook,twamm}.rs` | Built program images against the real SPL token program, signed transactions. Reported: 109 cases. |
+| Unit tests | `programs/*`, `libs/*` | Math, fee formulas, bitmap/ring-buffer logic, guards, account sizes, randomized invariants. Reported: 244 tests. |
+| E2E (LiteSVM) | `tests/e2e/tests/{clmm,dlmm,hooks,kyc_gate,maverick,oracle,order_book,rwa_mint,settlement,transfer_hook,twamm}.rs` | Built program images against the real SPL token program, signed transactions. Reported: 113 cases. |
 | TS integration | `tests/ts/rwa-dex.ts`, `tests/ts/test_anchor_litesvm.ts` | Runs against a local validator: whitelist enforcement (both sides, plus a root rotation), the Token-2022 escrow → time lock → secp256k1 release → compliance refund flow, mint + `mint_to`, and the anchor harness — all passing. |
-| Web unit tests | `app/web/tests` (6 files) | Bun tests pinning the Token-2022 TLV scans (transfer-fee entry in force for the epoch, an extension preceded by another, truncated data, hook program lookup) against fixed byte layouts, plus `confirmTx`, the whitelist Merkle tree, CLMM position amounts, bin pricing and the SDK client. Reported: 33 tests. Run with `bun test`. |
+| Web unit tests | `app/web/tests` (11 files) | Bun tests pinning the Token-2022 TLV scans (transfer-fee entry in force for the epoch, an extension preceded by another, truncated data, hook program lookup) against fixed byte layouts, plus `confirmTx`, the whitelist Merkle tree, CLMM position amounts, bin pricing, event-schema parity and the SDK client. Reported: 80 tests. Run with `bun test`. |
 
 Every program now has a Rust e2e suite. `settlement` is also exercised from the
 `order_book` suite on the routed rail (a real `hooks` → `settlement` CPI).

@@ -1111,6 +1111,8 @@ fn settle_ix(w: &RailWorld, signature: [u8; 64], recovery_id: u8) -> Instruction
             AccountMeta::new(settlement_escrow(1), false),
             AccountMeta::new_readonly(settlement_escrow_authority(), false),
             AccountMeta::new(w.maker_quote, false),
+            // No taker KYC account: the release policy is off in this fixture.
+            AccountMeta::new_readonly(SETTLEMENT_PROGRAM_ID, false),
             AccountMeta::new_readonly(TOKEN_PROGRAM_ID, false),
         ],
         data,

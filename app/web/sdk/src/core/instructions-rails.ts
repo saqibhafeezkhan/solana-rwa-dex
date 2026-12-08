@@ -22,6 +22,7 @@ import {
   pendingAuthority,
   poolPendingAuthority,
   programData,
+  rwaAuthority,
   settlementConfig,
   settlementEscrowAuthority,
   settlementEscrowToken,
@@ -141,6 +142,22 @@ export async function settlementSetAgentPolicy(authority: PublicKey, perMintRequ
   )
 }
 
+/**
+ * Turns the release-time KYC check on or off. While on, `settle` and
+ * `settle_batch` require each vault's recorded taker to still hold a
+ * `kyc_gate` attestation, so a taker revoked after initiation cannot receive
+ * the escrow.
+ */
+export async function settlementSetKycPolicy(authority: PublicKey, kycRequired: boolean) {
+  const keys: AccountKey[] = [
+    { pubkey: settlementConfig(), isSigner: false, isWritable: true },
+    { pubkey: authority, isSigner: true, isWritable: false },
+  ]
+  return instruction(SETTLEMENT_PROGRAM_ID, 'set_kyc_policy', keys, (w) =>
+    w.bool(kycRequired),
+  )
+}
+
 /** The uncompressed 64-byte secp256k1 public key (x || y, no 0x04 prefix). */
 export async function settlementSetTransferAgent(authority: PublicKey, secp256k1Pubkey: Uint8Array) {
   if (secp256k1Pubkey.length !== 64) {
@@ -218,6 +235,10 @@ export async function settlementInitiate(args: SettlementInitiateArgs) {
  * mint is hook-gated (Token-2022 refuses the move without them); the escrow is
  * the sender here, so that side's entry is the escrow authority's own — the same
  * entry for every trade. See `hookTransferAccounts`.
+ *
+ * `takerKycAccount` is the recorded taker's `kyc_gate` attestation, required
+ * when the settlement config's `kycRequired` is on. Leave it null when the policy
+ * is off; the settlement program ID is passed as the `Option` None sentinel.
  */
 export async function settlementSettle(
   tradeId: bigint,
@@ -233,6 +254,12 @@ export async function settlementSettle(
    * passed as Anchor's `Option` None sentinel.
    */
   mintAgent: PublicKey | null = null,
+  /**
+   * The recorded taker's KYC attestation account when the config requires one.
+   * Leave null when the policy is off; the settlement program ID is passed as
+   * Anchor's `Option` None sentinel.
+   */
+  takerKycAccount: PublicKey | null = null,
 ) {
   if (signature.length !== 64) throw new Error('the secp256k1 signature is 64 bytes (r || s)')
   const vault = settlementVault(tradeId)
@@ -245,6 +272,7 @@ export async function settlementSettle(
     // The escrow's owner: it signs the release inside the program, not here.
     { pubkey: settlementEscrowAuthority(), isSigner: false, isWritable: false },
     { pubkey: takerTokenAccount, isSigner: false, isWritable: true },
+    { pubkey: takerKycAccount ?? SETTLEMENT_PROGRAM_ID, isSigner: false, isWritable: false },
     { pubkey: tokenProgramId, isSigner: false, isWritable: false },
     ...hookAccounts,
   ]
@@ -264,6 +292,8 @@ export interface SettlementSettleBatchLeg {
   recoveryId: number
   /** The mint's `[b"agent", mint]` override, or null for the config key. */
   mintAgent?: PublicKey | null
+  /** The taker's KYC attestation account, when the config requires one. */
+  takerKycAccount?: PublicKey | null
   /** This leg's transfer-hook accounts, when its mint is hook-gated. */
   hookAccounts?: AccountKey[]
 }
@@ -303,6 +333,11 @@ export async function settlementSettleBatch(args: SettlementSettleBatchArgs) {
       { pubkey: leg.takerTokenAccount, isSigner: false, isWritable: true },
       {
         pubkey: leg.mintAgent ?? SETTLEMENT_PROGRAM_ID,
+        isSigner: false,
+        isWritable: false,
+      },
+      {
+        pubkey: leg.takerKycAccount ?? SETTLEMENT_PROGRAM_ID,
         isSigner: false,
         isWritable: false,
       },
@@ -696,6 +731,9 @@ export async function rwaCreateMint(
   const keys: AccountKey[] = [
     { pubkey: mintKeypair, isSigner: true, isWritable: true },
     { pubkey: authority, isSigner: true, isWritable: true },
+    // The per-mint PDA that owns the hook and metadata authorities. It need not
+    // exist as an account; the program derives it from the mint.
+    { pubkey: rwaAuthority(mintKeypair), isSigner: false, isWritable: false },
     { pubkey: TOKEN_2022_PROGRAM_ID, isSigner: false, isWritable: false },
     { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
   ]

@@ -48,6 +48,9 @@ export const EVENT_NAMES = [
   'TokensMinted',
   'TokensTransferred',
   'TransferFeeUpdated',
+  'TransferHookProposed',
+  'TransferHookUpdated',
+  'TransferHookProposalCancelled',
   // transfer_hook
   'WhitelistInitialized',
   'RootUpdated',
@@ -80,6 +83,7 @@ export const EVENT_NAMES = [
   'TransferAgentUpdated',
   'ExpiryWindowUpdated',
   'AgentPolicyUpdated',
+  'KycPolicyUpdated',
   'SettlementInitiated',
   'TradeSettled',
   'SettlementCancelled',

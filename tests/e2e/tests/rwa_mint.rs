@@ -222,3 +222,209 @@ fn update_transfer_fee_changes_the_mint_extension() {
     assert_eq!(u16_at(&data, config + NEWER_FEE_BPS), NEW_BPS);
     assert_eq!(u64_at(&data, config + NEWER_FEE_MAXIMUM), NEW_MAX);
 }
+
+// -----------------------------------------------------------------------
+// create_rwa_mint: program-controlled authorities (A-1)
+// -----------------------------------------------------------------------
+
+const IX_CREATE_RWA_MINT: [u8; 8] = [188, 26, 51, 144, 247, 196, 177, 250];
+const IX_PROPOSE_TRANSFER_HOOK: [u8; 8] = [67, 198, 61, 169, 182, 121, 121, 47];
+const IX_ACCEPT_TRANSFER_HOOK: [u8; 8] = [236, 3, 59, 121, 234, 38, 2, 59];
+
+const EXTENSION_TRANSFER_HOOK: u16 = 14;
+const EXTENSION_METADATA_POINTER: u16 = 18;
+const EXTENSION_TOKEN_METADATA: u16 = 19;
+
+fn rwa_authority_pda(mint: Address) -> Address {
+    Address::find_program_address(&[b"rwa-authority", mint.as_ref()], &PROGRAM_ID).0
+}
+
+fn hook_proposal_pda(mint: Address) -> Address {
+    Address::find_program_address(&[b"rwa-hook-proposal", mint.as_ref()], &PROGRAM_ID).0
+}
+
+fn borsh_string(data: &mut Vec<u8>, value: &str) {
+    data.extend_from_slice(&(value.len() as u32).to_le_bytes());
+    data.extend_from_slice(value.as_bytes());
+}
+
+fn create_rwa_mint_ix(
+    mint: Address,
+    authority: Address,
+    hook_program: Address,
+    delegate: Address,
+    fee_authority: Address,
+    name: &str,
+    symbol: &str,
+    uri: &str,
+) -> Instruction {
+    let mut data = IX_CREATE_RWA_MINT.to_vec();
+    data.push(6); // decimals
+    data.extend_from_slice(hook_program.as_ref());
+    data.extend_from_slice(delegate.as_ref());
+    data.extend_from_slice(fee_authority.as_ref());
+    borsh_string(&mut data, name);
+    borsh_string(&mut data, symbol);
+    borsh_string(&mut data, uri);
+
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new(mint, true),
+            AccountMeta::new(authority, true),
+            AccountMeta::new_readonly(rwa_authority_pda(mint), false),
+            AccountMeta::new_readonly(TOKEN_2022_ID, false),
+            AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+        ],
+        data,
+    }
+}
+
+fn extension_value_offset(data: &[u8], extension: u16) -> Option<usize> {
+    let mut at = TLV_OFFSET;
+    while at + 4 <= data.len() {
+        let kind = u16::from_le_bytes(data[at..at + 2].try_into().unwrap());
+        let len = u16::from_le_bytes(data[at + 2..at + 4].try_into().unwrap()) as usize;
+        let value = at + 4;
+        if value + len > data.len() || (kind == 0 && len == 0) {
+            return None;
+        }
+        if kind == extension {
+            return Some(value);
+        }
+        at = value + len;
+    }
+    None
+}
+
+fn pubkey_at(data: &[u8], offset: usize) -> Address {
+    Address::new_from_array(data[offset..offset + 32].try_into().unwrap())
+}
+
+/// The factory gives the hook, metadata pointer and metadata update authorities
+/// to the per-mint PDA, so the issuer key that paid for the mint cannot repoint
+/// the whitelist hook or rewrite the metadata by itself.
+#[test]
+fn create_rwa_mint_installs_program_controlled_authorities() {
+    let mut svm = LiteSVM::new();
+    load_program(&mut svm, PROGRAM_ID, "rwa_mint");
+    let authority = Keypair::new();
+    svm.airdrop(&authority.pubkey(), LAMPORTS).unwrap();
+
+    let mint = Keypair::new();
+    let hook_program = Address::new_unique();
+    let delegate = Keypair::new().pubkey();
+    let fee_authority = Keypair::new().pubkey();
+    let rwa_authority = rwa_authority_pda(mint.pubkey());
+
+    let create = create_rwa_mint_ix(
+        mint.pubkey(),
+        authority.pubkey(),
+        hook_program,
+        delegate,
+        fee_authority,
+        "RWA Note",
+        "RWAN",
+        "https://example.invalid/rwa.json",
+    );
+    send_with(&mut svm, &authority, &[&authority, &mint], &[create]);
+
+    let data = data_of(&svm, mint.pubkey());
+    let hook = extension_value_offset(&data, EXTENSION_TRANSFER_HOOK)
+        .expect("the factory installs TransferHook");
+    assert_eq!(pubkey_at(&data, hook), rwa_authority, "hook authority");
+    assert_eq!(pubkey_at(&data, hook + 32), hook_program, "hook program");
+
+    let pointer = extension_value_offset(&data, EXTENSION_METADATA_POINTER)
+        .expect("the factory installs MetadataPointer");
+    assert_eq!(
+        pubkey_at(&data, pointer),
+        rwa_authority,
+        "metadata pointer authority"
+    );
+
+    let metadata = extension_value_offset(&data, EXTENSION_TOKEN_METADATA)
+        .expect("the factory writes TokenMetadata");
+    assert_eq!(
+        pubkey_at(&data, metadata),
+        rwa_authority,
+        "metadata update authority"
+    );
+}
+
+/// A hook change is a timelocked, upgrade-authority action; the issuer cannot
+/// do it, and the new program only lands after the proposal's delay.
+#[test]
+fn transfer_hook_changes_are_timelocked_and_governed() {
+    let mut svm = LiteSVM::new();
+    load_program(&mut svm, PROGRAM_ID, "rwa_mint");
+    let authority = Keypair::new();
+    svm.airdrop(&authority.pubkey(), LAMPORTS).unwrap();
+    set_upgrade_authority(&mut svm, PROGRAM_ID, authority.pubkey());
+
+    let mint = Keypair::new();
+    let first_hook = Address::new_unique();
+    let create = create_rwa_mint_ix(
+        mint.pubkey(),
+        authority.pubkey(),
+        first_hook,
+        authority.pubkey(),
+        authority.pubkey(),
+        "RWA Note",
+        "RWAN",
+        "https://example.invalid/rwa.json",
+    );
+    send_with(&mut svm, &authority, &[&authority, &mint], &[create]);
+
+    let new_hook = Address::new_unique();
+    let mut propose_data = IX_PROPOSE_TRANSFER_HOOK.to_vec();
+    propose_data.extend_from_slice(new_hook.as_ref());
+    propose_data.extend_from_slice(&10u64.to_le_bytes());
+    let propose = Instruction {
+        program_id: PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new(mint.pubkey(), false),
+            AccountMeta::new(authority.pubkey(), true),
+            AccountMeta::new(hook_proposal_pda(mint.pubkey()), false),
+            AccountMeta::new_readonly(program_data_pda(PROGRAM_ID), false),
+            AccountMeta::new_readonly(TOKEN_2022_ID, false),
+            AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+        ],
+        data: propose_data,
+    };
+    send(&mut svm, &authority, &[propose]);
+
+    // The proposal is in its timelock.
+    let accept = Instruction {
+        program_id: PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new(mint.pubkey(), false),
+            AccountMeta::new(hook_proposal_pda(mint.pubkey()), false),
+            AccountMeta::new_readonly(rwa_authority_pda(mint.pubkey()), false),
+            AccountMeta::new(authority.pubkey(), true),
+            AccountMeta::new_readonly(program_data_pda(PROGRAM_ID), false),
+            AccountMeta::new_readonly(TOKEN_2022_ID, false),
+        ],
+        data: IX_ACCEPT_TRANSFER_HOOK.to_vec(),
+    };
+    assert_eq!(
+        send_error(&mut svm, &authority, &[accept.clone()]),
+        6012, // ProposalNotReady
+    );
+
+    let mut clock = svm.get_sysvar::<Clock>();
+    clock.slot += 10;
+    svm.set_sysvar(&clock);
+
+    // Rebuild the accept instruction (the failed send consumed the earlier
+    // one's blockhash, and `send` refreshes it anyway).
+    send(&mut svm, &authority, &[accept]);
+    let data = data_of(&svm, mint.pubkey());
+    let hook = extension_value_offset(&data, EXTENSION_TRANSFER_HOOK).unwrap();
+    assert_eq!(pubkey_at(&data, hook + 32), new_hook, "the hook changed");
+    assert_eq!(pubkey_at(&data, hook), rwa_authority_pda(mint.pubkey()));
+    assert!(
+        svm.get_account(&hook_proposal_pda(mint.pubkey())).is_none(),
+        "the proposal account is closed"
+    );
+}

@@ -155,7 +155,7 @@ Start at [`examples/README.md`](examples/README.md).
 - **DLMM** — create pools, initialize bin arrays, per-bin liquidity, swap across bin arrays, pause/rotate authority
 - **Maverick** — bin kinds (static/right/left/both), permissionless `move_bins` keeper, swap, remove along the move chain
 - **TWAMM** — LP shares, long-term orders (create / crank / cancel / withdraw), virtual-order execution
-- **Settlement** — clearinghouse config (authority rotation, expiry window, per-mint agent policy), global and per-mint transfer-agent keys, escrow initiate / settle (secp256k1) / cancel, batch cancel (up to 8), batch release (up to 8 per-vault signatures), residual close
+- **Settlement** — clearinghouse config (authority rotation, expiry window, per-mint agent policy, release-time KYC policy), global and per-mint transfer-agent keys, escrow initiate / settle (secp256k1, with the taker's attestation when KYC is on) / cancel, batch cancel (up to 8), batch release (up to 8 per-vault signatures), residual close
 - **KYC & Whitelist** — soulbound attestations (single or batch issue/revoke, up to 20; rotate), transfer-hook Merkle root governance, batch whitelist registration/delisting (up to 8), hook-authority funding
 - **RWA Assets** — create Token-2022 RWA mints (hook + metadata + transfer fee), mint, transfer with dual Merkle proofs, fee updates
 - **Portfolio** — every position you hold: CLMM / DLMM / Maverick liquidity, TWAMM LP shares and long-term orders, resting orders, T+N escrows

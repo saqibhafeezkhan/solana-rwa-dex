@@ -946,7 +946,10 @@ Initialisation order is not optional:
 
 Step 2 before step 3 is what makes the extension block coherent; reversing it
 leaves a mint the runtime will not honour. The **permanent delegate** is the
-regulatory seizure/recovery key — a power that must sit behind a multisig.
+regulatory seizure/recovery key — a power that must sit behind a multisig. The
+hook and metadata authorities are not issuer keys: they are the per-mint
+`[b"rwa-authority", mint]` PDA, and a hook change goes through a timelocked,
+upgrade-authority-gated proposal while metadata has no update instruction.
 
 ### Use cases
 
@@ -1057,6 +1060,10 @@ knowing before you rely on a feature:
 - The `[b"agent", mint]` override still **defaults to optional**; a deployment
   that needs it enforced turns on `set_agent_policy(true)`, and then mints with
   no override cannot settle.
+- Release-time KYC is **opt-in**: `set_kyc_policy(true)` makes `settle` and
+  `settle_batch` re-read the taker's canonical attestation and fail closed after
+  revocation. It is off by default for standalone deployments, so a production
+  RWA desk must enable it.
 - `order_book` cancellation is maker-only **while an order is live**;
   `close_expired_order` opens the same cleanup to anyone after expiry.
 - **No routing/matching engine**, no protocol fee, no public TWAMM `swap` — as

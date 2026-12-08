@@ -149,7 +149,8 @@ Traditional SPL Token mints have a static account size (82 bytes). However, Toke
    - Extension initializers invoked *before* the base mint: `TransferHook`, `MetadataPointer`, `PermanentDelegate`, `TransferFeeConfig`.
    - `initialize_mint2` invoked to establish decimals (typically 6) and mint/freeze authorities.
    - Embedded `TokenMetadata` written via the SPL metadata pointer interface (linking off-chain ISIN, CUSIP, and NAV documentation).
-3. **Permanent Delegate**: Configured as an administrative/regulatory multisig key, enabling asset recovery or court-ordered seizure as required under financial market regulations.
+3. **Program-controlled hook and metadata authorities**: `TransferHook.authority`, `MetadataPointer.authority` and the `TokenMetadata` update authority are the per-mint PDA `[b"rwa-authority", mint]`. The issuer cannot repoint the whitelist hook or rewrite the metadata; a hook change is a timelocked `propose_transfer_hook` → `accept_transfer_hook` action gated on the program upgrade authority, and no instruction signs a metadata update. The mint, freeze, permanent-delegate and fee authorities remain issuer-controlled keys (the residual trust model).
+4. **Permanent Delegate**: Configured as an administrative/regulatory multisig key, enabling asset recovery or court-ordered seizure as required under financial market regulations.
 
 ### 4.2. `transfer_hook` — RFC-6962 Dual-Proof Merkle Whitelist
 
@@ -168,6 +169,7 @@ Trading on the DEX requires verified institutional KYC. Rather than reading a mu
 - **One Token Per Institution**: `issue_kyc` mints exactly 1 unit to the institution's associated token account.
 - **Immediate Non-Consensual Revocation**: The mint's `PermanentDelegate` is the `KycConfig` PDA (`[b"kyc-config"]`). If an institution fails continuous AML monitoring, `revoke_kyc` burns the attestation directly, without requiring the holder's signature.
 - **Pre-Swap Verification**: AMM swap instructions CPI into `verify_kyc`, verifying that the transaction signer holds the active soulbound KYC token.
+- **Release-Time Re-Check**: A settlement desk can turn on `SettlementConfig.kyc_required`; `settle` / `settle_batch` then read the recorded taker's canonical attestation directly and fail with `KycRequired` once it has been burned. The check is opt-in because a deployment may use settlement without the gate.
 
 ### 4.4. `oracle` — Ring-Buffer TWAP & Circuit Breaker
 
@@ -542,6 +544,8 @@ These directories are **placeholders**: they contain READMEs describing the inte
 | **Transfer Agent** | `settlement` | Signing off-chain compliance clearances for trade releases. | secp256k1 private key held in an institutional HSM/KMS. Rotated by the config authority with `set_transfer_agent` (single step). |
 | **KYC Authority** | `kyc_gate` | Issuing and revoking soulbound institutional attestations. | Gated on `KycConfig.authority`. Two-step propose/accept/cancel rotation; `Pubkey::default()` is rejected. |
 | **Whitelist Authority** | `transfer_hook`| Updating the Merkle root of verified institution wallets. | Gated on `Config.authority`. Two-step rotation keyed per mint; `Pubkey::default()` is rejected. |
+| **RWA Hook Governance** | `rwa_mint` | Changing one mint's transfer-hook program. | Upgrade-authority gated, timelocked `propose_transfer_hook` → `accept_transfer_hook`, with a cancel path and typed events. The issuer has no hook or metadata authority. |
+| **Settlement KYC Policy** | `settlement` | Turning the release-time KYC check on or off. | Config-authority gated (`set_kyc_policy`); the check reads the canonical `[b"kyc-mint"]` attestation and fails closed when on. |
 | **Pool Authority** | AMM Engines | Pausing swaps/deposits, updating base fees, protocol fee switch and recipient. | Non-trapping pause. Two-step rotation keyed per pool. A wired pool's acceptance also CPIs `oracle::set_owner` atomically, so the unpause role cannot lag behind. |
 | **Book Authority** | `order_book` | Pausing a book, rotating the pause key. | Gated on `Book.authority`; pause never blocks cancellation. Two-step rotation keyed per book. |
 

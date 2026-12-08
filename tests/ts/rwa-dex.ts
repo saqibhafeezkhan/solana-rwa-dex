@@ -215,6 +215,13 @@ describe("RWA Institutional DEX - Full Lifecycle", () => {
     // to - left the whitelist untested: with no hook installed every transfer
     // succeeds and the enforcement assertion below could never fire.
     rwaMint = Keypair.generate();
+    // The mint's program-controlled authority (hook, metadata pointer and
+    // metadata update authority). It has no private key, so the mint factory
+    // derives it from the mint and never lets the issuer repoint the hook.
+    const rwaAuthority = PublicKey.findProgramAddressSync(
+      [Buffer.from("rwa-authority"), rwaMint.publicKey.toBuffer()],
+      rwaMintProgram.programId
+    )[0];
 
     await rwaMintProgram.methods
       .createRwaMint({
@@ -231,6 +238,7 @@ describe("RWA Institutional DEX - Full Lifecycle", () => {
       .accounts({
         mint: rwaMint.publicKey,
         authority: wallet.publicKey,
+        rwaAuthority,
         tokenProgram: TOKEN_2022_PROGRAM_ID,
         systemProgram: SystemProgram.programId,
       })
@@ -685,6 +693,8 @@ describe("RWA Institutional DEX - Full Lifecycle", () => {
           vaultTokenAccount: vaultTokenAccount,
           escrowAuthority,
           takerTokenAccount: destAta,
+          // KYC policy is off in this fixture; the program ID is the None sentinel.
+          takerKycAccount: settlementProgram.programId,
           tokenProgram: TOKEN_2022_PROGRAM_ID,
         })
         .rpc();
@@ -751,6 +761,7 @@ describe("RWA Institutional DEX - Full Lifecycle", () => {
         vaultTokenAccount: vaultTokenAccount,
         escrowAuthority,
         takerTokenAccount: destAta,
+        takerKycAccount: settlementProgram.programId,
         tokenProgram: TOKEN_2022_PROGRAM_ID,
       })
       .remainingAccounts(

@@ -82,6 +82,7 @@ describe('decodeEventFields', () => {
       data: payload((w) => {
         w.raw(key(1).toBytes()) // mint
         w.raw(key(2).toBytes()) // authority
+        w.raw(key(6).toBytes()) // rwa_authority
         w.u8(6) // decimals
         w.raw(key(3).toBytes()) // transfer_hook_program
         w.raw(key(4).toBytes()) // delegate

@@ -6,13 +6,13 @@ replaces another.
 
 | Layer | Location | Runtime | What it proves | Count |
 | :--- | :--- | :--- | :--- | :--- |
-| Rust e2e | `tests/e2e` | LiteSVM against the **built SBF images** | Instruction guards, PDA derivation, accounting and error paths of the programs | 85 tests, 11 files |
+| Rust e2e | `tests/e2e` | LiteSVM against the **built SBF images** | Instruction guards, PDA derivation, accounting and error paths of the programs | 113 tests, 11 files |
 | TypeScript integration | `tests/ts` | `mocha` against a **live validator** — `solana-test-validator` via `deploy-localnet.sh`, or the surfnet `anchor test` starts | The real client-side flow: Token-2022, the Merkle whitelist, secp256k1 Transfer Agent signatures, escrow release/refund | 11 lifecycle cases + 1 smoke |
-| Web unit tests | `app/web/tests` | `bun test` | Off-chain decoding, instruction encoding, RPC plumbing and math used by the UI | 33 tests across 6 files |
+| Web unit tests | `app/web/tests` | `bun test` | Off-chain decoding, instruction encoding, RPC plumbing, event-schema parity and math used by the UI | 80 tests across 11 files |
 
 The Rust programs also carry inline `#[cfg(test)]` modules for pure helpers
 (oracle TWAP math, `math_core`, and the order-book pricing helpers). Those run
-under `cargo test --workspace` (209 tests at the time of writing) and need no
+under `cargo test --workspace` (244 tests at the time of writing) and need no
 validator.
 
 ---
@@ -59,10 +59,10 @@ tests/e2e/
     ├── kyc_gate.rs             #  9 tests
     ├── maverick.rs             #  9 tests
     ├── dlmm.rs                 #  8 tests (incl. oracle-owner rotation)
-    ├── settlement.rs           #  7 tests (standalone flow, fee-bearing escrow, mint agents, authority rotation, expiry window, agent policy)
+    ├── settlement.rs           # 11 tests (standalone flow, fee-bearing escrow, mint agents, authority rotation, expiry window, agent policy, release-time KYC)
     ├── twamm.rs                #  4 tests (genesis LP, add/remove, order lifecycle, cancel)
     ├── transfer_hook.rs        #  1 test (config, root, entry, close)
-    ├── rwa_mint.rs             #  1 test (update_transfer_fee)
+    ├── rwa_mint.rs             #  4 tests (factory authorities, timelocked hook changes, fee update, mint batch)
     └── hooks.rs                #  4 tests (after_swap happy path + guards, fund_hook_authority)
 ```
 
@@ -114,7 +114,8 @@ Conventions every suite follows:
 | `dlmm.rs` | `dlmm` | Vault + bin-array init, bin deposit/withdraw at equal value, swap fills the active bin and crosses into the next funded one, an unfillable swap is refused rather than partially filled, authority-only pause that never traps liquidity, permissionless bin-array opening near the active bin, oracle-gated swaps, and authority rotation moving the oracle's unpause owner |
 | `twamm.rs` | `twamm` | Genesis vaults + LP position, add/remove liquidity, long-term order creation and escrow, expiry crank settling the order, proceeds withdrawal (and the close it performs), pre-expiry cancellation refunding the unsold input |
 | `transfer_hook.rs` | `transfer_hook` | Upgrade-authority init, root publication, whitelist entry registration, authority-only close and rent refund |
-| `rwa_mint.rs` | `rwa_mint` | `update_transfer_fee` rewrites the mint's `TransferFeeConfig` newer fee |
+| `rwa_mint.rs` | `rwa_mint` | `create_rwa_mint` installs the hook/metadata authorities on the per-mint PDA; a hook change is timelocked and upgrade-authority gated; `update_transfer_fee` rewrites the mint's `TransferFeeConfig` newer fee |
+| `settlement.rs` | `settlement` | Standalone initiate/settle/cancel, fee-bearing escrow and close, per-mint agent override and policy, authority rotation, expiry window, release batches, and release-time KYC (missing and revoked attestations refused, live one released, per-item in a batch) |
 | `hooks.rs` | `hooks` (+ `settlement`) | `after_swap` escrows the custody output and records the taker, slot and deadline in the settlement vault; it refuses a custody account that is not the hook authority's ATA, a non-canonical vault or escrow PDA, and an empty or oversized amount; `fund_hook_authority` moves lamports into the custody PDA |
 
 Every program now has a dedicated Rust suite. `hooks.rs` drives `after_swap`
