@@ -716,6 +716,8 @@ export interface SettlementConfigView {
   expiryWindowSlots: bigint
   /** When true, `settle` requires the mint's `[b"agent", mint]` override. */
   perMintAgentsRequired: boolean
+  /** When true, releases require the taker's unrevoked KYC attestation. */
+  kycRequired: boolean
 }
 
 export function decodeSettlementConfig(row: AccountRow): SettlementConfigView {
@@ -727,6 +729,7 @@ export function decodeSettlementConfig(row: AccountRow): SettlementConfigView {
   const hooksAuthority = r.pubkey()
   const expiryWindowSlots = r.u64()
   const perMintAgentsRequired = r.u8() !== 0
+  const kycRequired = r.u8() !== 0
   return {
     address: row.pubkey,
     authority,
@@ -735,6 +738,7 @@ export function decodeSettlementConfig(row: AccountRow): SettlementConfigView {
     hooksAuthority,
     expiryWindowSlots,
     perMintAgentsRequired,
+    kycRequired,
   }
 }
 

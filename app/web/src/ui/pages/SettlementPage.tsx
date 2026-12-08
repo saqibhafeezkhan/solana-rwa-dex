@@ -21,6 +21,7 @@ import {
   TOKEN_PROGRAM_ID,
   ata,
   hookAuthority,
+  kycMint,
   settlementConfig,
   settlementEscrowAuthority,
   programData,
@@ -51,6 +52,7 @@ import {
   settlementSetAgentPolicy,
   settlementSetExpiryWindow,
   settlementSetHooksAuthority,
+  settlementSetKycPolicy,
   settlementSetMintAgent,
   settlementSetTransferAgent,
   settlementSettle,
@@ -139,6 +141,7 @@ export function SettlementPage() {
   const [perMintEdit, setPerMintEdit] = useState<boolean | null>(null)
   const expiryWindow = expiryWindowEdit ?? config.state?.expiryWindowSlots.toString() ?? ''
   const perMintRequired = perMintEdit ?? config.state?.perMintAgentsRequired ?? false
+  const kycRequired = config.state?.kycRequired ?? false
 
   // Batch compliance exit: one mint, up to eight trade ids, one refund
   // destination per id. The program pins each destination to the vault's own
@@ -458,6 +461,10 @@ export function SettlementPage() {
                   'Per-mint agents',
                   config.state.perMintAgentsRequired ? 'required on every settle' : 'override optional',
                 ],
+                [
+                  'KYC at release',
+                  config.state.kycRequired ? 'attestation required on every settle' : 'not enforced',
+                ],
               ]}
             />
           ) : (
@@ -517,6 +524,26 @@ export function SettlementPage() {
                   ]).then(() => void config.refresh())
                 }
                 disabled={!canManageConfig || agentKeyHex.replace(/[^0-9a-fA-F]/g, '').length !== 128}
+              />
+            </FormRow>
+            <FormRow>
+              <Field
+                label="Release-time KYC"
+                hint="Reads the taker's canonical kyc_gate attestation when the escrow is released; a revoked taker fails closed."
+              >
+                <span className="mono">
+                  {kycRequired ? 'required on every settle' : 'not enforced'}
+                </span>
+              </Field>
+              <ActionButton
+                label={kycRequired ? 'Disable KYC at release' : 'Require KYC at release'}
+                variant="secondary"
+                onClick={() =>
+                  void send('Set release-time KYC policy', [
+                    settlementSetKycPolicy(publicKey!, !kycRequired),
+                  ]).then(() => void config.refresh())
+                }
+                disabled={!canManageConfig}
               />
             </FormRow>
             <FormRow>
@@ -953,6 +980,11 @@ export function SettlementPage() {
                     // The mint's override, when installed; null leaves the
                     // program checking the config's global key.
                     mintAgent.state ? mintAgentAddress : null,
+                    // A release-time KYC check reads the taker's canonical
+                    // attestation ATA. Null when the policy is off.
+                    kycRequired && takerKey
+                      ? ata(takerKey, kycMint(), TOKEN_2022_PROGRAM_ID)
+                      : null,
                   ),
                 ]).then(() => {
                   void vault.refresh()
@@ -964,6 +996,7 @@ export function SettlementPage() {
                 !mintKey ||
                 !takerToken ||
                 (tokenProgram === 't22' && !takerKey) ||
+                (kycRequired && !takerKey) ||
                 !vaultMatchesForm ||
                 !vaultPending ||
                 !vaultUnlocked ||
@@ -1209,6 +1242,7 @@ export function SettlementPage() {
                 signature: Uint8Array
                 recoveryId: number
                 mintAgent: PublicKey | null
+                takerKycAccount: PublicKey | null
                 hookAccounts: ReturnType<typeof hookTransferAccounts>
               }
               const groups = new Map<string, { programId: PublicKey; legs: BatchLeg[]; pre: Awaited<ReturnType<typeof ensureAtaInstruction>>[] }>()
@@ -1244,6 +1278,9 @@ export function SettlementPage() {
                   signature: draft.signature,
                   recoveryId: draft.recoveryId,
                   mintAgent,
+                  takerKycAccount: kycRequired
+                    ? ata(key.taker, kycMint(), TOKEN_2022_PROGRAM_ID)
+                    : null,
                   hookAccounts: programId.equals(TOKEN_2022_PROGRAM_ID)
                     ? hookTransferAccounts(key.tokenMint, settlementEscrowAuthority(), key.taker)
                     : [],

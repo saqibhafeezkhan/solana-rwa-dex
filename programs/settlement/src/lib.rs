@@ -119,6 +119,28 @@ pub const POOL_PROGRAMS: [Pubkey; 4] = [
 /// `require_refund_destination`.
 pub const HOOKS_PROGRAM_ID: Pubkey = pubkey!("B5thQMyLNmPsgWVnsscaP4BFUMVW7QFwnufiJKq6Y1DA");
 
+/// The KYC gate whose canonical attestation mint a release checks when the
+/// config turns KYC enforcement on.
+///
+/// Pinned by address rather than a crate dependency: settlement only needs the
+/// one deterministic mint address, and depending on `kyc_gate` would link a
+/// second program's entrypoint into this crate's build for a constant.
+pub const KYC_GATE_PROGRAM_ID: Pubkey = pubkey!("7Tqk6HWJcnEPAdNdRy4ZfqreaNuT9nqFSCLdnLCYnDK1");
+
+/// The KYC mint is the canonical `[b"kyc-mint"]` PDA of `kyc_gate`; storing an
+/// arbitrary mint in the config would let a misconfiguration point the check
+/// at a token the gate never issues.
+pub const KYC_MINT_SEED: &[u8] = b"kyc-mint";
+
+/// The attestation amount `kyc_gate` issues (a 0-decimal token). A revoked
+/// attestation is burned back to zero, so any positive balance is the check.
+pub const KYC_ATTESTATION_AMOUNT: u64 = 1;
+
+/// The one attestation mint every KYC-gated release checks against.
+pub fn canonical_kyc_mint() -> Pubkey {
+    Pubkey::find_program_address(&[KYC_MINT_SEED], &KYC_GATE_PROGRAM_ID).0
+}
+
 /// Slots after `settlement_slot` at which a still-`Pending` escrow opens the
 /// permissionless auto-refund path (`refund_expired`). The Transfer Agent can
 /// release only before this point; after it, anyone may send the escrow back to
@@ -154,7 +176,7 @@ pub struct SettleBatchItem {
     pub signature: [u8; 64],
     /// The recovery id (0 or 1 in practice).
     pub recovery_id: u8,
-    /// How many remaining accounts after the leg's five fixed accounts belong to
+    /// How many remaining accounts after the leg's six fixed accounts belong to
     /// this leg's transfer (the mint's whitelist entries, hook program, config).
     pub hook_account_count: u8,
 }
@@ -346,6 +368,46 @@ fn token_amount(account: &UncheckedAccount) -> Result<u64> {
     Ok(u64::from_le_bytes(bytes))
 }
 
+/// Enforces the config's KYC policy at release time without a signature from
+/// the taker.
+///
+/// `kyc_gate::verify_kyc` cannot be used here: it requires the institution to
+/// sign, and a settlement release is deliberately permissionless (the Transfer
+/// Agent's secp256k1 signature is the authorization). The on-chain fact is the
+/// same one that instruction checks - a Token-2022 account owned by the taker,
+/// of the canonical KYC mint, holding at least one attestation - so it is read
+/// directly. A revoked attestation has been burned to zero and fails closed.
+fn require_taker_kyc(
+    config: &SettlementConfig,
+    taker: &Pubkey,
+    kyc_account: &Option<UncheckedAccount>,
+) -> Result<()> {
+    if config.kyc_required == 0 {
+        return Ok(());
+    }
+
+    let account = kyc_account
+        .as_ref()
+        .ok_or_else(|| error!(ErrorCode::KycRequired))?;
+    require_keys_eq!(
+        *account.owner,
+        anchor_spl::token_2022::ID,
+        ErrorCode::InvalidKycAccount
+    );
+
+    let data = account.try_borrow_data()?;
+    require!(data.len() >= 72, ErrorCode::InvalidKycAccount);
+
+    let mint = Pubkey::new_from_array(data[0..32].try_into().unwrap());
+    let owner = Pubkey::new_from_array(data[32..64].try_into().unwrap());
+    let amount = u64::from_le_bytes(data[64..72].try_into().unwrap());
+
+    require_keys_eq!(mint, canonical_kyc_mint(), ErrorCode::InvalidKycAccount);
+    require_keys_eq!(owner, *taker, ErrorCode::InvalidKycAccount);
+    require!(amount >= KYC_ATTESTATION_AMOUNT, ErrorCode::KycRequired);
+    Ok(())
+}
+
 #[program]
 pub mod settlement {
     use super::*;
@@ -372,6 +434,7 @@ pub mod settlement {
         config.pools_require_gate = u8::from(pools_require_gate);
         config.expiry_window_slots = EXPIRY_WINDOW_SLOTS;
         config.per_mint_agents_required = 0; // Off until `set_agent_policy`
+        config.kyc_required = 0; // Off until `set_kyc_policy`
         config.bump = ctx.bumps.settlement_config;
 
         emit!(ConfigInitialized {
@@ -456,6 +519,25 @@ pub mod settlement {
         emit!(AgentPolicyUpdated { per_mint_required });
 
         msg!("Per-mint agent overrides required: {}", per_mint_required);
+        Ok(())
+    }
+
+    /// Turns the release-time KYC check on or off. Only the config authority
+    /// can call this.
+    ///
+    /// While on, `settle` and `settle_batch` require each vault's recorded
+    /// taker to still hold a `kyc_gate` attestation at release time, read from
+    /// the taker's Token-2022 account for the canonical `[b"kyc-mint"]` mint.
+    /// A taker revoked after initiation therefore cannot receive the escrow,
+    /// which is what closes the gap between "KYC-gated entry" and a T+N payout
+    /// that happens days later. Off by default so a standalone deployment that
+    /// does not run the gate is unaffected; a production RWA desk should turn
+    /// it on.
+    pub fn set_kyc_policy(ctx: Context<SetExpiryWindow>, kyc_required: bool) -> Result<()> {
+        ctx.accounts.settlement_config.kyc_required = u8::from(kyc_required);
+        emit!(KycPolicyUpdated { kyc_required });
+
+        msg!("KYC required at release: {}", kyc_required);
         Ok(())
     }
 
@@ -842,6 +924,16 @@ pub mod settlement {
             ErrorCode::UnauthorizedTransferAgent
         );
 
+        // 3b. When the deployment requires KYC, the recorded taker must still
+        //     hold an unrevoked attestation. This is checked after the agent
+        //     signature so a release can never bypass the policy by choosing a
+        //     different signature path, and before any tokens move.
+        require_taker_kyc(
+            &ctx.accounts.settlement_config,
+            &ctx.accounts.settlement_vault.taker,
+            &ctx.accounts.taker_kyc_account,
+        )?;
+
         // 4. Release funds. The escrow token account is owned by the escrow
         //    authority PDA, so the transfer CPI has to be signed with that
         //    PDA's seeds - the vault PDA no longer signs here, and without the
@@ -881,12 +973,13 @@ pub mod settlement {
     /// vault's `keccak256(trade_id || taker || mint || amount)` preimage, so the
     /// batch is handed a signature and recovery id per vault in `items`.
     ///
-    /// `remaining_accounts` is laid out as **five fixed accounts per item** —
-    /// vault, escrow token account, mint, taker token account, and the optional
-    /// `[b"agent", mint]` override (the settlement program ID is the `None`
-    /// sentinel) — followed by that item's `hook_account_count` transfer-hook
-    /// accounts. The shared config, escrow authority and token program are the
-    /// instruction's own accounts.
+    /// `remaining_accounts` is laid out as **six fixed accounts per item** —
+    /// vault, escrow token account, mint, taker token account, the optional
+    /// `[b"agent", mint]` override, and the optional taker KYC attestation
+    /// (the settlement program ID is the `None` sentinel for either option) —
+    /// followed by that item's `hook_account_count` transfer-hook accounts. The
+    /// shared config, escrow authority and token program are the instruction's
+    /// own accounts.
     ///
     /// Non-`Pending` vaults are skipped, so a keeper list can be retried. A batch
     /// that skips **every** item fails with `NothingToSettle`: a release the agent
@@ -914,7 +1007,7 @@ pub mod settlement {
 
         for (index, item) in items.iter().enumerate() {
             let fixed_end = cursor
-                .checked_add(5)
+                .checked_add(6)
                 .ok_or_else(|| error!(ErrorCode::BatchAccountsMismatch))?;
             require!(
                 ctx.remaining_accounts.len() >= fixed_end,
@@ -926,6 +1019,7 @@ pub mod settlement {
             let token_mint_info = &ctx.remaining_accounts[cursor + 2];
             let taker_token_info = &ctx.remaining_accounts[cursor + 3];
             let mint_agent_info = &ctx.remaining_accounts[cursor + 4];
+            let taker_kyc_info = &ctx.remaining_accounts[cursor + 5];
 
             let hooks_end = fixed_end
                 .checked_add(usize::from(item.hook_account_count))
@@ -1033,6 +1127,14 @@ pub mod settlement {
                 config.per_mint_agents_required == 0 || mint_agent.is_some(),
                 ErrorCode::MintAgentRequired
             );
+
+            let taker_kyc = if taker_kyc_info.key() == crate::ID {
+                None
+            } else {
+                Some(UncheckedAccount::try_from(taker_kyc_info))
+            };
+            require_taker_kyc(config, &vault.taker, &taker_kyc)?;
+
             let expected_agent_key = match &mint_agent {
                 Some(agent) => {
                     let (canonical, _) = Pubkey::find_program_address(
@@ -1606,11 +1708,16 @@ pub struct SettlementConfig {
     /// own Transfer Agent" a guarantee. Mints with no override cannot settle
     /// while it is on, so it is opt-in per deployment.
     pub per_mint_agents_required: u8,
+    /// `1` when `settle` / `settle_batch` must verify that the recorded taker
+    /// still holds a `kyc_gate` attestation at release time. Off by default;
+    /// `set_kyc_policy` toggles it. The check reads the canonical KYC mint, so
+    /// there is no mint address here to misconfigure.
+    pub kyc_required: u8,
     pub bump: u8,
 }
 
 impl SettlementConfig {
-    pub const LEN: usize = 8 + 32 + 64 + 1 + 32 + 8 + 1 + 1;
+    pub const LEN: usize = 8 + 32 + 64 + 1 + 32 + 8 + 1 + 1 + 1;
 }
 
 /// The one in-flight authority rotation, at `[b"pending-authority"]`.
@@ -1730,6 +1837,13 @@ pub struct ExpiryWindowUpdated {
 #[event]
 pub struct AgentPolicyUpdated {
     pub per_mint_required: bool,
+}
+
+/// Whether releases must verify the taker's KYC attestation was turned on or
+/// off.
+#[event]
+pub struct KycPolicyUpdated {
+    pub kyc_required: bool,
 }
 
 /// The config authority rotated. Both keys are emitted so an indexer can follow
@@ -2080,6 +2194,15 @@ pub struct Settle<'info> {
             @ ErrorCode::InvalidTakerTokenAccount
     )]
     pub taker_token_account: InterfaceAccount<'info, TokenAccount>,
+
+    /// The recorded taker's KYC attestation account, required when the config
+    /// sets `kyc_required`. Callers pass the settlement program ID (the Option
+    /// None sentinel) when the policy is off. The handler pins the account to
+    /// the canonical KYC mint, the vault's recorded taker and a positive
+    /// balance; the address is not pinned because `kyc_gate` does not require
+    /// attestations to live at an ATA.
+    /// CHECK: owner, mint and amount are checked in `require_taker_kyc`.
+    pub taker_kyc_account: Option<UncheckedAccount<'info>>,
 
     pub token_program: Interface<'info, TokenInterface>,
 }
@@ -2443,7 +2566,7 @@ pub enum ErrorCode {
     DuplicateInBatch,
     #[msg("A batch account is not the canonical PDA for its trade id")]
     InvalidBatchAccount,
-    #[msg("A settlement batch needs three remaining accounts per trade, then its hook accounts")]
+    #[msg("A settlement batch is missing its per-trade accounts or hook accounts")]
     BatchAccountsMismatch,
     #[msg("A batch account must be writable")]
     BatchAccountNotWritable,
@@ -2455,6 +2578,10 @@ pub enum ErrorCode {
     ProposalNotReady,
     #[msg("The trade's escrow token account could not be created at its address")]
     EscrowNotCreatable,
+    #[msg("This settlement requires the taker to hold a valid KYC attestation")]
+    KycRequired,
+    #[msg("The taker's KYC attestation account is not valid")]
+    InvalidKycAccount,
 }
 
 #[cfg(test)]
@@ -2626,7 +2753,7 @@ mod tests {
         // 32 refund_source + 1 bump.
         assert_eq!(SettlementVault::LEN, 170);
         assert_eq!(MintAgentKey::LEN, 73);
-        assert_eq!(SettlementConfig::LEN, 138 + 8 + 1);
+        assert_eq!(SettlementConfig::LEN, 138 + 8 + 1 + 1);
     }
 
     #[test]

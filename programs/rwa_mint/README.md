@@ -28,6 +28,9 @@ This program orchestrates the creation of complex RWA token mints with multiple 
     - [3. `mint_to_batch`](#3-mint_to_batch)
     - [4. `transfer`](#4-transfer)
     - [5. `update_transfer_fee`](#5-update_transfer_fee)
+    - [6. `propose_transfer_hook`](#6-propose_transfer_hook)
+    - [7. `accept_transfer_hook`](#7-accept_transfer_hook)
+    - [8. `cancel_transfer_hook`](#8-cancel_transfer_hook)
   - [Account Contexts](#account-contexts)
     - [1. `CreateRwaMint`](#1-createrwamint)
     - [2. `MintTo`](#2-mintto)
@@ -65,7 +68,7 @@ Standard Anchor account initialization (`#[account(init)]`) relies on static spa
 
 | Extension | Purpose in RWA Context |
 |-----------|------------------------|
-| **TransferHook** | Links the token mint to the whitelist enforcement program (enforces Merkle-tree verified institutional transfer restrictions). |
+| **TransferHook** | Links the token mint to the whitelist enforcement program (enforces Merkle-tree verified institutional transfer restrictions). The authority is the per-mint `[b"rwa-authority", mint]` PDA, so the issuer cannot repoint it; a change is timelocked and upgrade-authority gated. |
 | **MetadataPointer** | Points the SPL Metadata Interface directly to the mint account itself. |
 | **TokenMetadata** | Embeds token name, symbol, and off-chain URI (pointing to ISIN, CUSIP, and Net Asset Value / NAV documentation) directly inside the mint. |
 | **PermanentDelegate** | Assigns a designated regulatory/admin authority capable of seizing or transferring tokens under legal court order or compliance requirements. |
@@ -282,6 +285,8 @@ pub fn create_rwa_mint(
 **Parameters:**
 - `params`: `RwaMintParams` – Mint configuration object.
 
+**Accounts:** `mint` (signer, mut), `authority` (signer, mut), `rwa_authority` (read-only PDA; may not exist yet), `token_program`, `system_program`. The handler derives and verifies the PDA from `[b"rwa-authority", mint]`.
+
 ---
 
 ### 2. `mint_to`
@@ -360,6 +365,51 @@ pub fn update_transfer_fee(
 
 ---
 
+### 6. `propose_transfer_hook`
+
+Proposes a new hook program for one mint. Only the program's **upgrade
+authority** may call it; the change is stored at
+`[b"rwa-hook-proposal", mint]` and is not applied until `accept_transfer_hook`
+runs at or after `effective_slot`.
+
+```rust
+pub fn propose_transfer_hook(
+    ctx: Context<ProposeTransferHook>,
+    new_program: Pubkey,
+    delay_slots: u64,
+) -> Result<()>
+```
+
+- `delay_slots` must be at least 1 slot and is bounded by
+  `program_governance::MAX_DELAY_SLOTS` (~10 days); a zero-delay proposal is
+  refused (`DelayTooShort`), so every hook change has a real public window.
+- The default pubkey and the token program are refused.
+- Accounts: `mint` (mut), `authority` (signer, mut, pays rent), `proposal` (mut),
+  `program_data`, `token_program`, `system_program`.
+
+### 7. `accept_transfer_hook`
+
+Applies a pending proposal after its delay. The handler signs the Token-2022
+`UpdateTransferHook` CPI with the per-mint `rwa_authority` PDA and closes the
+proposal, returning its rent to the upgrade authority.
+
+```rust
+pub fn accept_transfer_hook(ctx: Context<AcceptTransferHook>) -> Result<()>
+```
+
+Accounts: `mint` (mut), `proposal` (mut, closed), `rwa_authority`,
+`authority` (signer, mut), `program_data`, `token_program`.
+
+### 8. `cancel_transfer_hook`
+
+Clears a pending proposal and returns its rent. Upgrade authority only.
+
+```rust
+pub fn cancel_transfer_hook(ctx: Context<CancelTransferHook>) -> Result<()>
+```
+
+---
+
 ## 🔔 Events
 
 Every state change emits a typed Anchor event via `emit!` — a Borsh payload in
@@ -369,10 +419,13 @@ the `Program data` log, with an 8-byte discriminator of
 
 | Event | Emitted by | Carries |
 | :--- | :--- | :--- |
-| `MintCreated` | `create_rwa_mint` | `mint`, `authority`, `decimals`, `transfer_hook_program`, `delegate`, `fee_authority`, `name`, `symbol` |
+| `MintCreated` | `create_rwa_mint` | `mint`, `authority`, `rwa_authority`, `decimals`, `transfer_hook_program`, `delegate`, `fee_authority`, `name`, `symbol` |
 | `TokensMinted` | `mint_to`, `mint_to_batch` | `mint`, `authority`, `recipient`, `amount` |
 | `TokensTransferred` | `transfer` | `mint`, `source`, `destination`, `authority`, `amount` |
 | `TransferFeeUpdated` | `update_transfer_fee` | `mint`, `fee_basis_points`, `maximum_fee` |
+| `TransferHookProposed` | `propose_transfer_hook` | `mint`, `new_program`, `effective_slot` |
+| `TransferHookUpdated` | `accept_transfer_hook` | `mint`, `new_program` |
+| `TransferHookProposalCancelled` | `cancel_transfer_hook` | `mint` |
 
 ## Account Contexts
 
@@ -382,6 +435,7 @@ the `Program data` log, with an 8-byte discriminator of
 pub struct CreateRwaMint<'info> {
     pub mint: Signer<'info>,
     pub authority: Signer<'info>,
+    pub rwa_authority: UncheckedAccount<'info>,
     pub token_program: Program<'info, Token2022>,
     pub system_program: Program<'info, System>,
 }
@@ -390,7 +444,8 @@ pub struct CreateRwaMint<'info> {
 | Account | Type | Description |
 |---------|------|-------------|
 | `mint` | `Signer<'info>` (mut) | Keypair of the new mint account. Must sign for system account creation. |
-| `authority` | `Signer<'info>` (mut) | Payer, mint authority, and metadata update authority. |
+| `authority` | `Signer<'info>` (mut) | Payer, mint authority and freeze authority. |
+| `rwa_authority` | `UncheckedAccount<'info>` | The per-mint `[b"rwa-authority", mint]` PDA. Installed as the hook, metadata-pointer and metadata update authority; it need not exist as an account. |
 | `token_program` | `Program<'info, Token2022>` | SPL Token-2022 Program (`TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`). |
 | `system_program` | `Program<'info, System>` | Solana System Program. |
 
@@ -476,6 +531,35 @@ pub struct UpdateTransferFee<'info> {
 
 ---
 
+### 6. `ProposeTransferHook` / `AcceptTransferHook` / `CancelTransferHook`
+
+```rust
+pub struct ProposeTransferHook<'info> {
+    pub mint: InterfaceAccount<'info, Mint>,
+    pub authority: Signer<'info>,
+    pub proposal: Account<'info, TransferHookProposal>,
+    pub program_data: UncheckedAccount<'info>,
+    pub token_program: Program<'info, Token2022>,
+    pub system_program: Program<'info, System>,
+}
+
+pub struct AcceptTransferHook<'info> {
+    pub mint: InterfaceAccount<'info, Mint>,
+    pub proposal: Account<'info, TransferHookProposal>,
+    pub rwa_authority: UncheckedAccount<'info>,
+    pub authority: Signer<'info>,
+    pub program_data: UncheckedAccount<'info>,
+    pub token_program: Program<'info, Token2022>,
+}
+```
+
+`TransferHookProposal::LEN` is 81 bytes
+(`mint · new_program · effective_slot · bump` plus the 8-byte discriminator),
+and the proposal PDA is `[b"rwa-hook-proposal", mint]`. `program_data` is this
+program's loader account; the handler checks its recorded upgrade authority.
+
+---
+
 ## 🔑 Authority Roles
 
 `create_rwa_mint` writes a remarkable number of authorities onto one mint. Keeping them straight matters: several default to the same key in the examples, but they can be split across a multisig, a compliance service and a fee treasury.
@@ -484,15 +568,24 @@ pub struct UpdateTransferFee<'info> {
 | :--- | :--- | :--- | :--- |
 | Mint authority | `authority` | `initialize_mint2` | `mint_to` / `mint_to_batch`, and it must sign the metadata `initialize` |
 | Freeze authority | `authority` | `initialize_mint2` | Freeze / thaw any token account of this mint |
-| Metadata update authority | `authority` | metadata `initialize` | Update name, symbol, URI and custom fields |
-| Metadata pointer authority | `authority` | metadata pointer `initialize` | Re-point where the mint's metadata lives |
+| Metadata update authority | `[b"rwa-authority", mint]` PDA | metadata `initialize` | Update name, symbol, URI and custom fields. No `rwa_mint` instruction signs it, so the metadata is immutable after creation. |
+| Metadata pointer authority | `[b"rwa-authority", mint]` PDA | metadata pointer `initialize` | Re-point where the mint's metadata lives. No update path is exposed. |
 | Permanent delegate | `params.delegate` | permanent delegate `initialize` | Unconditionally transfer or burn from **any** account of this mint |
 | Transfer fee config authority | `params.fee_authority` | transfer fee `initialize` | Set / update the fee rate and cap |
 | Withdraw withheld authority | `params.fee_authority` | transfer fee `initialize` | Sweep withheld fees out of token accounts |
-| Transfer hook authority | `authority` | transfer hook `initialize` | Change which program runs on every transfer |
+| Transfer hook authority | `[b"rwa-authority", mint]` PDA | transfer hook `initialize` | Change which program runs on every transfer, only through the timelocked `propose` → `accept` path gated on the program upgrade authority |
 | Hook program | `params.transfer_hook_program` | transfer hook `initialize` | Runs the compliance check on every transfer |
 
 The permanent delegate is the sharpest of these - it bypasses the owner's signature - so in a real deployment it should be a Squads-style multisig or a program-controlled PDA, and the `delegate` passed here is the only place it is set.
+
+**Residual trust model.** The mint, freeze, permanent-delegate, fee-config and
+withdraw-withheld authorities stay with the issuer-controlled keys passed at
+creation. `rwa_mint` deliberately does not strip an issuer of the ability to
+mint, freeze or seize its own asset. What it *does* remove is the ability to
+silently repoint the whitelist hook or rewrite the metadata: those three slots
+belong to the PDA, and the only hook change is a public, timelocked governance
+action. Consumers that need more should check the live mint/freeze/fee/delegate
+authorities before treating a mint as low-trust.
 
 ---
 
@@ -542,11 +635,20 @@ async function createRwaMint() {
     },
   };
 
+  // The per-mint PDA that will own the hook, metadata-pointer and metadata
+  // update authorities. It need not exist as an account; the program checks the
+  // derivation.
+  const [rwaAuthority] = PublicKey.findProgramAddressSync(
+    [Buffer.from("rwa-authority"), mintKeypair.publicKey.toBuffer()],
+    program.programId
+  );
+
   const tx = await program.methods
     .createRwaMint(mintParams)
     .accounts({
       mint: mintKeypair.publicKey,
       authority: provider.wallet.publicKey,
+      rwaAuthority,
       tokenProgram: TOKEN_2022_PROGRAM_ID,
       systemProgram: SystemProgram.programId,
     })

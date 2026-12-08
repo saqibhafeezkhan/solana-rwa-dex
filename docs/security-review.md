@@ -1946,3 +1946,437 @@ is static plus the executed unit/e2e cases above; the pending-proposal lifecycle
 is small enough that those cases cover every branch (propose, early accept,
 accept, cancel, default key, missing oracle accounts), but that is not a
 substitute for an external review of a production multisig setup.
+
+---
+
+# Round 7 — enterprise compliance and architecture
+
+Scope: the compliance surfaces (`rwa_mint`, `transfer_hook`, `kyc_gate`,
+`settlement`, `hooks`, `order_book`) and the repository-level controls around
+them (`app/web` Enterprise, `services/`, `.github/workflows`). The four AMM
+fill/curve internals were not re-derived; rounds 1–6 already cover them.
+
+Method: a read of every compliance handler and its `#[derive(Accounts)]`
+context, followed by tracing each of the token authorities `rwa_mint` installs
+on a mint into the Token-2022 instructions that can exercise it; a sweep of
+every `kyc_gate::verify_kyc` call site and every place a KYC check is absent;
+a review of what the settlement release preimage binds; and a read of the
+Enterprise/RBAC and CI code paths. **No code changed in this round** — the
+findings below are either design/policy gaps or documentation that overstates
+what the code enforces. Nothing here is a path to stealing a live escrow.
+
+**Overall:** no new critical code vulnerability. The programs' own guards are
+sound (see [Verified sound](#verified-sound-this-round)). What this round found
+is a gap between the **compliance model the documentation describes** and the
+**authority model the code actually enforces**: the issuer keeps some keys that
+can affect its own asset, KYC revocation did not reach pending settlement
+releases or the separate whitelist, and the "Enterprise" controls are
+UI/local-state rather than on-chain policy. A-1 and A-2 have since been fixed
+on this branch; the remaining findings are unchanged.
+
+## Summary of findings
+
+| ID | Severity | Area | Finding | Status |
+| --- | --- | --- | --- | --- |
+| A-1 | Medium | `rwa_mint` | The issuer keeps the hook, metadata, mint, freeze, fee and delegate keys, and no program instruction wraps the Token-2022 calls that exercise them. The whitelist hook and the event trail can be changed/disabled silently. | **Fixed (hook + metadata)** — both are now per-mint PDAs with a timelocked, upgrade-authority hook update; issuer mint/freeze/fee/delegate powers remain and are documented as residual trust |
+| A-2 | Medium | `settlement` | `settle` / `settle_batch` never check KYC, so a taker revoked after initiation still receives the escrow if the Transfer Agent signs. Revocation only blocks future swaps/fills. | **Fixed** — `SettlementConfig.kyc_required` plus a release-time attestation check in both paths; the policy is opt-in and must be enabled on a production desk |
+| A-3 | Low | `kyc_gate`, `transfer_hook` | KYC and the whitelist are independent registries with no cross-check: `revoke_kyc` does not remove the wallet from the whitelist, and a whitelist entry does not require an attestation. | **Open — documented** |
+| A-4 | Low | `kyc_gate` | An attestation is binary and never expires; it records no tier, jurisdiction or review date, and revocation carries no reason code. The annual review is entirely off-chain. | **Open — documented** |
+| A-5 | Low | `settlement` | The Transfer Agent preimage binds only `(trade_id, taker, mint, amount)` — no domain tag, cluster, config or expiry — so it can be replayed across clusters, or against a re-created vault after `close_settlement`. | **Open — documented** |
+| A-6 | Info | `app/web`, `services/` | The Enterprise role gate and multisig queue are browser-local; sanctions screening and audit exports are README-only, while `risk.md` presents them as operating controls. | **Open — documented** |
+| A-7 | Info | CI | No dependency-audit, SAST or CI secret scan; third-party actions are tag-pinned; the only secret scan is a bypassable local hook. | **Open — documented** |
+
+---
+
+## A-1 — the issuer kept the keys that disable token-level compliance
+
+*Finding as recorded in Round 7; see “Resolved in this branch” below.*
+
+`programs/rwa_mint/src/lib.rs:92` (hook authority), `:101` (metadata pointer
+authority), `:110-114` (permanent delegate), `:124-125` (fee config and
+withdraw-withheld authority), `:137-143` (mint and freeze authority).
+
+`create_rwa_mint` installs seven security-relevant authorities on the mint, and
+every one is the **mint creator's own key** or a key the creator chose:
+
+| Authority | Installed value | What it can do outside `rwa_mint` |
+| --- | --- | --- |
+| `TransferHook.authority` | creator (`:92`) | `UpdateTransferHook` — point the mint at another (or a permissive) hook program, or disable the whitelist entirely |
+| `TokenMetadata.update_authority` | creator (`:101`, `:150-160`) | `UpdateField` — rewrite name, symbol or URI (the ISIN/CUSIP/NAV pointer) |
+| Mint authority | creator (`:137-143`) | `MintTo` — issue supply directly |
+| Freeze authority | creator (`:137-143`) | `FreezeAccount` — freeze any holder's account |
+| Permanent delegate | `params.delegate` (`:110-114`) | `Transfer` / `Burn` from **any** account of the mint |
+| Fee config + withdraw authority | `params.fee_authority` (`:124-125`) | `SetTransferFee` (up to 10 000 bps) and withdraw all withheld fees |
+| Metadata pointer authority | creator (`:101`) | re-point the metadata account |
+
+The only post-creation paths that go through this program are `mint_to`,
+`mint_to_batch`, `transfer` and `update_transfer_fee`, and only those emit the
+typed events in `docs/features.md` §5.5. The same keys can call the SPL Token-2022 and
+Token-Metadata programs **directly**, so a hook change, a metadata rewrite, a
+fee increase or a direct `MintTo` is invisible to the event stream the audit
+section relies on.
+
+The consequence is a trust-model mismatch, not a theft:
+
+* `docs/risk.md:123` said, before this round's correction, that the permanent
+  delegate "is assigned to a regulated institutional multisig or compliance
+  authority". The program accepts whatever
+  key the issuer passes — including the issuer's own wallet — and never checks
+  that it is a multisig, a PDA, or a separate compliance role.
+* `docs/risk.md:129` called the metadata "immutable on-chain metadata" (also
+  corrected in this round). The mint's metadata update authority is the issuer,
+  so the NAV/ISIN/prospectus
+  URI is **mutable** until that authority is renounced, and `rwa_mint` has no
+  instruction that renounces it.
+* `docs/features.md:171` says the `TransferHook` extension "binds the mint to the
+  whitelist hook program". It binds it *until the issuer changes the hook*, and
+  Token-2022 permits that at any time. The genuine `transfer_hook` config is
+  controlled by the protocol's `initialize` authority, but that does not stop
+  the issuer from bypassing it at the mint.
+
+For a venue that treats the hook as the compliance boundary, this means a mint's
+"whitelisted" status is only as durable as the issuer's key management. The DEX
+still gates pool swaps through its own KYC CPI (when the pool has that rail),
+but direct wallet-to-wallet transfers and any ungated venue are governed only by
+the mint's **live** hook and fee configuration.
+
+**Resolved in this branch.** `create_rwa_mint` now installs three of those
+authorities on the per-mint PDA `[b"rwa-authority", mint]`:
+
+* `TransferHook.authority` — a hook change is only reachable through
+  `propose_transfer_hook` → `accept_transfer_hook`, both gated on the program's
+  **upgrade authority** and separated by a timelock (at least one slot, bounded
+  by `program_governance::MAX_DELAY_SLOTS`). The proposal is event-emitting and
+  cancellable (`TransferHookProposed`, `TransferHookUpdated`,
+  `TransferHookProposalCancelled`).
+* `MetadataPointer.authority` and `TokenMetadata.update_authority` — both are
+  the same PDA. `rwa_mint` has no instruction that signs `UpdateField`,
+  `UpdateAuthority` or the pointer update, and no key can sign for the PDA, so
+  the name/symbol/URI are immutable after creation (until a program upgrade).
+
+The mint, freeze, permanent-delegate, fee-config and withdraw-withheld
+authorities remain the issuer-controlled keys passed at creation. That is a
+deliberate residual trust model, now stated in `docs/risk.md`,
+`docs/features.md` and `programs/rwa_mint/README.md`: the venue does not take
+away an issuer's ability to mint, freeze or seize its own asset, and consumers
+must still read those live authorities before treating a mint as low-trust.
+Direct `MintTo`, `FreezeAccount`, `SetTransferFee` or delegate burns remain
+outside the typed-event catalog; the hook and metadata paths no longer are.
+
+**Verification.** `tests/e2e/tests/rwa_mint.rs` creates a mint through the
+factory and asserts the three extension authorities are the derived PDA, then
+proposes a hook change, observes `ProposalNotReady` before the delay, advances
+the clock, accepts it and asserts the extension's program id changed and the
+proposal was closed. Unit tests pin the delay bound and the 81-byte proposal
+layout.
+
+---
+
+## A-2 — a KYC revocation did not stop a pending T+N release
+
+*Finding as recorded in Round 7; see “Resolved in this branch” below.*
+
+`programs/settlement/src/lib.rs:764-880` (`settle`), `:895-1085`
+(`settle_batch`), `:2019-2085` (`Settle` context), `:2088-2102`
+(`SettleBatch` context); `programs/kyc_gate/src/lib.rs:270-318` (`revoke_kyc`).
+
+`settle` checks the vault status, the release window, the low-s form, the
+Transfer Agent signature and the token accounts. It never checks KYC: the
+`Settle` and `SettleBatch` contexts carry no `kyc_config`, no attestation
+account and no `kyc_gate` program, and the handler makes no CPI. The same is
+true of `settle_batch`. The KYC gate is only consulted by the four AMMs (when
+`pool.kyc_config` is set) and by `order_book` (when `book.kyc_config` is set) —
+see `clmm:934`, `dlmm:626`, `maverick:832`, `twamm:1570`, and
+`order_book:194,338`.
+
+A taker who was approved when the trade was initiated, then revoked before the
+T+N release, therefore still receives the escrow as long as a Transfer Agent
+signature exists for that vault. The transfer hook does not close the gap: it
+checks whitelist membership, not KYC, so a wallet that is whitelisted but
+KYC-revoked passes both the hook and `settle`. The only on-chain response is
+for the config authority to call `cancel_settlement` before the signature is
+presented; after expiry the permissionless `refund_expired` returns the funds
+to the recorded destination, which on a routed trade is the taker.
+
+This is a genuine sanctions/offboarding window, and it contradicts the previous
+`docs/risk.md:160` claim of "locking the user out of trading within the same
+transaction" (corrected in this round). The Transfer Agent is an off-chain control and may refuse to
+sign, but the program does not make that mandatory.
+
+**Resolved in this branch.** `SettlementConfig` gained a one-byte
+`kyc_required` flag (layout now 148 B) written by the authority-only
+`set_kyc_policy` and emitted as `KycPolicyUpdated`. When it is on:
+
+* `settle` and `settle_batch` read the recorded taker's attestation account
+  directly and fail with `KycRequired` unless it is a Token-2022 account owned
+  by the taker, of the canonical `kyc_gate` mint `[b"kyc-mint"]`, holding at
+  least one attestation. A revoked attestation is burned to zero and therefore
+  fails closed. The account is optional, with the settlement program ID as the
+  `None` sentinel, so the feature costs existing clients one account slot.
+* The read is direct rather than a CPI to `kyc_gate::verify_kyc` because that
+  instruction requires the institution's signature and a release is
+  permissionless; the on-chain fact checked is the same.
+* `settle_batch` carries a sixth fixed account per leg for the attestation.
+
+The policy is **off by default** so a standalone deployment that does not run
+the KYC gate keeps working; a production RWA desk must call
+`set_kyc_policy(true)`. When it is off, the original gap remains by explicit
+configuration, and `docs/risk.md` says so.
+
+**Verification.** `tests/e2e/tests/settlement.rs` turns the policy on, shows a
+missing attestation and a zero-balance (revoked) attestation both fail with
+`KycRequired`, then releases against a live attestation; it repeats the check
+for a two-item `settle_batch`.
+
+---
+
+## A-3 — KYC and the whitelist are independent registries
+
+`programs/kyc_gate/src/lib.rs:226` (`issue_kyc`), `:270` (`revoke_kyc`),
+`:430` (`verify_kyc`); `programs/transfer_hook/src/lib.rs:398`
+(`set_whitelist_entry`), `:647` (`execute`), `:1036` (`Config`).
+
+`kyc_gate` and `transfer_hook` answer different questions and never consult each
+other:
+
+* `set_whitelist_entry` requires an authority signature and a Merkle proof that
+  folds to the live root. It does **not** read the owner's KYC attestation, so a
+  wallet can be whitelisted without ever being KYC-approved.
+* `issue_kyc` mints the soulbound attestation without consulting the whitelist,
+  so a wallet can be KYC-approved and still be unable to receive the token.
+* `revoke_kyc` burns the attestation only. The whitelist entry, its proof and the
+  mint's Merkle root are untouched unless the separate whitelist authority
+  publishes a new root and closes/refreshes the entry.
+* The whitelist is **per mint** (`[b"config", mint]`), while KYC is a single
+  global gate (`[b"kyc-config"]`). There is no per-asset or per-jurisdiction KYC
+  tier to match the per-mint whitelist.
+
+Offboarding an institution therefore needs at least two authorities and two
+transactions (KYC revoke and root rotation), plus a whitelist-entry close or
+refresh. A missed step leaves the wallet able to transfer the token (the hook
+passes), and in a pool/book whose KYC rail is off, able to trade. This is
+consistent with the documented "rails are opt-in" design, but it is not
+consistent with `risk.md:160`'s "same transaction" claim; that line is corrected
+in this round.
+
+**Recommendation:** document the two-registry requirement as a deployment and
+incident-response checklist, and consider a real linkage: either have
+`set_whitelist_entry` take the owner's attestation account (with an explicit
+sentinel for vault PDAs that legitimately hold no KYC) or make the whitelist
+root derivation include the KYC set. At minimum, `revoke_kyc_batch` should be
+paired with a documented root-rotation runbook.
+
+---
+
+## A-4 — an attestation is binary and never expires
+
+`programs/kyc_gate/src/lib.rs:660-672` (`KycConfig`), `:614-623` (`KycIssued`),
+`:625-634` (`KycRevoked`), `:430-441` (`verify_kyc`).
+
+`KycConfig` stores only `authority`, `kyc_mint`, `bump` and `mint_bump`. The
+attestation is a single zero-decimal token: one unit means approved, zero means
+not. There is no expiry slot, review date, accreditation tier, jurisdiction,
+investor classification or revocation reason anywhere on chain. `KycIssued`
+carries `(kyc_mint, institution, token_account, amount)`; `KycRevoked` carries
+the same minus any reason. `verify_kyc` checks the mint, the owner and
+`amount >= 1`.
+
+The indexer specification already records the consequence honestly
+(`services/indexer/README.md:163-164`: "Attestations carry **no** on-chain
+expiry: they stay valid until an explicit `revoke_kyc` (the annual review is an
+off-chain process)"). For an enterprise compliance framework that is a real
+limitation, not a bug: an institution that is never reviewed, or whose review
+lapses while the operator's off-chain process fails, stays approved
+indefinitely; and there is no on-chain evidence of the legal basis on which it
+was approved, only the fact that the authority minted one token.
+
+**Recommendation:** if periodic review should be enforced by the program, add an
+`expiry_slot` (and optionally `tier` / `jurisdiction`) to a `KycRecord` PDA or to
+the attestation itself, and have `verify_kyc` reject expired records. Include a
+reason code in `KycRevoked` for the audit trail. Otherwise, make the off-chain
+review a documented operational control with an SLA, and do not present
+`revoke_kyc` as an automated annual-review mechanism.
+
+---
+
+## A-5 — the Transfer Agent preimage has no domain separator or expiry
+
+`programs/settlement/src/lib.rs:807-819` (`settle`), `:1052-1056`
+(`settle_batch`), `programs/settlement/README.md:36`.
+
+The release preimage is exactly:
+
+```text
+trade_id (8 LE) ‖ taker (32) ‖ mint (32) ‖ amount (8 LE)
+```
+
+There is no program ID, instruction tag, `SettlementConfig` key, cluster/genesis
+hash, `settlement_slot`, `expiry_slot` or per-vault nonce. Two properties make
+that weaker than the README's "a signature cannot be reused for another trade":
+
+1. **Cross-cluster replay.** Program IDs are deliberately cluster-independent
+   (`README.md`: "Ids are cluster-independent ... so a client's PDAs do not
+   change with the cluster"). A signature produced for a devnet trade therefore
+   verifies on mainnet for a vault with the same four values, and vice versa.
+   The Transfer Agent's key must be assumed to be the same across environments
+   for this to matter; a desk that uses one key for staging and production does.
+2. **Same-cluster reuse after a close.** `close_settlement` closes the vault
+   (`:2258-2262`, `close = authority`), and `initiate_settlement` uses `init` on
+   `[b"settlement", trade_id]` (`:1960-1964`). A later trade may reuse a closed
+   `trade_id`; if it has the same taker, mint and amount, the old signature is
+   valid again. A `trade_id` is caller-chosen, so a repeated id is a client
+   policy question, not a program guarantee.
+
+Neither path lets an attacker steal a live escrow: the re-created vault has to
+be funded, and the release pays the recorded taker. What is lost is the audit
+property that one signature authorizes exactly one trade in exactly one
+deployment — which is the property the low-s rule and the per-mint agent
+overrides were added to support.
+
+**Recommendation:** prefix a domain tag before the fields, e.g.
+`b"rwa-dex/settlement/release/v1" ‖ program_id ‖ genesis_hash` (or the
+`SettlementConfig` key), and include `settlement_slot` and `expiry_slot` in the
+preimage. Bump the version tag and update the Transfer Agent integration and
+the e2e signer together. If the preimage is kept as-is, document the exact tuple
+semantics and require globally unique trade ids across clusters and across
+vault lifetimes.
+
+---
+
+## A-6 — the Enterprise controls and surveillance are not on-chain
+
+`app/web/src/ui/enterprise.ts:3-30` (roles, permissions), `app/web/src/ui/AppContext.tsx:27,86-97`
+(localStorage), `:305` (multisig staging), `:328-355` (`approveProposal`),
+`app/web/src/ui/pages/EnterprisePage.tsx:113,191-193`; `services/*/README.md`;
+`docs/risk.md:320-331`.
+
+The "Enterprise" page is a UX layer, not a policy layer:
+
+* The four roles (`trader`, `treasury`, `compliance`, `admin`) are a local
+  TypeScript union. The active role is read from `localStorage`, and the role
+  checks only disable buttons in the browser. Any key that holds the on-chain
+  authority can call the program directly, and a user can set their own role.
+* The multisig queue is also local. Proposals are base64 instruction payloads in
+  `localStorage`; "approve" rebuilds the transaction and broadcasts it with the
+  **connected wallet**, not with a multisig vault. The page says so
+  (`EnterprisePage.tsx:113,191-193`), but the surrounding docs call it a
+  "multisig proposal queue", which reads stronger than it is.
+* `services/indexer`, `services/oracle`, `services/analytics`, `infra` and
+  `packages/shared` are README-only. Before this round's correction, `risk.md`
+  §7 described "off-chain indexer surveillance", "automated sanctions
+  screening" with OFAC / EU / UN daemons, and generated audit reports as if
+  they were operating controls. In this repository the actual sanctions
+  response is manual:
+  `kyc_gate::revoke_kyc(_batch)` and `transfer_hook::update_root` /
+  `close_whitelist_entry`.
+
+This is an architecture/documentation gap rather than a program bug. It matters
+because an enterprise reviewer can mistake the role gate and the local proposal
+queue for separation of duties, and the risk framework for deployed
+surveillance.
+
+**Recommendation:** keep the UI but label it a simulation in the docs and the
+page (the page already does; the docs should too), and mark `risk.md` §7 as
+planned/off-chain until the indexer and keeper exist. For production,
+separation of duties has to come from an on-chain multisig (e.g. a Squads
+vault) as each program's authority, not from `ROLE_PERMISSIONS`.
+
+---
+
+## A-7 — CI has no dependency, secret or SAST gate
+
+`.github/workflows/ci.yml:16,31,52` (`actions/checkout@v4`), `:53`
+(`oven-sh/setup-bun@v2`), and the absence of any audit/scan step;
+`README.md` (local gitleaks, `LEFTHOOK=0` bypass).
+
+CI runs formatting, clippy, unit tests, the SBF build + LiteSVM e2e suite and
+the web tests/build/lint. It does **not** run:
+
+* `cargo audit` (Rust advisory database) or `bun audit` / Dependabot for the
+  JS dependency tree;
+* a secret scan. gitleaks runs only in the local pre-commit hook, and the README
+  documents that `LEFTHOOK=0 git commit` / `git commit --no-verify` bypasses it;
+  there is no CI job to re-check the commit;
+* a static analyzer (CodeQL, Semgrep, or equivalent) over either language.
+
+Third-party actions are pinned to moving tags (`@v4`, `@v2`) rather than commit
+SHAs, so a compromised action tag can execute in a workflow that has
+`contents: read` and the repository's checkout.
+
+This is repository-level, not a program finding, but it is part of the
+enterprise security posture: a vulnerable dependency or a leaked key can reach
+`main` without an automated gate, and the one secret control that exists is
+opt-out.
+
+**Recommendation:** add a CI job for `cargo audit` and `bun audit` (or
+Dependabot) and a CI gitleaks run over the diff, pin third-party actions to
+commit SHAs, and add a CodeQL or Semgrep workflow. Keep the local hook as the
+fast path, not the only path.
+
+---
+
+## Verified sound (this round)
+
+These are the controls the compliance story actually rests on; each was read
+against the current source and is sound:
+
+* **The soulbound mint has no key-held power.** `initialize_kyc_mint` makes the
+  `KycConfig` PDA the mint, freeze and permanent-delegate authority
+  (`kyc_gate:163-206`), and there is no instruction that hands any of those back
+  to a wallet. The configured authority can issue and revoke only through the
+  program's own CPIs.
+* **A crafted account cannot stand in for an attestation.** `VerifyKyc`'s
+  `user_kyc_account` is an `InterfaceAccount<TokenAccount>`, which Anchor accepts
+  only when the account is owned by SPL Token or Token-2022; the mint and owner
+  checks then pin it to the real attestation mint and the signing wallet. A
+  system-owned account with hand-written bytes is refused at deserialization.
+* **Whitelist proofs are dual-sided and domain-separated.** `execute` takes both
+  owners from the token accounts, re-checks each entry's `owner` and `mint`, and
+  requires both proofs to fold to the same live root (`transfer_hook:647-731`).
+  A direct call cannot substitute another mint's entry or another wallet's proof.
+* **The whitelist config is per mint**, so one issuer's pause/root does not
+  affect another's (`transfer_hook:1036-1055`, seeds `[b"config", mint]`).
+* **Settlement release is bound to vault state, not caller arguments.** The
+  taker account must be owned by the recorded taker, the mint must match, the
+  escrow must be the canonical PDA owned by the escrow authority, and the
+  signature is checked against the config or the canonical per-mint override
+  (`settlement:2019-2085`). Low-s is enforced on both the single and batch
+  paths; refund destinations are functions of `refund_source`/`taker` (S-1).
+* **`order_book` validates the KYC rail address at creation** against the
+  canonical `[b"kyc-config"]` PDA (`order_book:112-114`) — see the note below.
+* **One-time initializers are still upgrade-authority gated** and adopt
+  pre-funded PDAs safely (`program_governance::ensure_pda_account`).
+
+**Minor note, not raised as a finding:** the four AMMs accept a `kyc_config`
+`Pubkey` at `initialize_pool` without checking it is the canonical
+`[b"kyc-config"]` PDA (`clmm:318`, `dlmm:117`, `maverick:150`, `twamm:161`),
+whereas `order_book` does check (`:112-114`). A wrong-but-valid key creates a
+pool whose every swap fails at the KYC CPI's seed check, with no setter to
+repair it. It is self-inflicted and only costs the creator/LPs (withdrawals
+still work), but a one-line canonical check at initialization would make the
+two paths consistent.
+
+---
+
+## Verification and limits
+
+* **Round 7 was a static review; the A-1/A-2 remediation is not.** The fixes
+  described above were implemented and re-verified: `cargo fmt --all --
+  --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo test --workspace` (244 tests) and the full LiteSVM suite (113 cases)
+  are green, as are the web unit tests (80) and the SDK/web type-check. The
+  hooks, AMM and order-book math was still not re-derived — those are covered by
+  their earlier suites and were not changed.
+* **Not covered:** a live-cluster deployment, a coverage-guided fuzz campaign
+  and an external audit. The findings above are about authority and policy, not
+  about the correctness of the pricing computations.
+* **Still open:** linking the two compliance registries (A-3), adding
+  expiry/tier to attestations (A-4), versioning the TA preimage (A-5),
+  replacing the local role gate with an on-chain multisig (A-6), and the CI
+  gates (A-7). Those are design changes, not patches that can be made silently.
+* **Migration note for A-2.** `SettlementConfig` gained one byte, so an existing
+  147-byte config does not deserialize under the new program. A deployment that
+  already initialized one must reallocate or recreate it (and then call
+  `set_kyc_policy`); a fresh deployment is unaffected. The repository has no
+  on-chain migration instruction because it has not shipped a config that
+  predates this field.

@@ -120,13 +120,15 @@ flowchart TD
 All RWA instruments are issued as **SPL Token-2022** mints featuring native extensions configured at creation:
 
 1. **Permanent Delegate Authority**:
-   - `PermanentDelegate` is assigned to a regulated institutional multisig or compliance authority.
+   - `PermanentDelegate` is intended to be a regulated institutional multisig or compliance authority. The factory accepts whatever key the issuer supplies (`params.delegate`), so this is an operational control the deployment must enforce, not an on-chain guarantee — see security review A-1.
    - Enables regulatory compliance: under court order or criminal investigation, tokens can be frozen or seized from compromised addresses without requiring the holder's private key.
 2. **Transfer Fee Config (`TransferFeeConfig`)**:
    - Allows embedded protocol, tax, or regulatory withholding fees (basis points with maximum caps).
    - Withheld fees accrue inside token accounts and can be withdrawn exclusively by the configured fee authority.
 3. **Metadata Pointer & Token Metadata**:
-   - Links the mint directly to immutable on-chain metadata containing the asset's ISIN, CUSIP, legal prospectus URI, and NAV auditing methodology.
+   - Links the mint directly to on-chain metadata containing the asset's ISIN, CUSIP, legal prospectus URI, and NAV auditing methodology. The metadata-pointer authority and the metadata update authority are the per-mint `[b"rwa-authority", mint]` PDA, and `rwa_mint` exposes no instruction that signs a metadata update, so the metadata is immutable after creation (until a program upgrade).
+4. **Transfer-hook authority**:
+   - Also the per-mint PDA. The issuer cannot repoint the whitelist hook; a change is a timelocked proposal accepted only by the program's upgrade authority (`propose_transfer_hook` → `accept_transfer_hook`), with a cancellation path. The mint, freeze, permanent-delegate and fee authorities are still the issuer's keys — that residual trust is deliberate and documented, not an on-chain guarantee. See security review A-1.
 
 ### 4.2. Tier 2: Transfer-Level Restrictions (`transfer_hook`)
 
@@ -157,7 +159,7 @@ To interact with DEX trading pools, traders must hold an active institutional KY
   // Asserts trader holds >= 1 soulbound token of the configured KYC mint
   require!(kyc_account.amount >= 1, ErrorCode::NotKycApproved);
   ```
-- **Instant Non-Consensual Revocation**: When an institution's annual review fails or sanctions are triggered, the authority executes `revoke_kyc`. The `KycConfig` PDA acts as the mint's permanent delegate and burns the soulbound token immediately, locking the user out of trading within the same transaction.
+- **Non-Consensual Revocation**: When an institution's annual review fails or sanctions are triggered, the authority executes `revoke_kyc`. The `KycConfig` PDA acts as the mint's permanent delegate and burns the soulbound token immediately, so `verify_kyc` and any KYC-gated swap or fill fail from that point. It does not by itself remove the wallet from the separate `transfer_hook` whitelist — that needs a root rotation or an entry close. It stops a pending T+N release only when the settlement config has `kyc_required` on: `settle` / `settle_batch` then re-read the recorded taker's attestation and fail with `KycRequired` once it is burned. The flag is off by default, so enabling it is an operational step for a production desk. See security review A-2 and A-3.
 
 ### 4.4. Tier 4: Market Integrity & Price Oracles (`oracle`)
 
@@ -320,6 +322,8 @@ flowchart LR
 ## 7. Regulatory Reporting & Audit Surveillance
 
 To support compliance audits and market surveillance:
+
+> **Implementation status.** The on-chain event catalog below is implemented. The indexer, keeper daemons and audit-report generation are **planned / off-chain**: `services/` contains README specifications only (see `features.md` §7), and the sanctions-screening response available in this repository is the manual `revoke_kyc` / `update_root` path, not an automated daemon. See security review A-6.
 
 1. **On-Chain Audit Trail**:
    - Every state transition emits a **strongly-typed Anchor event** alongside its human-readable `msg!` log: settlement transitions (`SettlementInitiated`, `TradeSettled`, `SettlementCancelled`, `SettlementExpired`, `SettlementClosed`), KYC (`KycIssued`, `KycRevoked`), whitelist (`RootUpdated`, `WhitelistEntrySet`, `TransferApproved` on every authorised transfer), price observations (`ObservationRecorded`), breaker latches (`BreakerTripped`), liquidity and execution (`SwapExecuted`, `LiquidityAdded`, `BinMoved`, `OrderFilled`, `VirtualOrdersExecuted`), and every admin rotation (`PausedSet`, `AuthorityUpdated`). The catalog is in [`features.md` §5.5](features.md#55-typed-events). Events are Borsh payloads in the `Program data` log, so a surveillance pipeline parses them without an RPC round trip.

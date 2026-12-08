@@ -224,6 +224,18 @@ export const settlementMintAgent = (mint: PublicKey) =>
   findPda([seedOf('agent'), mint], SETTLEMENT_PROGRAM_ID)
 
 /**
+ * A mint's program-controlled authority. It is the mint's transfer-hook
+ * authority, metadata-pointer authority and metadata update authority, so the
+ * issuer cannot repoint the whitelist hook or rewrite the metadata by itself.
+ */
+export const rwaAuthority = (mint: PublicKey) =>
+  findPda([seedOf('rwa-authority'), mint], RWA_MINT_PROGRAM_ID)
+
+/** A pending, timelocked transfer-hook change for one mint. */
+export const rwaHookProposal = (mint: PublicKey) =>
+  findPda([seedOf('rwa-hook-proposal'), mint], RWA_MINT_PROGRAM_ID)
+
+/**
  * A mint's whitelist config: `[b"config", mint]`.
  *
  * Per mint, not per program: each issuer gets its own Merkle root, pause flag and

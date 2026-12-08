@@ -21,6 +21,7 @@ import {
   settlementSetAgentPolicy,
   settlementSetExpiryWindow,
   settlementSetHooksAuthority,
+  settlementSetKycPolicy,
   settlementSetMintAgent,
   settlementSetTransferAgent,
   settlementProposeAuthority,
@@ -55,6 +56,8 @@ export interface SettlementSettleArgs {
   hookAccounts?: AccountKey[]
   /** A per-mint Transfer Agent override, or null for the config's global key. */
   mintAgent?: PublicKey | null
+  /** The taker's KYC attestation account when the config requires it. */
+  takerKycAccount?: PublicKey | null
 }
 
 export function createSettlementModule(ctx: SdkContext) {
@@ -79,6 +82,10 @@ export function createSettlementModule(ctx: SdkContext) {
     /** Requires `settle` to name each mint's Transfer Agent override. */
     setAgentPolicy: (authority: PublicKey, perMintRequired: boolean, tx?: TxOptions) =>
       sendBuilt(ctx, settlementSetAgentPolicy(authority, perMintRequired), tx),
+
+    /** Requires every release to re-check the taker's KYC attestation. */
+    setKycPolicy: (authority: PublicKey, kycRequired: boolean, tx?: TxOptions) =>
+      sendBuilt(ctx, settlementSetKycPolicy(authority, kycRequired), tx),
 
     /**
      * Starts a two-step config-authority rotation; the default pubkey is
@@ -121,6 +128,7 @@ export function createSettlementModule(ctx: SdkContext) {
           args.tokenProgramId,
           args.hookAccounts ?? [],
           args.mintAgent ?? null,
+          args.takerKycAccount ?? null,
         ),
         tx,
       ),
@@ -186,6 +194,7 @@ export function createSettlementModule(ctx: SdkContext) {
       close: settlementClose,
       setMintAgent: settlementSetMintAgent,
       clearMintAgent: settlementClearMintAgent,
+      setKycPolicy: settlementSetKycPolicy,
     },
 
     // ---------------------------------------------------------------- reads

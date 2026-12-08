@@ -22,6 +22,9 @@ default = []
 [dependencies]
 anchor-lang = "1.2"
 anchor-spl = "1.2"
+# The hook-update timelock reuses the loader-authority check and delay bound
+# every other governed role in the repo uses.
+program_governance = { path = "../../libs/program_governance" }
 solana-program = "5.0"
 
 [lints]

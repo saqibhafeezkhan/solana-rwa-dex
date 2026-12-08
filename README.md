@@ -15,10 +15,10 @@ route through the same rails.
 | --- | --- |
 | Anchor programs | 11 programs + 2 shared libs, SBPF v1 build clean |
 | Frontend | Vite + React + TypeScript trading console (`app/web`) |
-| Unit tests | `cargo test --workspace` — 242 tests, green |
-| End-to-end tests | `tests/e2e` (LiteSVM, built SBF images) — 109 cases, green |
+| Unit tests | `cargo test --workspace` — 244 tests, green |
+| End-to-end tests | `tests/e2e` (LiteSVM, built SBF images) — 113 cases, green |
 | Observability | Typed Anchor events on every state transition in all 11 programs (catalog: [`docs/features.md` §5.5](docs/features.md#55-typed-events)) |
-| Security review | [`docs/security-review.md`](docs/security-review.md) — findings fixed or explicitly accepted |
+| Security review | [`docs/security-review.md`](docs/security-review.md) — findings fixed, accepted, or recorded as open design gaps; Round 7's A-1 (hook/metadata authorities) and A-2 (release-time KYC) are fixed |
 
 ## Repository layout
 
@@ -67,7 +67,7 @@ solana-rwa-dex/
 
 | Program | Role |
 | --- | --- |
-| `rwa_mint` | Creates and manages Token-2022 RWA mints (transfer hook, metadata pointer, transfer fee, permanent delegate). Permissionless factory; the mint authority is the on-chain issuer. |
+| `rwa_mint` | Creates and manages Token-2022 RWA mints (transfer hook, metadata pointer, transfer fee, permanent delegate). Permissionless factory; the mint authority is the on-chain issuer, while the hook and metadata authorities are the per-mint `[b"rwa-authority"]` PDA (hook changes are timelocked and upgrade-authority gated; metadata is immutable). |
 | `transfer_hook` | RFC-6962 Merkle whitelist enforced on every transfer, checking **both** source and destination proofs. The proofs are held in per-institution `WhitelistEntry` PDAs, since Token-2022 builds the hook's instruction data itself and forwards nothing from the transfer. |
 | `kyc_gate` | Issues soulbound (non-transferable) KYC attestations, in cohort batches (`issue_kyc_batch` / `revoke_kyc_batch`), and exposes `verify_kyc`, which pools CPI into before a swap. |
 | `oracle` | Time-weighted average price from pool-recorded observations, plus a circuit breaker that blocks deviating trades. |

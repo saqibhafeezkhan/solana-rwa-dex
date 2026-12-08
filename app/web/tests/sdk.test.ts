@@ -28,6 +28,7 @@ import {
   railWiring,
   settlementCancelBatch,
   settlementSetAgentPolicy,
+  settlementSetKycPolicy,
   settlementSettleBatch,
   settlementSetExpiryWindow,
   transferHookCloseWhitelistEntriesBatch,
@@ -387,6 +388,7 @@ describe('new protocol instructions', () => {
     close_expired_order: [205, 27, 199, 110, 149, 40, 220, 44],
     set_expiry_window: [134, 87, 4, 229, 237, 60, 50, 97],
     set_agent_policy: [138, 209, 250, 191, 75, 33, 132, 162],
+    set_kyc_policy: [113, 254, 64, 117, 42, 116, 228, 184],
   }
 
   test('close_expired_order leaves the maker unsigned', async () => {
@@ -493,8 +495,8 @@ describe('new protocol instructions', () => {
     expect(release.data[12]).toBe(1)
     expect(release.data[12 + 64]).toBe(0) // recovery id
     expect(release.data[12 + 65]).toBe(0) // no hook accounts
-    // Three shared accounts, then five fixed accounts per leg.
-    expect(release.keys.length).toBe(3 + 5 * 2)
+    // Three shared accounts, then six fixed accounts per leg.
+    expect(release.keys.length).toBe(3 + 6 * 2)
 
     const owners = [Keypair.generate().publicKey, Keypair.generate().publicKey]
     const set = await transferHookSetWhitelistEntriesBatch(owners[0], mint, [
@@ -543,5 +545,9 @@ describe('new protocol instructions', () => {
     const policy = await settlementSetAgentPolicy(authority, true)
     expect([...policy.data.subarray(0, 8)]).toEqual(DISCRIMINATOR.set_agent_policy)
     expect(policy.data[8]).toBe(1)
+
+    const kyc = await settlementSetKycPolicy(authority, true)
+    expect([...kyc.data.subarray(0, 8)]).toEqual(DISCRIMINATOR.set_kyc_policy)
+    expect(kyc.data[8]).toBe(1)
   })
 })

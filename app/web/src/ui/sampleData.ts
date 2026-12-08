@@ -217,6 +217,7 @@ export const SAMPLE_SETTLEMENT_CONFIG: SettlementConfigView = {
   hooksAuthority: FAKE_HOOK_AUTH,
   expiryWindowSlots: 216_000n,
   perMintAgentsRequired: true,
+  kycRequired: true,
 }
 
 // -----------------------------------------------------------------------

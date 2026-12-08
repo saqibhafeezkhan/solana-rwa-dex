@@ -288,6 +288,7 @@ const SCHEMAS: Record<string, FieldSpec[]> = {
   'settlement:TransferAgentUpdated': [f('transfer_agent', 'bytes64')],
   'settlement:ExpiryWindowUpdated': [f('window_slots')],
   'settlement:AgentPolicyUpdated': [f('per_mint_required', 'bool')],
+  'settlement:KycPolicyUpdated': [f('kyc_required', 'bool')],
   'settlement:AuthorityProposed': [pk('current'), pk('pending'), f('effective_slot')],
   'settlement:AuthorityProposalCancelled': [pk('pending')],
   'settlement:AuthorityUpdated': previousCurrent,
@@ -359,6 +360,7 @@ const SCHEMAS: Record<string, FieldSpec[]> = {
   'rwa_mint:MintCreated': [
     pk('mint'),
     pk('authority'),
+    pk('rwa_authority'),
     f('decimals', 'u8'),
     pk('transfer_hook_program'),
     pk('delegate'),
@@ -369,6 +371,9 @@ const SCHEMAS: Record<string, FieldSpec[]> = {
   'rwa_mint:TokensMinted': [pk('mint'), pk('authority'), pk('recipient'), f('amount')],
   'rwa_mint:TokensTransferred': [pk('mint'), pk('source'), pk('destination'), pk('authority'), f('amount')],
   'rwa_mint:TransferFeeUpdated': [pk('mint'), f('fee_basis_points', 'u16'), f('maximum_fee')],
+  'rwa_mint:TransferHookProposed': [pk('mint'), pk('new_program'), f('effective_slot')],
+  'rwa_mint:TransferHookUpdated': [pk('mint'), pk('new_program')],
+  'rwa_mint:TransferHookProposalCancelled': [pk('mint')],
 
   // -------------------------------------------------------------- oracle
   'oracle:OracleInitialized': [pk('pool'), pk('owner'), f('max_deviation_bps', 'u16'), f('timestamp', 'i64')],

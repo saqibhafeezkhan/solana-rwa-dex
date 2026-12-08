@@ -5,14 +5,31 @@
 //! - MetadataPointer:   Points to on-chain metadata (ISIN/CUSIP/NAV URI)
 //! - TokenMetadata:     Embedded metadata (name/symbol/uri)
 //! - TransferFee:       Captures maker/taker fees at the token layer
-//! - PermanentDelegate: Enables regulatory seizure (multisig-gated)
+//! - PermanentDelegate: Enables regulatory seizure by the issuer's delegate
 //!
 //! The mint account is created manually (not via Anchor `init`) because
 //! Token-2022 extension sizes are dynamic and must be calculated first.
+//!
+//! ## Program-controlled authorities (A-1)
+//!
+//! The **transfer-hook authority**, the **metadata-pointer authority** and the
+//! **metadata update authority** are the per-mint PDA
+//! `[b"rwa-authority", mint]`, not the issuer. The PDA has no private key and
+//! this program exposes no instruction that signs a metadata update, so the
+//! metadata is immutable and the issuer cannot point the hook at a different
+//! program by itself. A hook change is a two-step, timelocked action gated on
+//! this program's **upgrade authority** (`propose_transfer_hook` →
+//! `accept_transfer_hook`), which keeps a compromised issuer key from silently
+//! disabling the whitelist.
+//!
+//! The mint, freeze, permanent-delegate and transfer-fee authorities still
+//! belong to the issuer-controlled keys passed at creation. That is the
+//! documented residual trust model: the program does not take away an issuer's
+//! ability to mint, freeze or seize its own asset.
 
 use anchor_lang::prelude::*;
 use anchor_lang::solana_program::instruction::AccountMeta;
-use anchor_lang::solana_program::program::invoke;
+use anchor_lang::solana_program::program::{invoke, invoke_signed};
 use anchor_lang::system_program::{create_account, CreateAccount};
 
 use anchor_spl::token_2022::{
@@ -29,6 +46,16 @@ use anchor_spl::token_interface::{
 };
 
 declare_id!("5GbeJh4sySASsdH2zRdFX85LuXnu5y3rBkqhVi76Lzho");
+
+/// Seed of the per-mint authority PDA. It is the mint's transfer-hook
+/// authority, metadata-pointer authority and metadata update authority, so
+/// none of those can be changed by a key that does not go through this
+/// program's governance path.
+pub const RWA_AUTHORITY_SEED: &[u8] = b"rwa-authority";
+
+/// Seed of the pending transfer-hook change, at
+/// `[b"rwa-hook-proposal", mint]`.
+pub const HOOK_PROPOSAL_SEED: &[u8] = b"rwa-hook-proposal";
 
 /// The most destinations one `mint_to_batch` call may credit. Each item is one
 /// token CPI plus one event, so 20 fits the default 200k CU budget - the same
@@ -89,8 +116,8 @@ pub mod rwa_mint {
         let hook_ix = transfer_hook::instruction::initialize(
             ctx.accounts.token_program.key,
             &mint_info.key(),
-            Some(ctx.accounts.authority.key()), // hook authority
-            Some(params.transfer_hook_program), // hook program id
+            Some(ctx.accounts.rwa_authority.key()), // program-controlled hook authority
+            Some(params.transfer_hook_program),     // hook program id
         )?;
         invoke(&hook_ix, &[mint_info.clone(), token_program_info.clone()])?;
 
@@ -98,8 +125,8 @@ pub mod rwa_mint {
         let metadata_pointer_ix = metadata_pointer::instruction::initialize(
             ctx.accounts.token_program.key,
             &mint_info.key(),
-            Some(ctx.accounts.authority.key()), // metadata authority
-            Some(mint_info.key()),              // metadata address = mint
+            Some(ctx.accounts.rwa_authority.key()), // program-controlled pointer authority
+            Some(mint_info.key()),                  // metadata address = mint
         )?;
         invoke(
             &metadata_pointer_ix,
@@ -151,10 +178,10 @@ pub mod rwa_mint {
         // ---------------------------------------------------------------
         let metadata_init_ix = metadata_instruction::initialize(
             &ctx.accounts.token_program.key(),
-            &mint_info.key(),              // metadata account (== mint)
-            &ctx.accounts.authority.key(), // update authority
-            &mint_info.key(),              // mint
-            &ctx.accounts.authority.key(), // mint authority
+            &mint_info.key(),                  // metadata account (== mint)
+            &ctx.accounts.rwa_authority.key(), // update authority (PDA)
+            &mint_info.key(),                  // mint
+            &ctx.accounts.authority.key(),     // mint authority
             params.metadata.name.clone(),
             params.metadata.symbol.clone(),
             params.metadata.uri.clone(),
@@ -162,10 +189,10 @@ pub mod rwa_mint {
         invoke(
             &metadata_init_ix,
             &[
-                mint_info.clone(),                        // metadata account
-                ctx.accounts.authority.to_account_info(), // update authority
-                mint_info.clone(),                        // mint
-                ctx.accounts.authority.to_account_info(), // mint authority
+                mint_info.clone(),                            // metadata account
+                ctx.accounts.rwa_authority.to_account_info(), // update authority
+                mint_info.clone(),                            // mint
+                ctx.accounts.authority.to_account_info(),     // mint authority
             ],
         )?;
 
@@ -173,6 +200,7 @@ pub mod rwa_mint {
         emit!(MintCreated {
             mint: mint_info.key(),
             authority: ctx.accounts.authority.key(),
+            rwa_authority: ctx.accounts.rwa_authority.key(),
             decimals: params.decimals,
             transfer_hook_program: params.transfer_hook_program,
             delegate: params.delegate,
@@ -181,6 +209,115 @@ pub mod rwa_mint {
             symbol: params.metadata.symbol.clone(),
         });
 
+        Ok(())
+    }
+
+    /// Proposes a new transfer-hook program for one mint. Only this program's
+    /// **upgrade authority** may call it, and the change does not take effect
+    /// until `accept_transfer_hook` runs at or after `effective_slot`.
+    ///
+    /// This is the governed path for the one authority that is otherwise
+    /// program-controlled: a hook upgrade should be visible for a delay rather
+    /// than instant, and it should not be reachable with an issuer key.
+    pub fn propose_transfer_hook(
+        ctx: Context<ProposeTransferHook>,
+        new_program: Pubkey,
+        delay_slots: u64,
+    ) -> Result<()> {
+        require_hook_governance(&ctx.accounts.program_data, &ctx.accounts.authority.key())?;
+        require_keys_neq!(
+            new_program,
+            Pubkey::default(),
+            ErrorCode::InvalidTransferHookProgram
+        );
+        require_keys_neq!(
+            new_program,
+            ctx.accounts.token_program.key(),
+            ErrorCode::InvalidTransferHookProgram
+        );
+        let now = Clock::get()?.slot;
+        let effective_slot = stage_hook_proposal(delay_slots, now)?;
+
+        let proposal = &mut ctx.accounts.proposal;
+        proposal.mint = ctx.accounts.mint.key();
+        proposal.new_program = new_program;
+        proposal.effective_slot = effective_slot;
+        proposal.bump = ctx.bumps.proposal;
+
+        emit!(TransferHookProposed {
+            mint: proposal.mint,
+            new_program,
+            effective_slot,
+        });
+
+        msg!(
+            "Transfer hook change proposed for {}: {} at slot {}",
+            proposal.mint,
+            new_program,
+            effective_slot
+        );
+        Ok(())
+    }
+
+    /// Applies a pending transfer-hook change. Only the upgrade authority may
+    /// call it, only after the proposal's delay, and only the mint the proposal
+    /// was created for (the PDA seeds bind the two).
+    pub fn accept_transfer_hook(ctx: Context<AcceptTransferHook>) -> Result<()> {
+        require_hook_governance(&ctx.accounts.program_data, &ctx.accounts.authority.key())?;
+
+        let now = Clock::get()?.slot;
+        let proposal = &ctx.accounts.proposal;
+        require!(now >= proposal.effective_slot, ErrorCode::ProposalNotReady);
+
+        let mint_key = ctx.accounts.mint.key();
+        require_keys_eq!(proposal.mint, mint_key, ErrorCode::HookProposalMintMismatch);
+
+        let bump = [ctx.bumps.rwa_authority];
+        let signer_seeds: &[&[&[u8]]] = &[&[RWA_AUTHORITY_SEED, mint_key.as_ref(), &bump]];
+
+        let update_ix = transfer_hook::instruction::update(
+            ctx.accounts.token_program.key,
+            &mint_key,
+            &ctx.accounts.rwa_authority.key(),
+            &[],
+            Some(proposal.new_program),
+        )?;
+        invoke_signed(
+            &update_ix,
+            &[
+                ctx.accounts.mint.to_account_info(),
+                ctx.accounts.rwa_authority.to_account_info(),
+                ctx.accounts.token_program.to_account_info(),
+            ],
+            signer_seeds,
+        )?;
+
+        emit!(TransferHookUpdated {
+            mint: mint_key,
+            new_program: proposal.new_program,
+        });
+
+        msg!(
+            "Transfer hook for {} updated to {}",
+            mint_key,
+            proposal.new_program
+        );
+        Ok(())
+    }
+
+    /// Cancels a pending transfer-hook change and returns its rent to the
+    /// upgrade authority. This is the escape hatch for a wrong proposal.
+    pub fn cancel_transfer_hook(ctx: Context<CancelTransferHook>) -> Result<()> {
+        require_hook_governance(&ctx.accounts.program_data, &ctx.accounts.authority.key())?;
+
+        emit!(TransferHookProposalCancelled {
+            mint: ctx.accounts.proposal.mint,
+        });
+
+        msg!(
+            "Transfer hook change cancelled for {}",
+            ctx.accounts.proposal.mint
+        );
         Ok(())
     }
 
@@ -416,6 +553,9 @@ pub mod rwa_mint {
 pub struct MintCreated {
     pub mint: Pubkey,
     pub authority: Pubkey,
+    /// The per-mint PDA that holds the hook, metadata-pointer and metadata
+    /// update authorities.
+    pub rwa_authority: Pubkey,
     pub decimals: u8,
     pub transfer_hook_program: Pubkey,
     pub delegate: Pubkey,
@@ -452,6 +592,27 @@ pub struct TransferFeeUpdated {
     pub maximum_fee: u64,
 }
 
+/// A timelocked transfer-hook change was proposed.
+#[event]
+pub struct TransferHookProposed {
+    pub mint: Pubkey,
+    pub new_program: Pubkey,
+    pub effective_slot: u64,
+}
+
+/// A mint's transfer-hook program changed, after the proposal's delay.
+#[event]
+pub struct TransferHookUpdated {
+    pub mint: Pubkey,
+    pub new_program: Pubkey,
+}
+
+/// A pending transfer-hook change was cancelled.
+#[event]
+pub struct TransferHookProposalCancelled {
+    pub mint: Pubkey,
+}
+
 // -----------------------------------------------------------------------
 // PARAMETERS
 // -----------------------------------------------------------------------
@@ -483,13 +644,112 @@ pub struct CreateRwaMint<'info> {
     #[account(mut)]
     pub mint: Signer<'info>,
 
-    /// Payer + mint authority + metadata authority.
+    /// Payer + mint authority + freeze authority.
     #[account(mut)]
     pub authority: Signer<'info>,
+
+    /// The per-mint authority PDA. It is the mint's transfer-hook authority,
+    /// metadata-pointer authority and metadata update authority; no key can
+    /// sign for it, and this program has no metadata-update instruction.
+    /// CHECK: derived from `[RWA_AUTHORITY_SEED, mint]`; holds no data and may
+    /// not exist yet.
+    #[account(seeds = [RWA_AUTHORITY_SEED, mint.key().as_ref()], bump)]
+    pub rwa_authority: UncheckedAccount<'info>,
 
     pub token_program: Program<'info, Token2022>,
 
     pub system_program: Program<'info, System>,
+}
+
+/// A timelocked change to one mint's transfer-hook program.
+#[account]
+pub struct TransferHookProposal {
+    pub mint: Pubkey,
+    pub new_program: Pubkey,
+    pub effective_slot: u64,
+    pub bump: u8,
+}
+
+impl TransferHookProposal {
+    pub const LEN: usize = 8 + 32 + 32 + 8 + 1;
+}
+
+#[derive(Accounts)]
+pub struct ProposeTransferHook<'info> {
+    /// The mint whose hook would change. Its hook authority must be this
+    /// mint's `[b"rwa-authority"]` PDA; the token program enforces that when
+    /// the change is accepted.
+    #[account(mut)]
+    pub mint: InterfaceAccount<'info, Mint>,
+
+    #[account(mut)]
+    pub authority: Signer<'info>,
+
+    #[account(
+        init,
+        payer = authority,
+        space = TransferHookProposal::LEN,
+        seeds = [HOOK_PROPOSAL_SEED, mint.key().as_ref()],
+        bump
+    )]
+    pub proposal: Account<'info, TransferHookProposal>,
+
+    /// This program's `ProgramData`, which carries the upgrade authority.
+    /// CHECK: address, owner and recorded authority are checked by
+    /// `require_hook_governance`.
+    pub program_data: UncheckedAccount<'info>,
+
+    pub token_program: Program<'info, Token2022>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct AcceptTransferHook<'info> {
+    #[account(mut)]
+    pub mint: InterfaceAccount<'info, Mint>,
+
+    /// Closed on acceptance; the upgrade authority receives the rent.
+    #[account(
+        mut,
+        close = authority,
+        seeds = [HOOK_PROPOSAL_SEED, mint.key().as_ref()],
+        bump = proposal.bump
+    )]
+    pub proposal: Account<'info, TransferHookProposal>,
+
+    /// Signs the token program's hook update in this program's name.
+    /// CHECK: derived from `[RWA_AUTHORITY_SEED, mint]`; holds no data.
+    #[account(seeds = [RWA_AUTHORITY_SEED, mint.key().as_ref()], bump)]
+    pub rwa_authority: UncheckedAccount<'info>,
+
+    #[account(mut)]
+    pub authority: Signer<'info>,
+
+    /// CHECK: checked by `require_hook_governance`.
+    pub program_data: UncheckedAccount<'info>,
+
+    pub token_program: Program<'info, Token2022>,
+}
+
+#[derive(Accounts)]
+pub struct CancelTransferHook<'info> {
+    /// The mint the proposal belongs to; the seeds bind the two.
+    pub mint: InterfaceAccount<'info, Mint>,
+
+    /// Closed on cancellation; the upgrade authority receives the rent.
+    #[account(
+        mut,
+        close = authority,
+        seeds = [HOOK_PROPOSAL_SEED, mint.key().as_ref()],
+        bump = proposal.bump
+    )]
+    pub proposal: Account<'info, TransferHookProposal>,
+
+    #[account(mut)]
+    pub authority: Signer<'info>,
+
+    /// CHECK: checked by `require_hook_governance`.
+    pub program_data: UncheckedAccount<'info>,
 }
 
 #[derive(Accounts)]
@@ -608,6 +868,25 @@ fn mint_space(metadata: &TokenMetadataParams) -> Result<usize> {
         .ok_or_else(|| anchor_lang::error::Error::from(ProgramError::InvalidAccountData))
 }
 
+/// The hook proposal is a governance action, not an issuer action: it is gated
+/// on this program's upgrade authority, never on the mint authority.
+fn require_hook_governance(program_data: &UncheckedAccount, signer: &Pubkey) -> Result<()> {
+    program_governance::require_upgrade_authority(&crate::ID, program_data, signer)
+        .map_err(|_| error!(ErrorCode::UnauthorizedHookUpdate))
+}
+
+/// The slot a hook proposal becomes acceptable at, with the same ten-day bound
+/// the other governance timelocks use.
+fn stage_hook_proposal(delay_slots: u64, now_slot: u64) -> Result<u64> {
+    require!(delay_slots > 0, ErrorCode::DelayTooShort);
+    require!(
+        delay_slots <= program_governance::MAX_DELAY_SLOTS,
+        ErrorCode::DelayTooLong
+    );
+    program_governance::effective_slot(now_slot, delay_slots)
+        .ok_or_else(|| error!(ErrorCode::DelayTooLong))
+}
+
 #[error_code]
 pub enum ErrorCode {
     #[msg("A batch must carry at least one amount")]
@@ -626,6 +905,18 @@ pub enum ErrorCode {
     DuplicateInBatch,
     #[msg("Amount must be greater than zero")]
     ZeroAmount,
+    #[msg("Only this program's upgrade authority may change a transfer hook")]
+    UnauthorizedHookUpdate,
+    #[msg("The new transfer-hook program is not usable")]
+    InvalidTransferHookProgram,
+    #[msg("The hook-change delay must be at least one slot")]
+    DelayTooShort,
+    #[msg("The hook-change delay is too long")]
+    DelayTooLong,
+    #[msg("The hook change is still in its timelock")]
+    ProposalNotReady,
+    #[msg("The proposal belongs to a different mint")]
+    HookProposalMintMismatch,
 }
 
 #[cfg(test)]
@@ -668,5 +959,21 @@ mod tests {
             fixed + metadata_tlv_len(&metadata).unwrap()
         );
         assert_eq!(mint_space(&metadata).unwrap(), 450 + 92 + 8 + 3 + 28);
+    }
+
+    #[test]
+    fn hook_proposal_delay_is_bounded() {
+        assert!(stage_hook_proposal(0, 100).is_err());
+        assert_eq!(stage_hook_proposal(1, 100).unwrap(), 101);
+        assert_eq!(
+            stage_hook_proposal(program_governance::MAX_DELAY_SLOTS, 100).unwrap(),
+            100 + program_governance::MAX_DELAY_SLOTS
+        );
+        assert!(stage_hook_proposal(program_governance::MAX_DELAY_SLOTS + 1, 100).is_err());
+    }
+
+    #[test]
+    fn hook_proposal_layout_is_stable() {
+        assert_eq!(TransferHookProposal::LEN, 8 + 32 + 32 + 8 + 1);
     }
 }
