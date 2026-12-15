@@ -53,15 +53,15 @@ tests/e2e/
 ├── .cargo/config.toml          # target-dir = ../../target/e2e
 └── tests/
     ├── common/mod.rs           # shared harness: deploy, fund, send, derive, assert
-    ├── clmm.rs                 # 14 tests
-    ├── oracle.rs               # 14 tests
+    ├── clmm.rs                 # 18 tests
+    ├── oracle.rs               # 16 tests
     ├── order_book.rs           # 14 tests (incl. the routed settlement rail)
-    ├── kyc_gate.rs             #  9 tests
-    ├── maverick.rs             #  9 tests
-    ├── dlmm.rs                 #  8 tests (incl. oracle-owner rotation)
+    ├── kyc_gate.rs             # 10 tests
+    ├── maverick.rs             # 13 tests
+    ├── dlmm.rs                 # 12 tests (incl. oracle-owner rotation)
     ├── settlement.rs           # 11 tests (standalone flow, fee-bearing escrow, mint agents, authority rotation, expiry window, agent policy, release-time KYC)
-    ├── twamm.rs                #  4 tests (genesis LP, add/remove, order lifecycle, cancel)
-    ├── transfer_hook.rs        #  1 test (config, root, entry, close)
+    ├── twamm.rs                #  8 tests (genesis LP, add/remove, order lifecycle, cancel)
+    ├── transfer_hook.rs        #  3 tests (config, root, entry, close)
     ├── rwa_mint.rs             #  4 tests (factory authorities, timelocked hook changes, fee update, mint batch)
     └── hooks.rs                #  4 tests (after_swap happy path + guards, fund_hook_authority)
 ```
