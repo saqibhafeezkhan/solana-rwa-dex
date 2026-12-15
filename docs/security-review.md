@@ -1,23 +1,27 @@
 # Security review — `programs/`
 
-Scope: all ten Anchor programs under `programs/` (~15 200 lines of Rust).
+Scope: all eleven Anchor programs under `programs/` (~28 200 lines of Rust
+as of December 2026; the Round 1 tree was ten programs, ~15 200 lines). The
+line counts below are current; each round below was performed on the tree as
+it existed at that time.
 
 | Program | Lines | Role |
 | --- | --- | --- |
-| `rwa_mint` | 448 | Token-2022 RWA mint factory (hook, metadata, fee, permanent delegate) |
-| `transfer_hook` | 1 091 | Merkle whitelist enforced on every transfer of an RWA token |
-| `kyc_gate` | 615 | Soulbound KYC attestations + `verify_kyc` CPI target |
-| `oracle` | 670 | TWAP observations + circuit breaker |
-| `settlement` | 724 | T+N escrow with a secp256k1 Transfer Agent |
-| `hooks` | 253 | Routes AMM swap output into settlement escrow |
-| `dlmm` | 2 505 | Bin-based AMM |
-| `maverick` | 3 354 | Bin-based AMM with bin moves |
-| `clmm` | 2 416 | Concentrated liquidity AMM |
-| `twamm` | 3 094 | Long-term (TWAP) order execution |
+| `rwa_mint` | 979 | Token-2022 RWA mint factory (hook, metadata, fee, permanent delegate) |
+| `transfer_hook` | 2 503 | Merkle whitelist enforced on every transfer of an RWA token |
+| `kyc_gate` | 1 052 | Soulbound KYC attestations + `verify_kyc` CPI target |
+| `oracle` | 1 174 | TWAP observations + circuit breaker |
+| `settlement` | 2 768 | T+N escrow with a secp256k1 Transfer Agent |
+| `hooks` | 324 | Routes AMM swap output into settlement escrow |
+| `dlmm` | 3 935 | Bin-based AMM |
+| `maverick` | 5 056 | Bin-based AMM with bin moves |
+| `clmm` | 4 031 | Concentrated liquidity AMM |
+| `twamm` | 4 443 | Long-term (TWAP) order execution |
+| `order_book` | 1 953 | Fully collateralized order book with an optional settlement rail |
 
-> `programs/order_book` (~1 360 lines) was added **after** this review and was
-> not covered by it. It now is: see [Round 2](#round-2--independent-re-review-of-the-whole-tree)
-> below, which reviews it in full and re-checks every remaining claim in this
+> `programs/order_book` was added **after** Round 1 and was not covered by it.
+> It is covered from [Round 2](#round-2--independent-re-review-of-the-whole-tree)
+> onward, which reviews it in full and re-checks every remaining claim in this
 > document against the current source.
 
 Method: manual read of every handler and every `#[derive(Accounts)]` context,
@@ -902,8 +906,8 @@ Changes since the table above was written, and the gaps that remain:
 
 # Round 2 — independent re-review of the whole tree
 
-Scope: all **eleven** programs under `programs/` (~20 800 lines of Rust) plus
-both shared crates, `libs/math_core` and `libs/program_governance`. This round
+Scope: all **eleven** programs under `programs/` (~20 800 lines of Rust at that
+time) plus both shared crates, `libs/math_core` and `libs/program_governance`. This round
 was run independently of round 1 — its findings were not taken as given — and it
 covers `programs/order_book`, which round 1 left out.
 

@@ -774,11 +774,13 @@ cargo test -p order_book
 cd app/web && bun test
 ```
 
-**Unit tests (5).** `ask_legs_round_up`, `bid_legs_round_down`,
+**Unit tests (8).** `ask_legs_round_up`, `bid_legs_round_down`,
 `fills_reject_dust_and_zero_inputs`, `price_math_does_not_overflow`,
-`price_scale_is_one_billion`.
+`price_scale_is_one_billion`, `only_the_current_authority_can_stage_a_rotation`,
+`a_proposal_refuses_the_default_pubkey_and_an_unbounded_timelock`,
+`an_acceptance_needs_the_successor_at_or_after_the_timelock`.
 
-**LiteSVM e2e (13).** Loads the compiled program next to the real SPL token
+**LiteSVM e2e (14).** Loads the compiled program next to the real SPL token
 program and drives real signed transactions:
 
 | Test | Covers |
@@ -794,6 +796,7 @@ program and drives real signed transactions:
 | `cancel_settlement_of_a_routed_trade_pays_the_maker_not_the_custody_account` | The same rule on the cancellation path, plus the terminal-state guard. |
 | `close_settlement_refuses_pending_sweeps_a_donation_and_returns_the_rent` | `StillPending`, then the residual sweep to the config authority's ATA and both accounts closed. |
 | `expired_order_cannot_fill_but_can_be_cancelled` | Expiry blocks fills only. |
+| `anyone_can_close_an_expired_order_and_the_maker_keeps_the_value` | A live order is refused (`OrderNotExpired`); after expiry any caller can close it, the maker gets the escrow and the rent, and the caller pays only the fee. |
 | `fill_guards_reject_bad_sizes_and_slippage` | Over-fill, slippage bound, zero amount. |
 | `paused_book_refuses_orders_and_fills_but_allows_cancel` | Pause is non-trapping. |
 
